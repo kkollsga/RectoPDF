@@ -88,9 +88,16 @@ fn every_held_view_is_raised_not_only_the_one_showing() {
 fn a_job_planned_after_the_bump_is_kept() {
     let mut reader = reader_on(3);
     super::super::removal::raise_floors(&mut reader);
-    let job = a_draw_job(&mut reader, DrawKind::Tile);
+    // The very first job planned after the bump (a floor one past the next generation refuses exactly this one).
+    let job = reader.next_job().expect("a job");
+    let outcome = match &job.kind {
+        JobKind::Size => Outcome::Size(letter()),
+        JobKind::Links => Outcome::Links(None),
+        JobKind::Traits => Outcome::Heavy(false),
+        _ => drawn(),
+    };
     let cancelled = reader.counts().cancelled;
-    reader.finish(job, drawn());
+    reader.finish(job, outcome);
     assert_eq!(reader.counts().cancelled, cancelled, "planned after the bump, it lands");
 }
 
