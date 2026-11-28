@@ -18,6 +18,8 @@ use std::sync::OnceLock;
 /// See the module.
 pub struct LeasedCorpus<'a> {
     paths: &'a StatePaths,
+    /// `paths.corpus`, where corpora live.
+    root: &'a Path,
     /// Made, with the key, the first time a key is asked for and the lease is had.
     corpus: OnceLock<ReadOnlyCorpus>,
     /// Taken the first time the index is used, and let go with this.
@@ -28,6 +30,7 @@ impl<'a> LeasedCorpus<'a> {
     pub fn new(paths: &'a StatePaths) -> Self {
         Self {
             paths,
+            root: &paths.corpus,
             corpus: OnceLock::new(),
             lease: OnceLock::new(),
         }
@@ -51,7 +54,7 @@ impl<'a> LeasedCorpus<'a> {
 
 impl Indexing for LeasedCorpus<'_> {
     fn root(&self) -> &Path {
-        &self.paths.corpus
+        self.root
     }
     fn find_key(&self) -> Option<KeyUse<'_>> {
         if self.had() { self.corpus().find_key() } else { None }
