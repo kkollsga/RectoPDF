@@ -5,6 +5,7 @@
 //! Both run on the caller's thread (the socket's, or the window's own thread for the person: `WAITS`), never on the UI thread and never under the session's
 //! lock, which is taken only to read which tab and file.
 
+pub(crate) mod quiet;
 pub mod sheet;
 
 use super::saver::Saver;
