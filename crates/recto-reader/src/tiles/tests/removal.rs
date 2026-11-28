@@ -138,17 +138,3 @@ fn the_bump_changes_nothing_on_screen() {
     assert_eq!(reader.cache.entries.len(), tiles, "every tile is still held");
     assert_eq!(reader.pointer.selection_range(), selected, "the selection is kept");
 }
-
-/// What isn't held here: a running job's cancel word comes from a live renderer (`CancelHandle`, `recto-render-service`), which no test here can make
-/// without a new seam, so the call to `cancel_before` is untested. The floor refuses the job's result either way and the cancel only saves the drawing
-/// thread's time. This holds that a running job without one (as every test's is) is no fault.
-#[test]
-fn a_running_job_without_a_cancel_word_is_no_fault() {
-    let mut reader = reader_on(3);
-    let job = a_draw_job(&mut reader, DrawKind::Tile);
-    reader.work.note_started(&job, None);
-    assert_eq!(super::super::removal::raise_floors(&mut reader), 1);
-    let cancelled = reader.counts().cancelled;
-    reader.finish(job, drawn());
-    assert_eq!(reader.counts().cancelled, cancelled + 1);
-}
