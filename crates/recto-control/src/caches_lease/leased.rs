@@ -82,3 +82,6 @@ impl Indexing for LeasedCorpus<'_> {
         false
     }
 }
+
+#[cfg(test)]
+mod tests;

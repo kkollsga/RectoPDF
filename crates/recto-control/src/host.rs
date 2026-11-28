@@ -270,6 +270,16 @@ impl<L: DocLoader + Clone> SessionHost<L> {
         self.indexer.as_ref().map_or(Value::Null, Indexer::find_key_report)
     }
 
+    /// The caches lease of this host, if it has an indexer or a generator: for a removal's quiescence, which takes it exclusively ([`CachesQuiet::quiesce`](crate::removal_store::CachesQuiet::quiesce)).
+    pub fn caches_lease(&self) -> Option<&Arc<CachesLease>> {
+        self.caches.as_ref()
+    }
+
+    /// What `qa state` says of the caches lease ([`CachesLease::report`]), or `null` for a host without one.
+    pub fn caches_report(&self) -> Value {
+        self.caches.as_ref().map_or(Value::Null, |lease| Value::from(lease.report()))
+    }
+
     /// Find, for the app's own sidebar.
     pub fn finder(&self) -> &Finder {
         &self.finder

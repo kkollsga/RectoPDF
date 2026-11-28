@@ -12,7 +12,7 @@ use std::ffi::OsString;
 use std::fs;
 use std::os::unix::fs::{MetadataExt as _, symlink};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 type Step = (Store, Vec<(ArtifactKey, Pin)>);
 
@@ -651,29 +651,79 @@ fn the_last_walk_finds_what_came_back() {
 }
 
 /// Failure: a reader opening a corpus while the purge holds its `build.lock` writes `app/used` into the folder the walk is taking out, so the walk stops after the barrier and the removal
-/// stays pending. The real purge of three corpora, one whose `used` is gone before the survey (so a new one is a stray), with a reader's `ReadyCorpus::open` of it at the walk's first
-/// name: every step is `Ok` and the caches are clear.
+/// stays pending. The real purge of three corpora, one whose `used` is gone before the survey (so a new one is a stray), with a reader's `ReadyCorpus::open` of it **at the first name
+/// walked after the walk's pass 2 looks at that corpus's folder** (`before_folder` names it), so the purge holds the folder's lock when the reader comes: every step is `Ok` and the
+/// caches are clear. Run with the stray corpus first and last in hex order, since a reader that came at the walk's first name only met the lock of whichever folder was first.
 #[test]
 fn a_corpus_opened_mid_purge_doesnt_stop_the_walk() {
+    for stray in [0, 2] {
+        let w = World::new();
+        let keys = three_corpora(&w);
+        let key = keys[stray];
+        fs::remove_file(w.corpus.join(key.hex()).join("v4").join("app").join("used")).unwrap();
+        let steps = plan_steps(&w);
+        let (corpus_root, key_file) = (w.corpus.clone(), w.dir.join("find.key"));
+        let (armed, opened) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicU32::new(0)));
+        let (arm, at_folder) = (armed.clone(), key.hex());
+        let (disarm, counted) = (armed.clone(), opened.clone());
+        let seams = seams_with(|s| {
+            s.before_folder = Some(Arc::new(move |folder: &Path| {
+                if folder.file_name().is_some_and(|name| *name == *at_folder) {
+                    arm.store(true, Ordering::SeqCst);
+                }
+            }));
+            s.gate = Some(Arc::new(move |_: &OsStr| {
+                if disarm.swap(false, Ordering::SeqCst) {
+                    counted.fetch_add(1, Ordering::SeqCst);
+                    let find_key = recto_platform::find_key::FindKey::from_state_file(&key_file).unwrap();
+                    assert!(corpus::ReadyCorpus::open(&find_key, &corpus_root, key).unwrap().is_some(), "the reader's open");
+                }
+                true
+            }));
+        });
+        for result in purge_all(&w, &steps, &seams) {
+            assert!(result.unwrap().durable, "stray corpus {stray}");
+        }
+        assert_eq!(
+            opened.load(Ordering::SeqCst),
+            1,
+            "stray corpus {stray}: the reader didn't come at the stray's own folder"
+        );
+        assert_eq!(super::super::caches_are_clear(&w.corpus, &w.contents), Ok(true), "stray corpus {stray}");
+    }
+}
+
+/// Failure: `generated::read` is an accepted deleter that the purge doesn't count (`docs/design/removal.md` §10, "Step 4b-2b as built"): it unlinks a contents file of its own name
+/// that failed to decode, in a folder it checked private, and never writes. If the purge took that for a change under it, or for an error, a person reading a document's contents
+/// as the walk runs would stop the removal and leave it pending. A damaged contents file is read (and so unlinked) between pass 1 and pass 2: the step is `Ok`, that name is one
+/// already gone, the other is removed, and the contents folder is empty.
+#[test]
+fn a_contents_name_gone_by_pass_two_is_already_gone_and_the_step_is_ok() {
     let w = World::new();
-    let keys = three_corpora(&w);
-    fs::remove_file(w.corpus.join(keys[0].hex()).join("v4").join("app").join("used")).unwrap();
+    let (mine, theirs) = (w.index(&w.mine), w.index(&w.theirs));
+    w.keep_contents(&w.mine, mine);
+    w.keep_contents(&w.theirs, theirs);
+    let damaged = fs::read_dir(&w.contents)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| path.to_string_lossy().contains(&mine.hex()))
+        .unwrap();
+    fs::write(&damaged, b"not a contents file").unwrap();
     let steps = plan_steps(&w);
-    let (corpus_root, key_file, key) = (w.corpus.clone(), w.dir.join("find.key"), keys[0]);
-    let opened = Arc::new(AtomicU32::new(0));
-    let counted = opened.clone();
+    let contents = step_of(&steps, Store::GeneratedContents);
+    assert_eq!(contents.len(), 2);
+    let (root, path, read_it) = (w.contents.clone(), w.mine.clone(), Arc::new(AtomicU32::new(0)));
+    let counted = read_it.clone();
     let seams = seams_with(|s| {
-        s.gate = Some(Arc::new(move |_: &OsStr| {
+        s.files.before_unlink = Some(Arc::new(move |_: &Path| {
             if counted.fetch_add(1, Ordering::SeqCst) == 0 {
-                let find_key = recto_platform::find_key::FindKey::from_state_file(&key_file).unwrap();
-                assert!(corpus::ReadyCorpus::open(&find_key, &corpus_root, key).unwrap().is_some(), "the reader's open");
+                assert!(recto_index::generated::read(&root, &path, mine).is_none(), "a damaged file reads as nothing");
             }
-            true
         }));
     });
-    for result in purge_all(&w, &steps, &seams) {
-        assert!(result.unwrap().durable);
-    }
-    assert!(opened.load(Ordering::SeqCst) > 0, "the gate never ran, so no reader opened anything");
-    assert_eq!(super::super::caches_are_clear(&w.corpus, &w.contents), Ok(true));
+    let purged = purge(&w, Store::GeneratedContents, &contents, &seams).expect("a name gone by pass 2 is not a stop");
+    assert!(read_it.load(Ordering::SeqCst) > 0, "the hook never ran, so nothing was read between the passes");
+    assert!(!damaged.exists());
+    assert_eq!((purged.removed, purged.already_gone, purged.durable), (1, 1, true));
+    assert_eq!(fs::read_dir(&w.contents).unwrap().count(), 0);
 }

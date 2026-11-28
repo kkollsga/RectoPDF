@@ -157,3 +157,56 @@ fn recto_local_index_clear_during_a_removal_clears_nothing() {
     assert!(!folder.exists(), "the clear didn't clear");
     assert!(exclusive_is_free(&paths), "the clear held the lock past its end");
 }
+
+/// Failure: a FIFO planted at the lock's name makes the take wait for a reader in `open` (a launch that never ends, with nothing on screen to say why), or is taken
+/// for the lock, or leaves `qa state` saying nothing. The take answers at once with `unopened`, and the planted file is as it was. The take runs on a thread under a
+/// hang guard, so a lease that waits fails here instead of hanging the run.
+#[test]
+fn a_pipe_at_the_locks_name_is_refused_at_once() {
+    use std::os::unix::fs::FileTypeExt;
+    let (_dir, paths) = state();
+    let made = std::process::Command::new("mkfifo").arg(lock_path(&paths)).status().expect("mkfifo");
+    assert!(made.success(), "a pipe at the lock's name");
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let at = paths.clone();
+    std::thread::spawn(move || {
+        let lease = CachesLease::take(&at);
+        let _ = sender.send((lease.report(), lease.have()));
+    });
+    let answer = receiver
+        .recv_timeout(std::time::Duration::from_secs(20))
+        .expect("the take waited on a pipe at the lock's name");
+    assert_eq!(answer, ("unopened", false));
+    assert!(
+        std::fs::symlink_metadata(lock_path(&paths)).unwrap().file_type().is_fifo(),
+        "the planted pipe was left alone"
+    );
+}
+
+/// Failure: with a reader on the pipe the lease's open **succeeds** (a write-only open of a pipe with a reader doesn't wait or fail), so only what follows keeps a pipe from being
+/// taken for the lock: the take then reads `shared` for a pipe, which says nothing about any other process. Opened with a reader first, so the open can't be what refuses it:
+/// `unopened`, at once. **What refuses it here is `flock`, which a pipe doesn't take on this OS; the plain-file check after the open is defence in depth with no seed that fails
+/// this test** (`docs/design/removal.md`, "Step 4b-2b as built").
+#[test]
+fn a_pipe_with_a_reader_is_refused_at_once() {
+    use std::os::unix::fs::OpenOptionsExt;
+    let (_dir, paths) = state();
+    let made = std::process::Command::new("mkfifo").arg(lock_path(&paths)).status().expect("mkfifo");
+    assert!(made.success(), "a pipe at the lock's name");
+    let reader = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(lock_path(&paths))
+        .expect("a reader on the pipe");
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let at = paths.clone();
+    std::thread::spawn(move || {
+        let lease = CachesLease::take(&at);
+        let _ = sender.send((lease.report(), lease.have()));
+    });
+    let answer = receiver
+        .recv_timeout(std::time::Duration::from_secs(20))
+        .expect("the take waited on a pipe with a reader");
+    assert_eq!(answer, ("unopened", false), "a pipe was taken for the lock");
+    drop(reader);
+}

@@ -83,6 +83,7 @@ const EXCEPTIONS: &[(&str, &str)] = &[
 /// Every path in `qa state` that's been looked at: one file per area under `restore/known/`, sorted. Each comes back, as the test of everything shows, or it's in [`EXCEPTIONS`]. A new one fails until it's added, which is the moment to carry it over.
 const KNOWN_PATHS: &[(&str, &str)] = &[
     ("app", include_str!("restore/known/app.txt")),
+    ("caches_lease", include_str!("restore/known/caches_lease.txt")),
     ("find_key", include_str!("restore/known/find_key.txt")),
     ("panes", include_str!("restore/known/panes.txt")),
     ("printing", include_str!("restore/known/printing.txt")),

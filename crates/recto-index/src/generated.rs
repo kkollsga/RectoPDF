@@ -215,6 +215,11 @@ fn is_ours(name: &str) -> bool {
 }
 
 /// The kept contents for this version of this file, if they're there and hold up. One that doesn't is removed, which only costs making it again.
+///
+/// **An accepted deleter, not counted by a removal's quiescence** (`docs/design/removal.md` §10, "Step 4b-2b as built"). It only unlinks a file of its own name that failed to read or
+/// decode, in a folder it checked private, and never writes. The purge counts a name already gone as `already_gone` (held by
+/// `a_contents_name_gone_by_pass_two_is_already_gone_and_the_step_is_ok`), and the last listing only gets easier. Counting it would put an `Indexing` and a `CacheUse` into
+/// `Generating::find`'s callers for no change in what the purge can see. In another process, the caches lease already excludes it.
 pub fn read(root: &Path, path: &Path, key: CorpusKey) -> Option<Generated> {
     if local::check_private_dir(root).is_err() {
         return None;

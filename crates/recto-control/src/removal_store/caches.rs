@@ -22,6 +22,7 @@ mod names;
 #[cfg(test)]
 mod pins;
 pub mod purge;
+pub mod quiet;
 /// The fixtures are shared with the coverage gate (`removal_store/coverage_tests.rs`).
 #[cfg(test)]
 pub(crate) mod tests;
