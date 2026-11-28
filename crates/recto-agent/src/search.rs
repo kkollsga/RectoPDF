@@ -1956,8 +1956,10 @@ mod tests {
             indexing: Some(&once),
             ..settings(&fixture)
         };
-        // Read live, this file isn't a PDF, so the search ends in an error: what matters is what it left.
-        let _ = run(&fixture.plan, &Query::Phrase("needleword".to_string()), "phrase", &settings);
+        // The page is read from the file, since the corpus can't be had: the search finds the word there, by reading the page.
+        let answer = run(&fixture.plan, &Query::Phrase("needleword".to_string()), "phrase", &settings).expect("the search reads the page when it can't use the corpus");
+        assert_eq!(answer["hits"][0]["page"], 1, "the page wasn't read from the file: {answer}");
+        assert_ne!(answer["route"], "index", "the answer came from the corpus the caches refused: {answer}");
         assert!(
             once.asked.load(std::sync::atomic::Ordering::SeqCst) >= 2,
             "the search never went to open the corpus"
@@ -2002,14 +2004,11 @@ mod tests {
         }
     }
 
-    /// Failure: a search that finds a damaged corpus while a removal holds the caches throws it away and asks for it again, so a delete lands among the walk's and a build is asked for in folders the removal is taking out. The caches refused, the corpus is left, nothing is asked for, and the search reads the pages.
+    /// Failure: a search that finds a damaged corpus while a removal holds the caches throws it away and asks for it again, so a delete lands among the walk's and a build is asked for in folders the removal is taking out. The caches refused, the corpus is left, nothing is asked for, and the search reads the pages and finds the word (a search that returned nothing when the use is refused, or an error, would pass a test that ignored its answer).
     #[test]
     fn a_damaged_corpus_found_during_a_removal_is_left_and_not_asked_for() {
-        let fixture = fixture(
-            "held-damaged",
-            b"not a pdf at all",
-            vec![Some(("a page that says needleword".to_string(), true))],
-        );
+        let pdf = recto_testpdf::pages(&[recto_testpdf::Page::new(recto_testpdf::text_lines(&["a page that says needleword"]))]);
+        let fixture = fixture("held-damaged", &pdf, vec![Some(("a page that says needleword".to_string(), true))]);
         let held = Held {
             root: fixture.indexing.0.clone(),
             key: recto_platform::find_key::FindKey::for_tests(1),
@@ -2022,8 +2021,10 @@ mod tests {
             indexing: Some(&held),
             ..settings(&fixture)
         };
-        // Read live, this file isn't a PDF, so the search ends in an error: what matters is what it left.
-        let _ = run(&fixture.plan, &Query::Phrase("needleword".to_string()), "phrase", &settings);
+        // The page is read from the file, since the corpus can't be had: the search finds the word there, by reading the page.
+        let answer = run(&fixture.plan, &Query::Phrase("needleword".to_string()), "phrase", &settings).expect("the search reads the page when it can't use the corpus");
+        assert_eq!(answer["hits"][0]["page"], 1, "the page wasn't read from the file: {answer}");
+        assert_ne!(answer["route"], "index", "the answer came from the corpus the caches refused: {answer}");
         assert!(
             held.asked.load(std::sync::atomic::Ordering::SeqCst) >= 2,
             "the search never went to open the corpus"
