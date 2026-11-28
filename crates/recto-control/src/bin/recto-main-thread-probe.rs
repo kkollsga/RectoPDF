@@ -6,10 +6,20 @@ use recto_control::indexing::Indexer;
 use recto_control::state::StatePaths;
 use std::sync::Arc;
 
+/// The probe's state folder, taken away when the probe ends, however it does (a panic included).
+struct Folder(std::path::PathBuf);
+
+impl Drop for Folder {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
 fn main() {
     let root = std::env::temp_dir().join(format!("recto-main-thread-probe-{}", std::process::id()));
     // A real lease, in a folder of its own: the test feature isn't in this program.
     recto_platform::local::ensure_private_dir(&root).expect("the probe's folder, private as a state folder must be");
+    let _folder = Folder(root.clone());
     let paths = StatePaths::overridden(&root).expect("the probe's state folder");
     let indexer = Indexer::new(&paths.corpus, Plan::Memory, Arc::new(CachesLease::take(&paths)));
     let on_main = recto_platform::thread::is_main_thread();

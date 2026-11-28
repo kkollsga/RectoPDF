@@ -28,8 +28,8 @@ enum State {
     Gated,
     /// The state folder or the file couldn't be made or opened: never had, no descriptor.
     Unopened,
-    /// Open, and held exclusively by another descriptor. Tried again at the next [`CachesLease::have`].
-    NotHad(File),
+    /// Open, and held exclusively by another descriptor, with the state folder it was taken for. Tried again at the next [`CachesLease::have`], and the gate looked at again when it is had.
+    NotHad(File, std::path::PathBuf),
     Shared(File),
     /// For a test: had, with no file.
     #[cfg(any(test, feature = "test-seams"))]
@@ -61,7 +61,7 @@ impl CachesLease {
         };
         match file.try_lock_shared() {
             Ok(()) => {}
-            Err(TryLockError::WouldBlock) => return State::NotHad(file),
+            Err(TryLockError::WouldBlock) => return State::NotHad(file, paths.root.clone()),
             Err(TryLockError::Error(_)) => return State::Unopened,
         }
         if crate::removal_store::gate::anything_there(&paths.root) {
@@ -73,11 +73,23 @@ impl CachesLease {
 
     /// Whether the caches may be used now. It never waits: a lock another descriptor holds exclusively is tried once more here, and a gated or unopened lease answers `false` with no system call.
     ///
-    /// Called under a queue's own lock: the order is the queue's lock, then this one, and nothing under this lock takes a queue's.
+    /// **When a lock that wasn't had is had, the gate is looked at again, once:** the removal that held it exclusively may have written its record and let go partway, and a lease
+    /// that took the shared lock without looking would build from the old file. A record there lets the lock go and the lease is `Gated` for good. This binds the removal to
+    /// take the exclusive lock first and write its record second.
+    ///
+    /// Called under a queue's own lock: the order is the queue's lock, then this one, and nothing under this lock takes a queue's. (`Indexer::new` calls it before anything
+    /// else has the indexer, with no queue's lock held at all.)
     pub fn have(&self) -> bool {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         *state = match std::mem::replace(&mut *state, State::Unopened) {
-            State::NotHad(file) if file.try_lock_shared().is_ok() => State::Shared(file),
+            State::NotHad(file, root) if file.try_lock_shared().is_ok() => {
+                if crate::removal_store::gate::anything_there(&root) {
+                    let _ = file.unlock();
+                    State::Gated
+                } else {
+                    State::Shared(file)
+                }
+            }
             other => other,
         };
         match &*state {

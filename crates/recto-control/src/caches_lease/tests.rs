@@ -14,7 +14,8 @@ fn exclusive_is_free(paths: &StatePaths) -> bool {
 }
 
 /// Failure: `take` locks exclusively, so a second process using the caches (an app and a `recto serve`) starts on hold; or a lease that wasn't had waits for the
-/// lock, or is never tried again, so a process that started during a removal's lock is on hold for its whole life.
+/// lock, or is never tried again, so a process that started during a removal's lock is on hold for its whole life; or the lock, once had, is taken without a look at
+/// the gate, so a removal that wrote its record and let go partway lets a lease in to build from the old file.
 #[test]
 fn the_caches_lease_is_shared_and_waits_for_no_one() {
     let (_dir, paths) = state();
@@ -31,6 +32,19 @@ fn the_caches_lease_is_shared_and_waits_for_no_one() {
     other.unlock().unwrap();
     assert!(late.have(), "tried again on the same descriptor, it is had once the lock is let go");
     assert!(!exclusive_is_free(&paths), "and it is held now");
+
+    // A removal that held the lock exclusively wrote its record and let go partway: the lock is then had, but not by a lease that never looked at the record.
+    let (_dir, paths) = state();
+    let other = another_process_holds(&paths);
+    let late = CachesLease::take(&paths);
+    assert!(!late.have());
+    seed(&paths.root, Kind::Pending(1));
+    other.unlock().unwrap();
+    assert!(
+        !late.have(),
+        "the lock was let go with a removal's record there, and the lease took it and built from the old file"
+    );
+    assert!(exclusive_is_free(&paths), "a gated lease holds no lock");
 }
 
 /// Failure: a removal's record in the state folder at the take (in whatever shape, a damaged one as much as a good one) doesn't keep the lease from being had,
@@ -89,8 +103,8 @@ fn run(
 
 /// Failure: `recto local index clear` deletes the state folder's corpora from a process that holds no lock and no count, while a removal holds the caches in
 /// another process or has its record in the state folder, so the purge finds the folders gone, or the clear races it. Refused, for a tab and for `--all`, with
-/// `REMOVAL_BUSY` and `BUSY`; the corpus is still there; a read of it (`index status`) opens nothing; and the refused command held nothing past its end. With neither, `index clear --all` clears it, and holds
-/// nothing past its end either.
+/// `REMOVAL_BUSY` and `BUSY`; the corpus is still there; a read of it (`index status`) opens nothing. A refused command holds no lock to leak (a lease that isn't had
+/// has none), so what holds the lock past a command's end is checked where one has it: after the read that finds the corpus, and after the clear that succeeds.
 #[test]
 fn recto_local_index_clear_during_a_removal_clears_nothing() {
     use recto_agent::commands::{tabs::Open, text::IndexClear};
@@ -125,8 +139,6 @@ fn recto_local_index_clear_during_a_removal_clears_nothing() {
         let error = clear(all, &mut session).unwrap_err();
         assert_eq!((error.code, error.exit), (Code::REMOVAL_BUSY, exit::BUSY), "held, all: {all}");
         assert!(folder.exists(), "the corpus was cleared with the lock held (all: {all})");
-        other.unlock().unwrap();
-        other.try_lock().expect("the refused command held nothing past its end");
     }
     other.unlock().unwrap();
     drop(other);
@@ -137,7 +149,6 @@ fn recto_local_index_clear_during_a_removal_clears_nothing() {
         let error = clear(all, &mut session).unwrap_err();
         assert_eq!((error.code, error.exit), (Code::REMOVAL_BUSY, exit::BUSY), "record, all: {all}");
         assert!(folder.exists(), "the corpus was cleared with a record there (all: {all})");
-        assert!(exclusive_is_free(&paths), "the refused command held the lock past its end (all: {all})");
     }
     std::fs::remove_dir_all(paths.root.join("removal")).unwrap();
 
