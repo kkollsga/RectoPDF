@@ -73,7 +73,7 @@ fn the_other_process_holds_the_caches_until_its_stdin_closes() {
     println!("{}", if lease.have() { "has the lease" } else { "refused" });
     std::io::stdout().flush().unwrap();
     let mut rest = String::new();
-    while std::io::stdin().lock().read_line(&mut rest).map_or(false, |read| read > 0) {}
+    while std::io::stdin().lock().read_line(&mut rest).is_ok_and(|read| read > 0) {}
     drop(lease);
 }
 
