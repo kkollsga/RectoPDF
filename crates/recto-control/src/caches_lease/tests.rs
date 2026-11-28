@@ -177,5 +177,8 @@ fn a_pipe_at_the_locks_name_is_refused_at_once() {
         .recv_timeout(std::time::Duration::from_secs(20))
         .expect("the take waited on a pipe at the lock's name");
     assert_eq!(answer, ("unopened", false));
-    assert!(std::fs::symlink_metadata(lock_path(&paths)).unwrap().file_type().is_fifo(), "the planted pipe was left alone");
+    assert!(
+        std::fs::symlink_metadata(lock_path(&paths)).unwrap().file_type().is_fifo(),
+        "the planted pipe was left alone"
+    );
 }

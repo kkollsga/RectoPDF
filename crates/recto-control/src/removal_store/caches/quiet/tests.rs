@@ -33,12 +33,8 @@ fn exclusive_is_free(paths: &crate::state::StatePaths) -> bool {
 fn a_quiet_holds_the_lock_exclusively_and_gives_everything_back_at_its_drop() {
     let (_dir, paths) = state();
     let (lease, indexer, generator) = queues(&paths);
-    let quiet = CachesQuiet::quiesce(
-        indexer.hold_for_removal(soon()).unwrap(),
-        generator.hold_for_removal(soon()).unwrap(),
-        &lease,
-    )
-    .expect("nothing else uses the caches");
+    let quiet = CachesQuiet::quiesce(indexer.hold_for_removal(soon()).unwrap(), generator.hold_for_removal(soon()).unwrap(), &lease)
+        .expect("nothing else uses the caches");
     assert_eq!(lease.report(), "exclusive");
     assert!(!lease.have());
     let other = recto_platform::local::open_private_for_writing(&lock_path(&paths), true).unwrap();
@@ -89,7 +85,12 @@ fn a_quiet_is_refused_while_another_process_uses_the_caches_and_made_after_it_ha
     let (_dir, paths) = state();
     let (lease, indexer, generator) = queues(&paths);
     let mut child = std::process::Command::new(std::env::current_exe().expect("this test binary"))
-        .args(["--exact", "removal_store::caches::quiet::tests::the_other_process_holds_the_caches_until_its_stdin_closes", "--nocapture", "--test-threads=1"])
+        .args([
+            "--exact",
+            "removal_store::caches::quiet::tests::the_other_process_holds_the_caches_until_its_stdin_closes",
+            "--nocapture",
+            "--test-threads=1",
+        ])
         .env(CHILD_STATE, &paths.root)
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
@@ -105,12 +106,18 @@ fn a_quiet_is_refused_while_another_process_uses_the_caches_and_made_after_it_ha
             }
         }
     });
-    let said = receiver.recv_timeout(Duration::from_secs(60)).expect("the other process never said it had the lease");
+    let said = receiver
+        .recv_timeout(Duration::from_secs(60))
+        .expect("the other process never said it had the lease");
     assert!(said.ends_with("has the lease"), "{said}");
 
     let refused = CachesQuiet::quiesce(indexer.hold_for_removal(soon()).unwrap(), generator.hold_for_removal(soon()).unwrap(), &lease);
     assert_eq!(refused.unwrap_err(), NotQuiet::OtherProcess);
-    assert_eq!((lease.report(), lease.have()), ("shared", true), "refused, and still this process's own shared lock");
+    assert_eq!(
+        (lease.report(), lease.have()),
+        ("shared", true),
+        "refused, and still this process's own shared lock"
+    );
     drop(indexer.hold_for_removal(soon()).expect("the refusal dropped the holds"));
     drop(generator.hold_for_removal(soon()).expect("the refusal dropped the holds"));
 

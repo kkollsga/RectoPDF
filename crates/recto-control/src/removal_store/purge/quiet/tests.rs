@@ -112,16 +112,43 @@ fn seams_outside_dev_dependencies(manifest: &str) -> Vec<String> {
 #[test]
 fn the_check_for_test_seams_sees_every_way_a_manifest_names_them() {
     let sees = |text: &str| seams_outside_dev_dependencies(text).len();
-    assert_eq!(sees("[dependencies]\nrecto-control = { path = \"../recto-control\", features = [\"test-seams\"] }\n"), 1, "one line");
-    assert_eq!(sees("[dependencies.recto-control]\npath = \"../recto-control\"\nfeatures = [\"test-seams\"]\n"), 1, "a table of its own");
-    assert_eq!(sees("[target.'cfg(unix)'.dependencies.recto-control]\npath = \"..\"\nfeatures = [\"test-seams\"]\n"), 1, "a target table");
-    assert_eq!(sees("[dependencies]\nrecto-control = {\n    path = \"..\",\n    features = [\"test-seams\"],\n}\n"), 1, "an inline table over lines");
-    assert_eq!(sees("[workspace.dependencies]\nrecto-control = { path = \"crates/recto-control\", features = [\"test-seams\"] }\n"), 1, "the workspace's");
+    assert_eq!(
+        sees("[dependencies]\nrecto-control = { path = \"../recto-control\", features = [\"test-seams\"] }\n"),
+        1,
+        "one line"
+    );
+    assert_eq!(
+        sees("[dependencies.recto-control]\npath = \"../recto-control\"\nfeatures = [\"test-seams\"]\n"),
+        1,
+        "a table of its own"
+    );
+    assert_eq!(
+        sees("[target.'cfg(unix)'.dependencies.recto-control]\npath = \"..\"\nfeatures = [\"test-seams\"]\n"),
+        1,
+        "a target table"
+    );
+    assert_eq!(
+        sees("[dependencies]\nrecto-control = {\n    path = \"..\",\n    features = [\"test-seams\"],\n}\n"),
+        1,
+        "an inline table over lines"
+    );
+    assert_eq!(
+        sees("[workspace.dependencies]\nrecto-control = { path = \"crates/recto-control\", features = [\"test-seams\"] }\n"),
+        1,
+        "the workspace's"
+    );
     // What is allowed: tests build with them, and another crate's table may have such a feature.
     assert_eq!(sees("[dev-dependencies]\nrecto-control = { path = \"..\", features = [\"test-seams\"] }\n"), 0);
     assert_eq!(sees("[dev-dependencies.recto-control]\npath = \"..\"\nfeatures = [\"test-seams\"]\n"), 0);
-    assert_eq!(sees("[dependencies]\nrecto-control = { path = \"..\" }\nrecto-agent = { path = \"..\", features = [\"test-seams\"] }\n"), 0);
-    assert_eq!(sees("[dependencies.recto-control]\npath = \"..\"\n[features]\ntest-seams = []\n"), 0, "the table ended at the next header");
+    assert_eq!(
+        sees("[dependencies]\nrecto-control = { path = \"..\" }\nrecto-agent = { path = \"..\", features = [\"test-seams\"] }\n"),
+        0
+    );
+    assert_eq!(
+        sees("[dependencies.recto-control]\npath = \"..\"\n[features]\ntest-seams = []\n"),
+        0,
+        "the table ended at the next header"
+    );
 }
 
 /// Failure: a crate turns on recto-control's `test-seams` outside `[dev-dependencies]`, so `HistoryQuiet::assumed_for_tests` and `CachesQuiet::assumed_for_tests`
@@ -139,7 +166,11 @@ fn only_tests_enable_recto_controls_test_seams() {
         let Ok(text) = std::fs::read_to_string(&manifest) else { continue };
         looked += 1;
         let found = seams_outside_dev_dependencies(&text);
-        assert!(found.is_empty(), "{} enables recto-control's test-seams outside dev-dependencies: {found:?}", manifest.display());
+        assert!(
+            found.is_empty(),
+            "{} enables recto-control's test-seams outside dev-dependencies: {found:?}",
+            manifest.display()
+        );
     }
     assert!(looked > 10, "read only {looked} manifests");
 }

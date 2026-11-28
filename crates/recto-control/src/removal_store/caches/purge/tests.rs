@@ -684,7 +684,11 @@ fn a_corpus_opened_mid_purge_doesnt_stop_the_walk() {
         for result in purge_all(&w, &steps, &seams) {
             assert!(result.unwrap().durable, "stray corpus {stray}");
         }
-        assert_eq!(opened.load(Ordering::SeqCst), 1, "stray corpus {stray}: the reader didn't come at the stray's own folder");
+        assert_eq!(
+            opened.load(Ordering::SeqCst),
+            1,
+            "stray corpus {stray}: the reader didn't come at the stray's own folder"
+        );
         assert_eq!(super::super::caches_are_clear(&w.corpus, &w.contents), Ok(true), "stray corpus {stray}");
     }
 }
@@ -699,7 +703,11 @@ fn a_contents_name_gone_by_pass_two_is_already_gone_and_the_step_is_ok() {
     let (mine, theirs) = (w.index(&w.mine), w.index(&w.theirs));
     w.keep_contents(&w.mine, mine);
     w.keep_contents(&w.theirs, theirs);
-    let damaged = fs::read_dir(&w.contents).unwrap().map(|entry| entry.unwrap().path()).find(|path| path.to_string_lossy().contains(&mine.hex())).unwrap();
+    let damaged = fs::read_dir(&w.contents)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| path.to_string_lossy().contains(&mine.hex()))
+        .unwrap();
     fs::write(&damaged, b"not a contents file").unwrap();
     let steps = plan_steps(&w);
     let contents = step_of(&steps, Store::GeneratedContents);

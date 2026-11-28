@@ -1957,7 +1957,8 @@ mod tests {
             ..settings(&fixture)
         };
         // The page is read from the file, since the corpus can't be had: the search finds the word there, by reading the page.
-        let answer = run(&fixture.plan, &Query::Phrase("needleword".to_string()), "phrase", &settings).expect("the search reads the page when it can't use the corpus");
+        let answer =
+            run(&fixture.plan, &Query::Phrase("needleword".to_string()), "phrase", &settings).expect("the search reads the page when it can't use the corpus");
         assert_eq!(answer["hits"][0]["page"], 1, "the page wasn't read from the file: {answer}");
         assert_ne!(answer["route"], "index", "the answer came from the corpus the caches refused: {answer}");
         assert!(
@@ -2022,7 +2023,8 @@ mod tests {
             ..settings(&fixture)
         };
         // The page is read from the file, since the corpus can't be had: the search finds the word there, by reading the page.
-        let answer = run(&fixture.plan, &Query::Phrase("needleword".to_string()), "phrase", &settings).expect("the search reads the page when it can't use the corpus");
+        let answer =
+            run(&fixture.plan, &Query::Phrase("needleword".to_string()), "phrase", &settings).expect("the search reads the page when it can't use the corpus");
         assert_eq!(answer["hits"][0]["page"], 1, "the page wasn't read from the file: {answer}");
         assert_ne!(answer["route"], "index", "the answer came from the corpus the caches refused: {answer}");
         assert!(

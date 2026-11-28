@@ -26,7 +26,11 @@ fn the_exclusive_lock_is_tried_once_and_a_refusal_leaves_the_lease_as_it_was() {
     let (mine, theirs) = (CachesLease::take(&paths), CachesLease::take(&paths));
     assert_eq!(mine.take_exclusive(), Err(NotQuiet::OtherProcess));
     assert_eq!((mine.report(), mine.have()), ("shared", true), "refused, and back to the shared lock");
-    assert_eq!(theirs.take_exclusive(), Err(NotQuiet::OtherProcess), "the refusal didn't drop the other's lock either");
+    assert_eq!(
+        theirs.take_exclusive(),
+        Err(NotQuiet::OtherProcess),
+        "the refusal didn't drop the other's lock either"
+    );
     drop(mine);
     assert_eq!(theirs.take_exclusive(), Ok(()), "once the other is gone the same lease gets it");
 }
