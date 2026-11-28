@@ -183,11 +183,12 @@ fn a_pipe_at_the_locks_name_is_refused_at_once() {
     );
 }
 
-/// Failure: with a reader on the pipe the lease's open **succeeds** (a write-only open of a pipe with a reader doesn't wait or fail), and only the plain-file check keeps a pipe
-/// from being taken for the lock: the take then runs `flock` on a pipe, which says nothing about any other process, and the lease reads `shared`. Held by a reader
-/// opened first, so the open can't be what refuses it: `unopened`, at once.
+/// Failure: with a reader on the pipe the lease's open **succeeds** (a write-only open of a pipe with a reader doesn't wait or fail), so only what follows keeps a pipe from being
+/// taken for the lock: the take then reads `shared` for a pipe, which says nothing about any other process. Opened with a reader first, so the open can't be what refuses it:
+/// `unopened`, at once. **What refuses it here is `flock`, which a pipe doesn't take on this OS; the plain-file check after the open is defence in depth with no seed that fails
+/// this test** (`docs/design/removal.md`, "Step 4b-2b as built").
 #[test]
-fn a_pipe_with_a_reader_is_refused_by_the_plain_file_check() {
+fn a_pipe_with_a_reader_is_refused_at_once() {
     use std::os::unix::fs::OpenOptionsExt;
     let (_dir, paths) = state();
     let made = std::process::Command::new("mkfifo").arg(lock_path(&paths)).status().expect("mkfifo");
