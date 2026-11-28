@@ -433,6 +433,11 @@ QA vocabulary is feature-local and uses the same command/state machine: draft/ca
 - **Wrong words:** a reader's momentary lock on `ensure_agent_folder` tells an agent "This document's index is being written right now." It is rare.
 - **The cost of the reader's lock:** a build or `BlocksBuild::begin` of an already-ready corpus that meets a reader's ~150 µs window gets `Busy`, `building_elsewhere`, and waits `FAILURE_PAUSE` (60 s). That happens at most once an hour per corpus, and a first build can't meet it.
 
+**4c's brief (2026-11-28), for 4d and the owner:**
+- **A bump at `Quiesce` alone doesn't meet §6's "no old epoch can publish".** Work that starts after the bump still reads the old file until `InstallTarget`. So 4d makes the same two calls again at `PublishInvalidation`, and drops a warm tab's old cached tiles.
+- **The held-offer question rested on a wrong premise.** The host writes every byte of a copy to macOS's clipboard as soon as it takes the copy (`App.swift:511-515`, `ClipboardWrite.swift:10-17`). No production path keeps a promised type; the only one is built in a test (`extract.rs:932`). So dropping RectoPDF's offer changes nothing. The real question, put to the owner: should a redaction clear the clipboard if the last thing on it is still a copy RectoPDF made? Anything copied since, in any app, would be left alone. The answer would be a Swift change with its own brief.
+- **`wait_for_paste` waits up to 3 s on the UI thread** (`snapshot_tool.rs:789-810`). No production path reaches it, since nothing makes a promised type. It is a rule-3 hazard to remove or bound.
+
 **For 4d, the owner's answers (2026-11-28, `docs/OWNER-RULES.md`):** a removal that meets work that won't stop within 3 s changes nothing and says "RectoPDF couldn't finish the removal just now because it is still working on a document. Nothing was changed. Try again in a moment." (never a force-kill); Find reading live during a removal is not said; the contents offer is left as it is.
 
 **Step 4a as built, 2026-11-28** (`build/removal-step4a`; nothing calls a hold yet, and there is no command, QA verb, words or event). It is the design above, with these departures and additions:
