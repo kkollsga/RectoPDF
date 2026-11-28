@@ -74,6 +74,16 @@ pub(crate) fn drop_look(reader: &mut Reader, file: &Path, source_page: u32) {
     }
 }
 
+/// **[`drop_look`], unless the job that brings the new preview will be refused:** a draw planned before a removal's bump (`removal::raise_floors`) lands
+/// under the view's floor and `Reader::finish` keeps nothing of it, so dropping the old look's tiles first would leave the page blank until it is asked for
+/// again. The check is the one `finish` makes, under the same hold of the lock.
+pub(crate) fn drop_look_if_kept(reader: &mut Reader, tab: u32, generation: u64, file: &Path, source_page: u32) {
+    if reader.docs.views.get(&tab).is_some_and(|doc| generation < doc.drawing.floor) {
+        return;
+    }
+    drop_look(reader, file, source_page);
+}
+
 /// The positions of a tab that show `page` of `file`.
 fn positions_of(map: &PageMap, file: &Path, page: u32) -> Vec<u32> {
     match &map.slots {
