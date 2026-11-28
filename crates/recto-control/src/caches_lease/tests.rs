@@ -89,7 +89,7 @@ fn run(
 
 /// Failure: `recto local index clear` deletes the state folder's corpora from a process that holds no lock and no count, while a removal holds the caches in
 /// another process or has its record in the state folder, so the purge finds the folders gone, or the clear races it. Refused, for a tab and for `--all`, with
-/// `REMOVAL_BUSY` and `BUSY`; the corpus is still there; and the refused command held nothing past its end. With neither, `index clear --all` clears it, and holds
+/// `REMOVAL_BUSY` and `BUSY`; the corpus is still there; a read of it (`index status`) opens nothing; and the refused command held nothing past its end. With neither, `index clear --all` clears it, and holds
 /// nothing past its end either.
 #[test]
 fn recto_local_index_clear_during_a_removal_clears_nothing() {
@@ -111,6 +111,16 @@ fn recto_local_index_clear_during_a_removal_clears_nothing() {
 
     // Another process holds the lock exclusively, as a removal does.
     let other = another_process_holds(&paths);
+    let status = |session: &mut _| run(session, &paths, Command::from(recto_agent::commands::text::IndexStatus { tab: TabRef::Active })).unwrap();
+    // A read of the corpus is a use of the caches too (it writes `app/used`): with the lock held it opens nothing, and with it free the same read finds the corpus.
+    assert_eq!(
+        status(&mut session)["files"][0]["state"],
+        "refused",
+        "a read opened a corpus with the lock held by another process"
+    );
+    other.unlock().unwrap();
+    assert_eq!(status(&mut session)["files"][0]["state"], "ready", "the same read, with the lock free");
+    other.try_lock().expect("the read held nothing past its end");
     for all in [false, true] {
         let error = clear(all, &mut session).unwrap_err();
         assert_eq!((error.code, error.exit), (Code::REMOVAL_BUSY, exit::BUSY), "held, all: {all}");
