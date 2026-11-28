@@ -1,5 +1,6 @@
 //! What the server asks of whoever holds the session. `recto serve` uses [`SessionHost`], and the Mac app wraps one, sharing its session.
 
+use crate::caches_lease::CachesLease;
 use crate::finding::Finder;
 use crate::generating::Generator;
 use crate::indexing::{Indexer, Notifier};
@@ -13,6 +14,8 @@ use recto_agent::{
     Actor, AgentError, Command, Condition, ConditionState, DrawableLoader, Event, SessionAccess, acted_tab, check_condition, exit, with_tab_candidates,
 };
 
+#[cfg(test)]
+mod caches_tests;
 #[cfg(test)]
 mod clipboard_tests;
 #[cfg(test)]
@@ -64,6 +67,8 @@ pub struct SessionHost<L = DrawableLoader> {
     tabs: AtomicU32,
     indexer: Option<Indexer>,
     generator: Option<Generator>,
+    /// The shared lock on the caches, taken by whichever of `with_indexing` and `with_generating` runs first and shared by both: one descriptor for this process, however the host is built ([`crate::caches_lease`]). A host built with neither takes none.
+    caches: Option<Arc<CachesLease>>,
     /// Find, in the background: the app's sidebar and `recto find`.
     finder: Finder,
     /// A session with no window keeps a record of its own, written only when it's told to.
@@ -228,6 +233,7 @@ impl<L: DocLoader + Clone> SessionHost<L> {
             tabs: AtomicU32::new(0),
             indexer: None,
             generator: None,
+            caches: None,
             finder: Finder::new(None),
             record: None,
             saving: std::sync::OnceLock::new(),
@@ -252,7 +258,8 @@ impl<L: DocLoader + Clone> SessionHost<L> {
     /// With documents indexed on demand, under the state folder's corpus folder.
     #[must_use]
     pub fn with_indexing(mut self, paths: &StatePaths, host: crate::find_keys::Host) -> Self {
-        let indexer = Indexer::new(&paths.corpus, crate::find_keys::plan(paths, host));
+        let caches = Arc::clone(self.caches.get_or_insert_with(|| Arc::new(CachesLease::take(paths))));
+        let indexer = Indexer::new(&paths.corpus, crate::find_keys::plan(paths, host), caches);
         self.finder = Finder::new(Some(indexer.clone()));
         self.indexer = Some(indexer);
         self
@@ -337,7 +344,8 @@ impl<L: DocLoader + Clone> SessionHost<L> {
     /// With generated contents made on demand, kept in the state folder's contents folder.
     #[must_use]
     pub fn with_generating(mut self, paths: &StatePaths) -> Self {
-        self.generator = Some(Generator::new(&paths.generated));
+        let caches = Arc::clone(self.caches.get_or_insert_with(|| Arc::new(CachesLease::take(paths))));
+        self.generator = Some(Generator::new(&paths.generated, caches));
         self
     }
 

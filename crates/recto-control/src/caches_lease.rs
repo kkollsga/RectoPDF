@@ -121,6 +121,15 @@ pub(crate) fn another_process_holds(paths: &StatePaths) -> File {
     file
 }
 
+/// For a test: a state folder, made and ready, in a temp folder that goes with the first value.
+#[cfg(test)]
+pub(crate) fn state() -> (recto_testpdf::TempDir, StatePaths) {
+    let dir = recto_testpdf::TempDir::new_in(&std::env::temp_dir().canonicalize().unwrap(), "recto-caches-lease-");
+    let paths = StatePaths::overridden(&dir.join("state")).unwrap();
+    paths.prepare().unwrap();
+    (dir, paths)
+}
+
 /// For a test: the lock's path.
 #[cfg(test)]
 pub(crate) fn lock_path(paths: &StatePaths) -> std::path::PathBuf {

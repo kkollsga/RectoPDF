@@ -189,6 +189,33 @@ fn a_held_generator_takes_no_job_from_a_person_or_an_agent() {
     drop(hold);
 }
 
+/// Failure: a generator in a process that doesn't have the caches lock (a removal holds it, in another process) takes an ask from one kind of asker, so the removal's purge finds contents or blocks written again behind it by a second app or a `recto serve`: a person's ask for contents, an agent's, or an agent's for blocks. With the lock held by another descriptor none of them is taken and no runner is called; once it's let go, a person's ask runs.
+#[test]
+fn a_generator_without_the_lease_takes_no_job() {
+    let runs = Arc::new(AtomicU32::new(0));
+    let gate = Arc::new(Gate::default());
+    let (_state, state_paths) = crate::caches_lease::state();
+    let other = crate::caches_lease::another_process_holds(&state_paths);
+    let generator = Generator::build(
+        Path::new("/nowhere"),
+        Box::new(Counts(Arc::clone(&runs))),
+        Box::new(ParkedBlocks(Arc::clone(&gate))),
+        Arc::new(crate::caches_lease::CachesLease::take(&state_paths)),
+    );
+    generator.want_as_person(Path::new("/nowhere/1.pdf"), key(1), 3);
+    generator.want(Path::new("/nowhere/2.pdf"), key(2), 3);
+    generator.want_job(By::Agent, Job::Blocks(blocks_ask(Path::new("/nowhere/3.pdf"), 3)));
+    for (what, number) in [(What::Contents, 1), (What::Contents, 2), (What::Blocks, 3)] {
+        assert_eq!(generator.state_of(what, key(number)), GenState::Idle, "{what:?} {number} was taken");
+    }
+    assert!(!generator.0.lock().working, "a thread started");
+    assert_eq!(runs.load(Ordering::SeqCst), 0, "a runner was called");
+    assert!(!gate.entered.load(Ordering::SeqCst), "a blocks runner was called");
+    other.unlock().unwrap();
+    generator.want_as_person(Path::new("/nowhere/1.pdf"), key(1), 3);
+    wait_for(|| runs.load(Ordering::SeqCst) == 1, || "the ask after the lock was let go didn't run".into());
+}
+
 /// Failure: a helper that never exits (a blocks job that ignores its stop stands for it) holds the walk for ever, or is taken for quiet at the bound. At the bound the hold is refused, says a job is still there, and lets go; once the job has ended it's had.
 #[test]
 fn a_blocks_job_that_ignores_its_stop_is_refused_at_the_bound() {

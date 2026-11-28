@@ -25,6 +25,12 @@ fn a_command_that_never_uses_the_index_loads_no_key() {
     run_here(&mut session, &paths, &mut log, &Command::from(commands::tabs::Open { path: pdf, page: None })).unwrap();
     assert!(!key_file.exists(), "an open took the key");
 
-    run_here(&mut session, &paths, &mut log, &Command::from(commands::text::IndexStatus { tab: TabRef::Active })).unwrap();
+    run_here(
+        &mut session,
+        &paths,
+        &mut log,
+        &Command::from(commands::text::IndexStatus { tab: TabRef::Active }),
+    )
+    .unwrap();
     assert!(key_file.exists(), "an index status is a use of the index, and takes the key");
 }

@@ -328,6 +328,7 @@ mod tests {
             }),
             recto_index::corpus::BuildLimits::default(),
             Plan::AppKeychain(AppKey::standing_in(held_shut)),
+            crate::caches_lease::CachesLease::assumed_for_tests(),
         );
         let finder = Finder::new(Some(indexer.clone()));
         let generation = finder.start(plan, "alpha", find::needle("alpha").unwrap());

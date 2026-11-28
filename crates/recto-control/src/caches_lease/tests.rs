@@ -1,18 +1,9 @@
 //! The caches lock: shared by every holder, never waited for, never had behind a removal's record, and let go however the descriptor is copied.
 
-use super::{CachesLease, another_process_holds, lock_path};
+use super::{CachesLease, another_process_holds, lock_path, state};
 use crate::removal_store::barrier::fixture::{Kind, seed};
 use crate::state::StatePaths;
 use recto_platform::local;
-use recto_testpdf::TempDir;
-
-/// A test state folder, made and ready.
-pub(crate) fn state() -> (TempDir, StatePaths) {
-    let dir = TempDir::new_in(&std::env::temp_dir().canonicalize().unwrap(), "recto-caches-lease-");
-    let paths = StatePaths::overridden(&dir.join("state")).unwrap();
-    paths.prepare().unwrap();
-    (dir, paths)
-}
 
 /// Whether an exclusive lock on the file can be had right now, by a descriptor of its own, which lets go again.
 fn exclusive_is_free(paths: &StatePaths) -> bool {
@@ -79,6 +70,9 @@ fn a_dropped_lease_lets_the_lock_go_while_a_copy_of_its_descriptor_is_open() {
         _ => panic!("the lease is had, so it holds its file"),
     };
     drop(lease);
-    assert!(exclusive_is_free(&paths), "the lock went with the drop, though a copy of the descriptor is still open");
+    assert!(
+        exclusive_is_free(&paths),
+        "the lock went with the drop, though a copy of the descriptor is still open"
+    );
     drop(copy);
 }

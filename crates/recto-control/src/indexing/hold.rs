@@ -6,7 +6,7 @@
 //! that same lock, after the last thing it does, and a [`KeyUse`]'s end notifies the same condvar, so "quiet" is seen, never inferred from "cancel sent". Past `until` the
 //! hold is let go and the answer says what's still going. No thread, no timer, no poll, no buffer: one flag, one counter and a condvar the queue has anyway.
 //!
-//! **Every starter refuses under the lock it takes:** `ask`, `note_asked`, the work loop's sweep and pop, `made_agent_folder`, and the counted key. A refusal looks like `stopped`
+//! **Every starter refuses under the lock it takes:** `ask`, `note_asked`, the work loop's sweep and pop, `made_agent_folder`, and the counted key. Each also refuses while this process doesn't have the caches lease ([`CachesLease::have`](crate::caches_lease::CachesLease::have), asked after the hold, so a held queue makes no system call). A refusal looks like `stopped`
 //! does: nothing's queued, nothing's said. A held `find_key` answers `None` at once and never waits, so Find reads pages live, as it does when no key is in hand.
 //!
 //! **On success the claims go,** this session's agent folders' locks, unlocked and closed, and nothing renamed (a retire would move what the plan pinned): the purge's probe
@@ -79,7 +79,7 @@ impl Shared {
     /// Counts one use of the key, unless the indexer is held: then none, and the answer is no key, at once.
     pub(super) fn begin_use(&self) -> Option<()> {
         let mut inner = self.lock();
-        if inner.on_hold {
+        if inner.on_hold || !self.caches.have() {
             return None;
         }
         inner.uses += 1;

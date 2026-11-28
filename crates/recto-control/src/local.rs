@@ -3,8 +3,8 @@
 use crate::log::ActivityLog;
 use crate::{levels, state::StatePaths};
 use recto_agent::index::{CacheUse, Indexing, JobState, KeyUse, ReadOnlyCorpus};
-use recto_index::corpus::CorpusKey;
 use recto_agent::{AgentError, Command, Level, Refused, acted_tab, allowed, refusal, run_supported, table, with_acted_tab};
+use recto_index::corpus::CorpusKey;
 use recto_session::{DocLoader, Session};
 use serde_json::Value;
 use std::path::Path;
@@ -17,7 +17,10 @@ pub fn run_here<L: DocLoader + Clone>(session: &mut Session<L>, paths: &StatePat
     let level = levels::current(paths);
     let acted = acted_tab(session, command);
     // What's been built gets read. Nothing lives long enough here to build one.
-    let corpus = KeyWhenUsed { paths, corpus: OnceLock::new() };
+    let corpus = KeyWhenUsed {
+        paths,
+        corpus: OnceLock::new(),
+    };
     let result = if allowed(level, command.access()) {
         run_supported(session, level, command, Some(&corpus), &crate::removal_store::ledger::ProvenanceOnly::of(paths))
     } else {

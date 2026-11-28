@@ -1,7 +1,8 @@
-//! Builds search indexes on demand, one at a time, whatever's open. **What triggers it is someone asking,** through `search`, `index` or `wait indexing-done`: never opening a tab or switching to one, so 200 open tabs cost nothing here. A tab holds nothing about its index: where a corpus stands is on disk under the file's key, and this holds only what's waiting and what's running.
+//! Builds search indexes on demand, one at a time, whatever's open. **What triggers it is someone asking,** through `search`, `index` or `wait indexing-done`: never opening a tab or switching to one, so 200 open tabs cost nothing here. **And only while this process has the caches lease** ([`crate::caches_lease`]): with a removal's record in the state folder, or its lock held, nothing starts a thread, not even the first sweep at launch, until an ask finds the lease had. A tab holds nothing about its index: where a corpus stands is on disk under the file's key, and this holds only what's waiting and what's running.
 //!
 //! The work is in a helper process, `recto-indexer`, at [`crate::helpers::HELPER_PRIORITY`], utility. The one thread here exists only while there's something to build. It starts the helper, sleeps until it's done, and takes the next. With nothing to build, there's no thread, no process and nothing to wake up for.
 
+use crate::caches_lease::CachesLease;
 use crate::find_keys::{self, Loaded, Plan};
 use recto_agent::Event;
 use recto_agent::index::{CacheUse, Indexing, JobState, KeyUse};
@@ -81,6 +82,8 @@ struct Shared {
     key_asked: std::sync::atomic::AtomicBool,
     limits: BuildLimits,
     runner: Box<dyn Runner>,
+    /// Whether this process may use the caches at all: the shared lock on `run/caches.lock`, and no removal's record at its take. Every starter asks it, under `inner`'s lock, after the hold.
+    caches: Arc<CachesLease>,
     inner: Mutex<Inner>,
     /// Told, under `inner`'s lock, when the thread has ended (`working` went false) or a key use ended. What a hold waits on ([`hold`]).
     ended: Condvar,
@@ -98,7 +101,7 @@ impl std::fmt::Debug for Indexer {
 }
 
 impl Indexer {
-    pub fn new(root: &Path, key_plan: Plan) -> Self {
+    pub fn new(root: &Path, key_plan: Plan, caches: Arc<CachesLease>) -> Self {
         // This process holds the Find key once an index is used, and pages' text: a crash leaves no image of its memory.
         recto_platform::find_key::forbid_core_dumps();
         let indexer = Self::with_limits(
@@ -108,19 +111,23 @@ impl Indexer {
             }),
             BuildLimits::default(),
             key_plan,
+            caches,
         );
-        // Only if there's something to do: an ordinary start stays one thread, with two looks at a folder. Text from before it was sealed goes at the first launch that can see it.
-        if corpus::old_folder_is_there(root) || corpus::plain_corpora_may_be_there(root) || corpus::agent_folders_may_be_there(root) {
+        // Only if there's something to do: an ordinary start stays one thread, with two looks at a folder. Text from before it was sealed goes at the first launch that can see it. And only with the caches lease, which a removal's record or a removal's lock withholds: the sweep then stays due, and the first ask that has the lease starts it.
+        if (corpus::old_folder_is_there(root) || corpus::plain_corpora_may_be_there(root) || corpus::agent_folders_may_be_there(root))
+            && indexer.0.caches.have()
+        {
             indexer.start_working(&mut indexer.0.lock());
         }
         indexer
     }
 
+    #[cfg(any(test, feature = "test-seams"))]
     pub fn with_runner(root: &Path, runner: Box<dyn Runner>) -> Self {
-        Self::with_limits(root, runner, BuildLimits::default(), Plan::Memory)
+        Self::with_limits(root, runner, BuildLimits::default(), Plan::Memory, CachesLease::assumed_for_tests())
     }
 
-    pub(crate) fn with_limits(root: &Path, runner: Box<dyn Runner>, limits: BuildLimits, key_plan: Plan) -> Self {
+    pub(crate) fn with_limits(root: &Path, runner: Box<dyn Runner>, limits: BuildLimits, key_plan: Plan, caches: Arc<CachesLease>) -> Self {
         Self(Arc::new(Shared {
             root: root.to_path_buf(),
             key_plan,
@@ -128,6 +135,7 @@ impl Indexer {
             key_asked: std::sync::atomic::AtomicBool::new(false),
             limits,
             runner,
+            caches,
             inner: Mutex::new(Inner {
                 sweep_due: true,
                 ..Inner::default()
@@ -197,7 +205,7 @@ impl Indexer {
     /// Asks for a build. Never blocks: the newest ask goes first, since that's whatever someone's looking at now, and past the cap the oldest gives way.
     pub fn ask(&self, job: IndexJob) {
         let mut inner = self.0.lock();
-        if inner.stopped || inner.on_hold || inner.running == Some(job.key) || Shared::failure(&mut inner, job.key).is_some() {
+        if inner.stopped || inner.on_hold || !self.0.caches.have() || inner.running == Some(job.key) || Shared::failure(&mut inner, job.key).is_some() {
             return;
         }
         inner.waiting.retain(|waiting| waiting.key != job.key);
@@ -376,7 +384,7 @@ impl Indexing for Indexer {
     fn made_agent_folder(&self, key: CorpusKey) -> bool {
         let mut inner = self.0.lock();
         // Held: no mark and no claim, so nothing of this session's is written for a removal to find, and the folder isn't written either. Both are under the lock the hold takes.
-        if inner.on_hold {
+        if inner.on_hold || !self.0.caches.have() {
             return false;
         }
         corpus::note_agent_folder(&self.0.root);
@@ -431,7 +439,7 @@ impl Indexing for Indexer {
 
     fn note_asked(&self) {
         let mut inner = self.0.lock();
-        if inner.sweep_due && !inner.stopped && !inner.on_hold {
+        if inner.sweep_due && !inner.stopped && !inner.on_hold && self.0.caches.have() {
             self.start_working(&mut inner);
         }
     }
@@ -797,14 +805,26 @@ mod tests {
         // Past 90 days, under the size.
         age(old, 91);
         age(recent, 1);
-        let by_age = Indexer::with_limits(&root, Box::new(Fails), generous, Plan::StateFile(temp.join("find.key")));
+        let by_age = Indexer::with_limits(
+            &root,
+            Box::new(Fails),
+            generous,
+            Plan::StateFile(temp.join("find.key")),
+            crate::caches_lease::CachesLease::assumed_for_tests(),
+        );
         by_age.note_asked();
         wait_until_gone(old);
         assert!(root.join(recent.hex()).exists(), "what's within its time stays");
         // 89 days is within it.
         build(old);
         age(old, 89);
-        let within = Indexer::with_limits(&root, Box::new(Fails), generous, Plan::StateFile(temp.join("find.key")));
+        let within = Indexer::with_limits(
+            &root,
+            Box::new(Fails),
+            generous,
+            Plan::StateFile(temp.join("find.key")),
+            crate::caches_lease::CachesLease::assumed_for_tests(),
+        );
         within.note_asked();
         let deadline = Instant::now() + Duration::from_secs(10);
         while within.0.lock().working && Instant::now() < deadline {
@@ -817,7 +837,13 @@ mod tests {
             max_total_bytes: corpus::folder_bytes(&root.join(recent.hex())) + 1,
             ..BuildLimits::default()
         };
-        let by_size = Indexer::with_limits(&root, Box::new(Fails), tight, Plan::StateFile(temp.join("find.key")));
+        let by_size = Indexer::with_limits(
+            &root,
+            Box::new(Fails),
+            tight,
+            Plan::StateFile(temp.join("find.key")),
+            crate::caches_lease::CachesLease::assumed_for_tests(),
+        );
         by_size.note_asked();
         wait_until_gone(old);
         assert!(root.join(recent.hex()).exists(), "the most recently used goes last");
@@ -845,7 +871,13 @@ mod tests {
             &BuildLimits::default(),
         )
         .unwrap();
-        let indexer = Indexer::with_limits(&root, Box::new(Changed), BuildLimits::default(), Plan::StateFile(temp.join("find.key")));
+        let indexer = Indexer::with_limits(
+            &root,
+            Box::new(Changed),
+            BuildLimits::default(),
+            Plan::StateFile(temp.join("find.key")),
+            crate::caches_lease::CachesLease::assumed_for_tests(),
+        );
         // Past the first sweep, with room to spare, so it's the run's own look that matters.
         indexer.ask(job(2));
         let deadline = Instant::now() + Duration::from_secs(10);
@@ -861,6 +893,7 @@ mod tests {
                 ..BuildLimits::default()
             },
             Plan::StateFile(temp.join("find.key")),
+            crate::caches_lease::CachesLease::assumed_for_tests(),
         );
         tight.0.lock().sweep_due = false;
         tight.ask(job(2));
@@ -886,7 +919,11 @@ mod tests {
         recto_platform::local::ensure_private_dir(&root).unwrap();
         // A mark of old folders to tidy, so a start sweeps.
         std::fs::create_dir_all(root.join("ab".repeat(32)).join("v3")).unwrap();
-        let indexer = Indexer::new(&root, Plan::AppKeychain(crate::find_keys::AppKey::standing_in(loader)));
+        let indexer = Indexer::new(
+            &root,
+            Plan::AppKeychain(crate::find_keys::AppKey::standing_in(loader)),
+            crate::caches_lease::CachesLease::assumed_for_tests(),
+        );
         let deadline = Instant::now() + Duration::from_secs(10);
         while indexer.0.lock().working && Instant::now() < deadline {
             std::thread::yield_now();
@@ -912,6 +949,7 @@ mod tests {
             Box::new(Fails),
             BuildLimits::default(),
             Plan::AppKeychain(crate::find_keys::AppKey::standing_in(never)),
+            crate::caches_lease::CachesLease::assumed_for_tests(),
         );
         assert_eq!(indexer.find_key_report(), json!({ "plan": "keychain", "source": null, "why": null }));
         assert_eq!(Indexing::find_key_report(&indexer), indexer.find_key_report(), "index status says the same");
@@ -978,7 +1016,7 @@ mod tests {
     #[test]
     #[cfg(target_os = "macos")]
     fn a_process_with_an_index_leaves_no_core() {
-        let _indexer = Indexer::new(Path::new("/nowhere"), Plan::Memory);
+        let _indexer = Indexer::new(Path::new("/nowhere"), Plan::Memory, crate::caches_lease::CachesLease::assumed_for_tests());
         assert_eq!(
             recto_platform::find_key::core_limit(),
             Some((0, 0)),
