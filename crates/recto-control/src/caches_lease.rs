@@ -1,7 +1,7 @@
 //! **The caches lock** (`docs/design/removal.md` §10, "Step 4 (quiescence) design", "Other processes" and "Pending at launch"): `run/caches.lock` in the state folder,
 //! beside `run/session-windowless.lock`, held **shared** by every process that uses the caches (the corpus and contents folders), one descriptor a process. A host
 //! takes it once, when its indexer or generator is built, and keeps it for its life ([`CachesLease::take`]); a `recto local` or `recto session` command takes it at its first use of the index
-//! and lets it go when the command ends (`LeasedCorpus`). A removal will take it exclusively (the next slice), which no process that holds it shared survives
+//! and lets it go when the command ends ([`LeasedCorpus`]). A removal will take it exclusively (the next slice), which no process that holds it shared survives
 //! unasked, and a process that can't have it starts on hold: every starter of both queues refuses, at once and without waiting, and the lock is tried again at its next ask or use ([`CachesLease::have`]).
 //!
 //! **The launch gate is in the same value.** If an unfinished removal's record (or anything unreadable at its name) is in the state folder when the lock is taken, the lock is never
@@ -16,6 +16,9 @@ use crate::state::StatePaths;
 use recto_platform::local;
 use std::fs::{File, TryLockError};
 use std::sync::{Mutex, PoisonError};
+
+mod leased;
+pub use leased::LeasedCorpus;
 
 /// The lock's place under the state folder, as `leftovers/leases.rs` names the windowless one.
 const CACHES_LOCK: [&str; 2] = ["run", "caches.lock"];

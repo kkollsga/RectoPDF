@@ -76,3 +76,63 @@ fn a_dropped_lease_lets_the_lock_go_while_a_copy_of_its_descriptor_is_open() {
     );
     drop(copy);
 }
+
+/// `recto local` and `recto session` run one command in a throwaway session on a test state folder, through `run_here`, as an agent at Full.
+fn run(
+    session: &mut recto_session::Session<recto_agent::DrawableLoader>,
+    paths: &StatePaths,
+    command: recto_agent::Command,
+) -> Result<serde_json::Value, recto_agent::AgentError> {
+    let mut log = crate::log::ActivityLog::new(paths);
+    crate::local::run_here(session, paths, &mut log, &command)
+}
+
+/// Failure: `recto local index clear` deletes the state folder's corpora from a process that holds no lock and no count, while a removal holds the caches in
+/// another process or has its record in the state folder, so the purge finds the folders gone, or the clear races it. Refused, for a tab and for `--all`, with
+/// `REMOVAL_BUSY` and `BUSY`; the corpus is still there; and the refused command held nothing past its end. With neither, `index clear --all` clears it, and holds
+/// nothing past its end either.
+#[test]
+fn recto_local_index_clear_during_a_removal_clears_nothing() {
+    use recto_agent::commands::{tabs::Open, text::IndexClear};
+    use recto_agent::{Code, Command, TabRef, exit};
+    let (dir, paths) = state();
+    crate::levels::store(&paths, recto_agent::Level::Full).unwrap();
+    let pdf = dir.join("mine.pdf");
+    std::fs::write(&pdf, recto_testpdf::pages(&[recto_testpdf::Page::new(recto_testpdf::text_lines(&["words"]))])).unwrap();
+    let key = recto_index::corpus::CorpusKey::of_file(&pdf).unwrap();
+    let find_key = recto_platform::find_key::FindKey::from_state_file(&paths.root.join("find.key")).unwrap();
+    recto_platform::local::ensure_private_dir(&paths.corpus).unwrap();
+    recto_index::corpus::build_text_corpus(&find_key, &paths.corpus, (key, Some(&pdf)), &[Some("words".to_string())]).unwrap();
+    let folder = paths.corpus.join(key.hex());
+    assert!(folder.exists(), "the corpus is built");
+    let mut session = recto_session::Session::new(recto_agent::DrawableLoader);
+    run(&mut session, &paths, Command::from(Open { path: pdf, page: None })).unwrap();
+    let clear = |all: bool, session: &mut _| run(session, &paths, Command::from(IndexClear { tab: TabRef::Active, all }));
+
+    // Another process holds the lock exclusively, as a removal does.
+    let other = another_process_holds(&paths);
+    for all in [false, true] {
+        let error = clear(all, &mut session).unwrap_err();
+        assert_eq!((error.code, error.exit), (Code::REMOVAL_BUSY, exit::BUSY), "held, all: {all}");
+        assert!(folder.exists(), "the corpus was cleared with the lock held (all: {all})");
+        other.unlock().unwrap();
+        other.try_lock().expect("the refused command held nothing past its end");
+    }
+    other.unlock().unwrap();
+    drop(other);
+
+    // A removal's record in the state folder.
+    seed(&paths.root, Kind::Pending(1));
+    for all in [false, true] {
+        let error = clear(all, &mut session).unwrap_err();
+        assert_eq!((error.code, error.exit), (Code::REMOVAL_BUSY, exit::BUSY), "record, all: {all}");
+        assert!(folder.exists(), "the corpus was cleared with a record there (all: {all})");
+        assert!(exclusive_is_free(&paths), "the refused command held the lock past its end (all: {all})");
+    }
+    std::fs::remove_dir_all(paths.root.join("removal")).unwrap();
+
+    // Neither: the clear is done, and the lock is let go at its end.
+    clear(true, &mut session).expect("cleared");
+    assert!(!folder.exists(), "the clear didn't clear");
+    assert!(exclusive_is_free(&paths), "the clear held the lock past its end");
+}
