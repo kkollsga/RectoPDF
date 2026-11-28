@@ -68,7 +68,6 @@ fn general(path: &str) -> String {
 /// What's allowed to differ across a restart, and why: one file per area under `restore/exceptions/`, each line a path, or the start of one, then its reason. It's short on purpose: anything else that differs is a bug, or goes here with its reason. Files, sorted, so branches adding to different places merge without a conflict (review T3).
 const EXCEPTIONS: &[(&str, &str)] = &[
     ("app", include_str!("restore/exceptions/app.txt")),
-    ("caches_lease", include_str!("restore/exceptions/caches_lease.txt")),
     ("find_key", include_str!("restore/exceptions/find_key.txt")),
     ("hangs", include_str!("restore/exceptions/hangs.txt")),
     ("memory", include_str!("restore/exceptions/memory.txt")),

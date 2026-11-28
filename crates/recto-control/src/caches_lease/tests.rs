@@ -182,3 +182,30 @@ fn a_pipe_at_the_locks_name_is_refused_at_once() {
         "the planted pipe was left alone"
     );
 }
+
+/// Failure: with a reader on the pipe the lease's open **succeeds** (a write-only open of a pipe with a reader doesn't wait or fail), and only the plain-file check keeps a pipe
+/// from being taken for the lock: the take then runs `flock` on a pipe, which says nothing about any other process, and the lease reads `shared`. Held by a reader
+/// opened first, so the open can't be what refuses it: `unopened`, at once.
+#[test]
+fn a_pipe_with_a_reader_is_refused_by_the_plain_file_check() {
+    use std::os::unix::fs::OpenOptionsExt;
+    let (_dir, paths) = state();
+    let made = std::process::Command::new("mkfifo").arg(lock_path(&paths)).status().expect("mkfifo");
+    assert!(made.success(), "a pipe at the lock's name");
+    let reader = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(lock_path(&paths))
+        .expect("a reader on the pipe");
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let at = paths.clone();
+    std::thread::spawn(move || {
+        let lease = CachesLease::take(&at);
+        let _ = sender.send((lease.report(), lease.have()));
+    });
+    let answer = receiver
+        .recv_timeout(std::time::Duration::from_secs(20))
+        .expect("the take waited on a pipe with a reader");
+    assert_eq!(answer, ("unopened", false), "a pipe was taken for the lock");
+    drop(reader);
+}

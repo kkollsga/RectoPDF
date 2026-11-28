@@ -23,6 +23,9 @@ pub(super) enum Before {
 }
 
 impl CachesLease {
+    /// **Only [`CachesQuiet`](crate::removal_store::CachesQuiet) calls this** (and [`Self::release_exclusive`], at its drop): nothing else may hold the lock exclusively, since a lease
+    /// that is held that way answers `have() == false` to its own queues. `a_lease_is_taken_exclusively_only_by_the_quiet` holds it.
+    ///
     /// Tries the exclusive lock once. `Ok` means no other process uses the caches and none will start until [`Self::release_exclusive`]; the lease answers `have() == false` meanwhile.
     pub(crate) fn take_exclusive(&self) -> Result<(), NotQuiet> {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
@@ -62,6 +65,8 @@ impl CachesLease {
         }
     }
 
+    /// **Only [`CachesQuiet`](crate::removal_store::CachesQuiet) calls this**, at its drop, after [`Self::take_exclusive`] gave `Ok`.
+    ///
     /// Lets the exclusive lock go and takes the shared one back, looking at the gate as `have` does. Does nothing when the lease isn't held exclusively.
     pub(crate) fn release_exclusive(&self) {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);

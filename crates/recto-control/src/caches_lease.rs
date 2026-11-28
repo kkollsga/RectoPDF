@@ -64,7 +64,9 @@ impl CachesLease {
 
     fn taken(paths: &StatePaths) -> State {
         let unopened = |why: &dyn std::fmt::Display| {
-            eprintln!("recto: the caches lock was not opened ({why}), so this process builds no index or contents text and says why in `qa state`.");
+            eprintln!(
+                "recto: the caches lock was not opened ({why}), so this process builds no index or contents text. `qa state` says `unopened`; the reason is this line only."
+            );
             State::Unopened
         };
         if paths.prepare().is_err() {
