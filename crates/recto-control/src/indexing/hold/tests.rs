@@ -1,6 +1,7 @@
 //! The indexer's hold, in process: the runner is injected, and every ordering is forced by a gate, never slept for.
 
 use super::super::*;
+use crate::caches_lease::CachesLease;
 use std::sync::Condvar;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
@@ -143,28 +144,32 @@ fn a_refused_hold_lets_go_and_the_next_ask_runs() {
     );
 }
 
-/// Failure: a held indexer starts something on its own, a build, a sweep, a key use or an agent's folder, so a removal's purge finds the corpus written again behind it. After the hold, none of the starters does anything: nothing runs, nothing's queued, no thread starts, no key is handed out, and no mark or claim is written.
-#[test]
-fn a_held_indexer_starts_nothing() {
-    let temp = recto_testpdf::TempDir::new_in(&std::env::temp_dir().canonicalize().unwrap(), "recto-held-");
+/// An indexer's folders for the starters' test: the corpus root and one corpus's paths, with the private folders made.
+fn folders(prefix: &str) -> (recto_testpdf::TempDir, PathBuf, corpus::CorpusPaths) {
+    let temp = recto_testpdf::TempDir::new_in(&std::env::temp_dir().canonicalize().unwrap(), prefix);
     let root = temp.join("corpus.noindex");
     let paths = corpus::CorpusPaths::new(&root, key(1));
     for dir in [root.as_path(), paths.dir.parent().unwrap(), &paths.dir, &paths.app] {
         recto_platform::local::ensure_private_dir(dir).unwrap();
     }
-    let runs = Arc::new(AtomicU32::new(0));
-    let indexer = Indexer::with_runner(&root, Box::new(Counts(Arc::clone(&runs))));
-    let hold = indexer.hold_for_removal(must_succeed()).expect("an indexer with nothing going is quiet");
+    (temp, root, paths)
+}
 
+/// Every starter of the indexer, asked of one that's turned away (held, or without the caches lease): nothing runs, nothing's queued, no thread starts, no key is handed out, no use is counted, and no mark or claim is written.
+fn assert_every_starter_refuses(indexer: &Indexer, root: &Path, paths: &corpus::CorpusPaths, runs: &AtomicU32) {
     indexer.ask(job(1));
-    Indexing::want(&indexer, Path::new("/nowhere/2.pdf"), key(2));
+    Indexing::want(indexer, Path::new("/nowhere/2.pdf"), key(2));
     // A sweep is due on a fresh indexer: asking for one starts the thread.
     assert!(indexer.0.lock().sweep_due);
     indexer.note_asked();
     assert_eq!(indexer.0.lock().thread_starts, 0, "a sweep's thread was started");
-    assert!(indexer.find_key().is_none(), "a held indexer handed out the key");
-    assert!(indexer.find_key_in_hand().is_none(), "a held indexer handed out the key it had in hand");
-    Indexing::made_agent_folder(&indexer, key(1));
+    assert!(indexer.find_key().is_none(), "a turned-away indexer handed out the key");
+    assert!(indexer.find_key_in_hand().is_none(), "a turned-away indexer handed out the key it had in hand");
+    assert!(Indexing::cache_use(indexer).is_none(), "a turned-away indexer counted a deleter's use");
+    assert!(
+        !Indexing::made_agent_folder(indexer, key(1)),
+        "a turned-away indexer let an agent's folder be written"
+    );
 
     assert_eq!(indexer.load(), (0, 0), "something was queued or running");
     {
@@ -175,14 +180,66 @@ fn a_held_indexer_starts_nothing() {
         assert!(inner.agent_folders.is_empty(), "an agent's folder was claimed");
     }
     assert!(!paths.agent.join(".session").exists(), "a claim file was made");
-    assert!(!corpus::agent_folders_may_be_there(&root), "the agents' mark was written");
+    assert!(!corpus::agent_folders_may_be_there(root), "the agents' mark was written");
     assert_eq!(runs.load(Ordering::SeqCst), 0, "the runner was called");
+}
 
-    // The same calls, with no hold, do all of it: the above is the hold's doing.
-    drop(hold);
-    Indexing::made_agent_folder(&indexer, key(1));
-    assert!(paths.agent.join(".session").exists() && corpus::agent_folders_may_be_there(&root));
+/// The same calls with nothing turning them away do all of it, so what the refusal held back is the refusal's doing.
+fn assert_starters_work(indexer: &Indexer, root: &Path, paths: &corpus::CorpusPaths) {
+    assert!(Indexing::made_agent_folder(indexer, key(1)));
+    assert!(paths.agent.join(".session").exists() && corpus::agent_folders_may_be_there(root));
     assert!(indexer.find_key().is_some());
+    assert!(Indexing::cache_use(indexer).is_some());
+}
+
+/// Failure: a held indexer starts something on its own, a build, a sweep, a key use or an agent's folder, so a removal's purge finds the corpus written again behind it. After the hold, none of the starters does anything: nothing runs, nothing's queued, no thread starts, no key is handed out, and no mark or claim is written.
+#[test]
+fn a_held_indexer_starts_nothing() {
+    let (_temp, root, paths) = folders("recto-held-");
+    let runs = Arc::new(AtomicU32::new(0));
+    let indexer = Indexer::with_runner(&root, Box::new(Counts(Arc::clone(&runs))));
+    let hold = indexer.hold_for_removal(must_succeed()).expect("an indexer with nothing going is quiet");
+    assert_every_starter_refuses(&indexer, &root, &paths, &runs);
+    drop(hold);
+    assert_starters_work(&indexer, &root, &paths);
+}
+
+/// Failure: an indexer in a process that doesn't have the caches lock (a removal holds it, in another process) starts a build, a sweep, a key use or an agent's folder, so the removal's purge finds the corpus written behind it by a second app or a `recto serve`. With the lock held by another descriptor, none of the starters does anything; once it's let go, the same calls do all of it.
+#[test]
+fn an_indexer_without_the_lease_starts_nothing() {
+    let (_temp, root, paths) = folders("recto-leaseless-");
+    let (_state, state_paths) = crate::caches_lease::state();
+    let other = crate::caches_lease::another_process_holds(&state_paths);
+    let runs = Arc::new(AtomicU32::new(0));
+    let indexer = Indexer::with_limits(
+        &root,
+        Box::new(Counts(Arc::clone(&runs))),
+        BuildLimits::default(),
+        Plan::Memory,
+        Arc::new(CachesLease::take(&state_paths)),
+    );
+    assert_every_starter_refuses(&indexer, &root, &paths, &runs);
+    other.unlock().unwrap();
+    assert_starters_work(&indexer, &root, &paths);
+}
+
+/// Failure: a start whose lease isn't had (a removal's record in the state folder, or its lock held) still starts the sweep's thread at construction, so the old text it tidies, or the corpora it clears, are touched behind a removal that is about to take them away. The sweep stays due, and the first ask that finds the lease had runs it.
+#[test]
+fn a_start_without_the_lease_sweeps_nothing_until_it_has_it() {
+    let (temp, _unused, _paths) = folders("recto-leaseless-sweep-");
+    let root = temp.join("corpus.noindex");
+    let old = root.join("ab".repeat(32)).join("v3");
+    std::fs::create_dir_all(&old).unwrap();
+    let (_state, state_paths) = crate::caches_lease::state();
+    let other = crate::caches_lease::another_process_holds(&state_paths);
+    let indexer = Indexer::new(&root, Plan::Memory, Arc::new(CachesLease::take(&state_paths)));
+    let hold = indexer.hold_for_removal(must_succeed()).expect("nothing is going, so the hold is had at once");
+    assert!(old.exists(), "the sweep ran without the lease");
+    assert_eq!(indexer.0.lock().thread_starts, 0, "a thread was started");
+    drop(hold);
+    other.unlock().unwrap();
+    indexer.note_asked();
+    wait_for(|| !old.exists(), || "the sweep didn't run once the lease was had".into());
 }
 
 /// Failure: a corpus read or an agent export that is under way when the walk asks for the hold isn't waited for, so its write of `app/used` or its pages lands after the walk has deleted the folder. A use of the key that is out keeps the hold from returning, and once it's dropped the hold is had.

@@ -250,6 +250,8 @@ fn only_the_gate_looks_at_the_record_and_only_a_few_ask_the_gate() {
             "removal_store::gate"
         ]),
         [
+            // The caches lease asks the gate once, at its take, and is never had while a removal's record is there.
+            "caches_lease.rs",
             "core/removal.rs",
             "core/saving.rs",
             "core/start.rs",

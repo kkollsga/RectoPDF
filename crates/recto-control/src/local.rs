@@ -1,8 +1,8 @@
 //! The in-process route: the same dispatch, the same levels and the same log as the socket, with no server. Tests and QA scripts use it. Tabs last only as long as this process.
 
+use crate::caches_lease::LeasedCorpus;
 use crate::log::ActivityLog;
 use crate::{levels, state::StatePaths};
-use recto_agent::index::ReadOnlyCorpus;
 use recto_agent::{AgentError, Command, Level, Refused, acted_tab, allowed, refusal, run_supported, table, with_acted_tab};
 use recto_session::{DocLoader, Session};
 use serde_json::Value;
@@ -13,11 +13,8 @@ pub fn run_here<L: DocLoader + Clone>(session: &mut Session<L>, paths: &StatePat
     crate::quiet::confine(session, paths);
     let level = levels::current(paths);
     let acted = acted_tab(session, command);
-    // What's been built gets read. Nothing lives long enough here to build one.
-    let corpus = ReadOnlyCorpus(
-        paths.corpus.clone(),
-        crate::find_keys::load(&crate::find_keys::plan(paths, crate::find_keys::Host::Cli)).key,
-    );
+    // What's been built gets read. Nothing lives long enough here to build one. The caches lock is taken at the command's first use of the index, and let go when it ends.
+    let corpus = LeasedCorpus::new(paths);
     let result = if allowed(level, command.access()) {
         run_supported(session, level, command, Some(&corpus), &crate::removal_store::ledger::ProvenanceOnly::of(paths))
     } else {
@@ -39,3 +36,6 @@ pub fn read_line(log: &mut ActivityLog, level: impl FnOnce() -> Level, line: &[u
     }
     read
 }
+
+#[cfg(test)]
+mod lazy_key_tests;

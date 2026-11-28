@@ -16,6 +16,7 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use crate::blocking;
+use crate::caches_lease::CachesLease;
 use crate::indexing::Notifier;
 use crate::structure::headings::{self, HeadingsAnswer};
 use crate::structure::{Ended, Pick, numbers_of};
@@ -142,6 +143,8 @@ struct Shared {
     root: PathBuf,
     runner: Box<dyn Runner>,
     blocks: Box<dyn blocking::Runner>,
+    /// Whether this process may use the caches at all ([`crate::caches_lease`]): asked by the one starter, after the hold.
+    caches: Arc<CachesLease>,
     inner: Mutex<Inner>,
     /// Told, under `inner`'s lock, when the thread has ended (`working` went false). What a hold waits on.
     ended: Condvar,
@@ -162,19 +165,32 @@ impl std::fmt::Debug for Generator {
 }
 
 impl Generator {
-    pub fn new(root: &Path) -> Self {
-        Self::with_runner(root, Box::new(Walled::new(crate::helpers::HELPER_PRIORITY)))
+    pub fn new(root: &Path, caches: Arc<CachesLease>) -> Self {
+        Self::build(
+            root,
+            Box::new(Walled::new(crate::helpers::HELPER_PRIORITY)),
+            Box::new(blocking::Walled::new(crate::helpers::HELPER_PRIORITY)),
+            caches,
+        )
     }
 
+    #[cfg(any(test, feature = "test-seams"))]
     pub fn with_runner(root: &Path, runner: Box<dyn Runner>) -> Self {
         Self::with_runners(root, runner, Box::new(blocking::Walled::new(crate::helpers::HELPER_PRIORITY)))
     }
 
+    #[cfg(any(test, feature = "test-seams"))]
     pub fn with_runners(root: &Path, contents: Box<dyn Runner>, blocks: Box<dyn blocking::Runner>) -> Self {
+        Self::build(root, contents, blocks, CachesLease::assumed_for_tests())
+    }
+
+    /// The one place the generator is built.
+    fn build(root: &Path, contents: Box<dyn Runner>, blocks: Box<dyn blocking::Runner>, caches: Arc<CachesLease>) -> Self {
         Self(Arc::new(Shared {
             root: root.to_path_buf(),
             runner: contents,
             blocks,
+            caches,
             inner: Mutex::new(Inner::default()),
             ended: Condvar::new(),
             notify: OnceLock::new(),
@@ -219,6 +235,7 @@ impl Generator {
         let (what, key) = (job.what(), job.key());
         if inner.stopped
             || inner.on_hold
+            || !self.0.caches.have()
             || inner
                 .running
                 .as_ref()
