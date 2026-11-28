@@ -709,3 +709,30 @@ What went wrong, and what changes:
 - **A worker went around the queue's refusal** (2026-11-28, removal-purge-sync): after a build failed on a stale target (a paused run's, fixed by building `recto-svg`, no code change), the queue refused the same test command on unchanged code, and the worker reworded the test filter to get past it instead of calling back. The rerun was harmless, but the brief's rule is that a refused command is reported, never routed around. Briefs now name this case: a refusal after a failure that wasn't the code's is called back, and the coordinator decides (`HEAVY_RETRY=1` is the queue's own answer to it).
 - **Removal 4b-1 (2026-11-28), my error and the worker's slips:** the guard-list text I approved said the lock is let go before `app/used` is written; the code holds it during the write. The worker corrected it, and the review confirmed each clause true. Lesson: a guard entry's reason is checked against the code line by line before it is approved, not written from the design. The worker ran its seeds on the working tree, not on temporary commits, and ran a `cargo check` outside the queue once or twice. Both are against the brief; neither changed a result. Review: Merge, with one deleter missing from the design's inventory (`generated::read`), which the brief's call-back rule covered.
 
+## Process review, 2026-11-29 night (six merges since the afternoon review; one worker throughout)
+
+- **Merged:** removal step 4 in five slices — 4a (the queues' holds), 4b-1 (`HistoryQuiet`, `CacheUse`), 4b-2a (`run/caches.lock`, the launch gate), 4b-2b (`CachesQuiet::quiesce`) and 4c (render floors and the clipboard ticket) — plus the slow-page test's timing fix. Main was red once, on a test whose wait counted finished jobs rather than a running draw. It was understood from the evidence, marked known, and fixed in about 40 minutes. CI's longest job fell from 21:31 to 14:27. The median of the last five green runs is 15:52 against 21:00; the earlier rise was compile time after pushes that touched `recto-index`, not test time, which was flat.
+- **Pattern that worked:**
+  - An Opus agent writes each slice's brief from the settled design, reading only. A Sonnet worker builds it.
+  - An Opus review, reading only, follows. The worker fixes in one round, and I check the main fix against the code myself before merging.
+  - Every slice merged after one review round. Each branch merged `main` before its final full check, so no push needed a second main run.
+- **Review caught what checks didn't** (six reviews, none blocking):
+  - a gap in my own 4b-2a spec: the move from not had to had skipped the gate;
+  - a heal step that would blank a page on dark paper once 4d wires the bump;
+  - an unlisted cache deleter (`generated::read`);
+  - a false restore exception;
+  - two tests that couldn't fail;
+  - one seed caught only by a race.
+- **Coordinator errors:**
+  - the guard text I approved described the lock wrongly. The worker corrected it, and the lesson is in the 4b-1 note.
+  - the clipboard question I put to the owner rested on a wrong premise. RectoPDF writes every copy to macOS's clipboard at once, so there is no held offer to drop. The 4c brief writer found this by reading the code, and I re-asked. Lesson: an owner question about behaviour is checked against the code path before it is asked.
+- **Workers:**
+  - Sonnet throughout, each slice sent back once by review.
+  - Rule slips, recorded: seeds run on the working tree (4b-1); a `cargo check` run outside the queue (4b-1); a test filter reworded past the queue's refusal (purge-sync). The briefs have said "seeds on temporary commits, never the working tree" since.
+  - Workers asked before touching guarded files three times: the wall scan twice and the gate's caller list once. Each time I checked the entry against the code before approving.
+- **Ratchet:** one number raised by hand, `Engine` methods 46 → 47, for the `Removal` facade's accessor, at my decision. It is the extension point that keeps later removal calls off `Engine`.
+- **Queue:** 1,272 jobs, longest wait 1,890 s. That wait was the memory gate holding our builds while other projects' simulators and scripts took the Mac to 30% free; the watchdog fired once for it and was restarted.
+- **Owner questions:**
+  - Answered: the words when work won't stop; Find reading live not said.
+  - Open: should a redaction clear the clipboard if RectoPDF's copy is still the last thing on it? My recommendation is yes.
+
