@@ -3,7 +3,7 @@
 //! (`Quiesce(ClipboardOffers)`). Each is a bump made under the lock that already owns that order, so the return of the call is the acknowledgment:
 //! no proof type, as nothing later takes one.
 //!
-//! Neither waits on a worker, holds a lock past its call, allocates or starts a thread, so the plan's walk thread calls them holding no session lock
+//! Neither waits on a worker, holds a lock past its call or starts a thread (`renders` makes one small list of the panes' page views, one `Vec`), so the plan's walk thread calls them holding no session lock
 //! (rule 3). Each is called again after the new version is installed (`PublishInvalidation`): a job or copy started between the two reads the old file
 //! and lands under the new order, and only a second bump refuses it. Both are idempotent and change nothing a person sees.
 
