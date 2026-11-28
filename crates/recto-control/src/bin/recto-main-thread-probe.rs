@@ -9,7 +9,7 @@ use std::sync::Arc;
 fn main() {
     let root = std::env::temp_dir().join(format!("recto-main-thread-probe-{}", std::process::id()));
     // A real lease, in a folder of its own: the test feature isn't in this program.
-    std::fs::create_dir_all(&root).expect("the probe's folder");
+    recto_platform::local::ensure_private_dir(&root).expect("the probe's folder, private as a state folder must be");
     let paths = StatePaths::overridden(&root).expect("the probe's state folder");
     let indexer = Indexer::new(&paths.corpus, Plan::Memory, Arc::new(CachesLease::take(&paths)));
     let on_main = recto_platform::thread::is_main_thread();
