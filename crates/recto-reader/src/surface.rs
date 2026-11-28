@@ -636,6 +636,7 @@ Engine::pub fn places(&self) -> (u64, Vec<(u32, SavedPlace)>)
 Engine::pub fn points(&self) -> Points<'_>
 Engine::pub fn qa(&self) -> Qa<'_> [qa feature only]
 Engine::pub fn reading_anchor(&self) -> Option<(u32, f64)>
+Engine::pub fn removal(&self) -> Removal<'_>
 Engine::pub fn report(&self) -> ReaderReport
 Engine::pub fn same_as(&self, other: &Self) -> bool
 Engine::pub fn selection(&self) -> Selection<'_>
@@ -826,6 +827,8 @@ ReaderCounts.pub jobs: u64
 ReaderCounts.pub viewport_steps: u64
 ReaderReport (pub struct)
 ReaderReport.(pub Value)
+Removal (pub struct, derives Clone, Copy)
+Removal::pub fn raise_floors(&self) -> u32
 Renew (pub(crate) enum, derives Clone, Copy, Debug, PartialEq, Eq)
 Running (pub(super) struct, derives Debug)
 SavedPlace (pub struct, derives Clone, Copy, Debug, PartialEq)
@@ -948,6 +951,7 @@ WorkerFigures::pub fn starved(&self) -> (u32, u32)
 WorkerFigures::pub fn walled(&self) -> u32
 Zoom (pub enum, derives Clone, Copy, Debug, PartialEq)
 fn (pub(crate)) pub(crate) fn drop_look(reader: &mut Reader, file: &Path, source_page: u32)
+fn (pub(crate)) pub(crate) fn drop_look_if_kept(reader: &mut Reader, tab: u32, generation: u64, file: &Path, source_page: u32)
 fn (pub(crate)) pub(crate) fn finding(reader: &Reader) -> bool
 fn (pub(crate)) pub(crate) fn found(reader: &mut Reader, tab: u32, serial: u32, number: u32, rect: Rect) -> bool
 fn (pub(crate)) pub(crate) fn let_go(reader: &mut Reader) -> bool
@@ -957,6 +961,7 @@ fn (pub(crate)) pub(crate) fn on_dark_paper(reader: &mut Reader) -> Option<(Vec<
 fn (pub(crate)) pub(crate) fn pages_on_show(reader: &mut Reader) -> Option<(Vec<(std::path::PathBuf, u32)>, u64)>
 fn (pub(crate)) pub(crate) fn picked(reader: &Reader) -> Option<(u32, ImagePick)>
 fn (pub(crate)) pub(crate) fn put_hidden(sets: &mut HiddenSets, tab: u32, file: PathBuf, set: Option<Arc<HiddenAnnots>>) -> Vec<u32>
+fn (pub(crate)) pub(crate) fn raise_floors(reader: &mut Reader) -> u32
 fn (pub(crate)) pub(crate) fn redraw_own_pages(reader: &mut Reader, tab: u32, file_pages: &[u32])
 fn (pub(crate)) pub(crate) fn set(reader: &mut Reader, tab: u32, on: bool) -> bool
 fn (pub(crate)) pub(crate) fn set_band(reader: &mut Reader, band: Option<(u32, u16, u16)>)

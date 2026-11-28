@@ -370,9 +370,12 @@ pub enum Writer {
     IndexJobs,
     HeadingJobs,
     AgentExports,
+    /// Every page view's drawing, text and link jobs asked for before the bump. The adapter is `recto-app`'s `core/removal/quiet.rs` `renders`, which
+    /// raises each held view's floor (`recto-reader`'s `tiles/removal.rs`); it returns when the bump is made and waits for no worker.
     Renders,
     /// The snapshot tool's and text copy's offers (`recto-app/src/core/snapshot_tool.rs`). A snapshot of the old version still being made must
-    /// not publish after the clear. What happens to an offer already held is undecided (an owner question), and its adapter waits.
+    /// not publish after the clear. The adapter is `recto-app`'s `core/removal/quiet.rs` `offers` (`Tool::raise_ticket_for_removal`). What happens to an
+    /// offer already on the clipboard is undecided (an owner question): the held offer is not dropped here.
     ClipboardOffers,
 }
 

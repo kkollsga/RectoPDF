@@ -16,6 +16,7 @@ mod links;
 mod look;
 mod points;
 mod qa_holds;
+mod removal;
 mod run;
 mod selection;
 mod waking;
@@ -28,6 +29,7 @@ pub use points::Points;
 use qa_holds::Ask;
 #[cfg(any(test, feature = "qa"))]
 pub use qa_holds::{Ask, Qa};
+pub use removal::Removal;
 use run::run_guarded;
 pub use selection::Selection;
 pub use waking::Wake;

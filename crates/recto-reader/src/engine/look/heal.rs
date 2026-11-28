@@ -132,10 +132,11 @@ pub(super) fn landed(shared: &Shared, open: &mut OpenDoc, job: crate::tiles::Job
         job_ended_with(shared, job, Outcome::Cancelled, false, |_| {});
         return;
     }
-    let (file, source_page) = (job.file.clone(), job.source_page);
+    let (file, source_page, tab, generation) = (job.file.clone(), job.source_page, job.tab, job.generation);
     if matches!(outcome, Outcome::Drawn { .. }) {
+        // Not for a job `finish` will refuse (planned before a removal's bump): its new preview isn't kept, and the old tiles must stay.
         job_ended_with(shared, job, outcome, false, |reader| {
-            crate::tiles::relook::drop_look(reader, &file, source_page)
+            crate::tiles::relook::drop_look_if_kept(reader, tab, generation, &file, source_page)
         });
     } else {
         open.looks.put_back(source_page, kept, now);

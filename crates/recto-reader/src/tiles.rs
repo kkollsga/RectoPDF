@@ -27,6 +27,7 @@ mod plan;
 mod pointer;
 mod refresh;
 pub(crate) mod relook;
+pub(crate) mod removal;
 mod report;
 mod scratch;
 mod wake;

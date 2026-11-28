@@ -1,5 +1,5 @@
 use super::*;
-use crate::tiles::relook::{drop_look, stand_in_plan};
+use crate::tiles::relook::{drop_look, drop_look_if_kept, stand_in_plan};
 
 /// A dark-paper reader on three pages with every picture drawn and attached, and a warm second tab on the same file with its own: the second tab's page 0 has tiles and a preview of the old look, as the first has.
 fn two_tabs_on_one_file() -> Reader {
@@ -88,4 +88,38 @@ fn a_changed_look_leaves_no_old_tile_and_no_bare_frame() {
     reader.applied();
     let next = a_draw_job(&mut reader, DrawKind::Tile);
     assert_eq!(next.position, 0, "page 0's tiles are drawn next, by the new look");
+}
+
+/// Failure (review of 4c): a removal's bump during a heal step blanks a page on dark paper. The step's new preview was planned before the bump, so
+/// `finish` refuses it, but the old look's tiles were dropped first (the thread's `before` runs ahead of `finish`), and nothing is on the page until it is
+/// asked for again. With a bump between the plan and the landing, the old tiles are still held and attached, and the refused preview is not kept. Seen
+/// failing with the drop made whatever the floor (`drop_look` for `drop_look_if_kept`).
+#[test]
+fn a_bump_during_a_heal_step_leaves_the_pages_old_tiles() {
+    let mut reader = two_tabs_on_one_file();
+    let file = PathBuf::from("/d/a.pdf");
+    let (tab, held) = (1, drawn_of(&reader, 1, 0));
+    assert!(!held.is_empty());
+    let job = stand_in_plan(&mut reader, &file, 0)
+        .expect("a preview can be drawn at this zoom")
+        .ready()
+        .expect("a surface");
+    reader.work.note_started(&job, None);
+    crate::tiles::removal::raise_floors(&mut reader);
+    reader.host.take_ops();
+    // The thread's one call, as `heal::landed` makes it.
+    drop_look_if_kept(&mut reader, tab, job.generation, &file, 0);
+    reader.finish(
+        job,
+        Outcome::Drawn {
+            kind: TileKind::Colour,
+            low_res: None,
+        },
+    );
+    assert_eq!(drawn_of(&reader, 1, 0), held, "the page keeps what it showed");
+    assert!(
+        reader.host.ops.iter().all(|op| !matches!(op, Op::Detach { .. })),
+        "nothing is taken off the screen: {:?}",
+        reader.host.ops
+    );
 }

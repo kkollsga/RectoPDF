@@ -19,6 +19,7 @@ mod marks;
 mod place;
 mod pointer;
 mod relook;
+mod removal;
 mod wake;
 mod zoom;
 

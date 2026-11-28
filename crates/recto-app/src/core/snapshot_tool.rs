@@ -707,6 +707,32 @@ impl Tool {
         // The ticket first: `jobs` comes before `ready` ([`Tool`]'s lock order), as an answer holds `jobs` while it puts its own in `ready`.
         let ticket = lock(&self.jobs).ticket();
         self.text_ticket.fetch_max(ticket, Ordering::SeqCst);
+        self.newest_ask(ticket);
+    }
+
+    /// **A removal quiesces the clipboard's offers** (`docs/design/removal.md`, "Renders and offers (4c)"): everything asked for before now, of any
+    /// document, is refused when it lands, and an offer that has landed and isn't taken by the host yet is dropped, as a newer copy would. It is
+    /// [`Self::text_asked`] without `text_ticket`: a plain Copy asked before the removal must not become the newest ask and have its old text offered after
+    /// it. Says whether a landed offer was dropped. What's already on the clipboard isn't touched. Takes `jobs` and then `ready`, each alone, as every ask does.
+    pub(crate) fn raise_ticket_for_removal(&self) -> bool {
+        let ticket = lock(&self.jobs).ticket();
+        self.newest_ask(ticket)
+    }
+
+    /// **Takes back a line just said for the offer put at `ticket`, if a newer ask has been made since** (a plain Copy, a removal's bump). Such an ask may
+    /// have taken the offer out of `ready` in the gap between `offer_ready` and the line being said, and cleared a notice that wasn't there yet; the
+    /// line is then stale ("Copied." for an offer that was dropped). The ask raises `ready_ticket` under `ready` before it clears, so one that cleared
+    /// first is seen here and one that comes after clears it itself. Taken alone, never under `ready`.
+    fn unsay_if_superseded(&self, ticket: u64) {
+        if self.ready_ticket.load(Ordering::SeqCst) > ticket {
+            lock(&self.refused).take();
+            lock(&self.notice).take();
+        }
+    }
+
+    /// The body both asks share: `ticket` is the newest ask, so what's in `ready` is replaced by it and what is asked for before it is refused on landing.
+    /// Whether an offer was dropped.
+    fn newest_ask(&self, ticket: u64) -> bool {
         let mut ready = lock(&self.ready);
         self.ready_ticket.fetch_max(ticket, Ordering::SeqCst);
         let replaced = ready.take().is_some();
@@ -716,6 +742,7 @@ impl Tool {
             lock(&self.refused).take();
             lock(&self.notice).take();
         }
+        replaced
     }
 
     /// The oldest Copy Link's command has been answered: whether its address was put, for what's said ([`super::copy_link::answered`]).
@@ -1028,6 +1055,7 @@ fn publish(tool: &Tool, job: Job, result: &Result<Value, AgentError>, made: Opti
     );
     if put {
         say(tool);
+        tool.unsay_if_superseded(ticket);
     } else {
         lock(&tool.notice).take();
         lock(&tool.refused).take();
@@ -1545,6 +1573,126 @@ mod tests {
         recto_testpdf::returns_in_time("a plain copy against a landing snapshot", move || {
             lander.join().expect("the lander");
             copier.join().expect("the copier");
+        });
+    }
+
+    /// Failure (review of 4c, item 4): a bump (or a plain Copy) that takes the landed offer out of `ready` in the gap between its put and the line being
+    /// said clears a notice that isn't there yet, and "Copied." is then said for an offer that was dropped. The line is taken back; with no newer ask it stays.
+    /// Seen failing with `unsay_if_superseded` doing nothing.
+    #[test]
+    fn a_line_said_after_a_bump_took_the_offer_is_taken_back() {
+        let tool = Tool::default();
+        lock(&tool.jobs).offer(job(1.0)).expect("it starts");
+        let ticket = lock(&tool.jobs).running_ticket;
+        let offered = || Offered {
+            serial: 0,
+            items: vec![ClipItem::Ready {
+                uti: extract::UTI_PNG,
+                bytes: vec![1],
+            }],
+            promise: None,
+        };
+        // As `publish` goes: put, then (here, the bump) in the gap, then the line.
+        assert!(tool.offer_ready(ticket, offered()));
+        assert!(tool.raise_ticket_for_removal(), "the offer is dropped in the gap");
+        tool.say("Copied.", false);
+        tool.unsay_if_superseded(ticket);
+        assert!(lock(&tool.notice).is_none(), "no line for an offer that is gone");
+        // Control: with no ask in the gap the line stays.
+        let tool = Tool::default();
+        lock(&tool.jobs).offer(job(1.0)).expect("it starts");
+        let ticket = lock(&tool.jobs).running_ticket;
+        assert!(tool.offer_ready(ticket, offered()));
+        tool.say("Copied.", false);
+        tool.unsay_if_superseded(ticket);
+        assert!(lock(&tool.notice).is_some());
+    }
+
+    /// Failure (a removal's bump, C1): a snapshot or a Copy Link asked before the removal and landing after it puts a picture or an address of the old
+    /// version on the clipboard. Neither is put; the snapshot says nothing (its "Copying…" line goes) and the link is said not to be copied. Seen failing
+    /// with `raise_ticket_for_removal` not raising `ready_ticket`.
+    #[test]
+    fn a_snapshot_and_a_copy_link_asked_before_the_bump_are_not_put_after_it() {
+        let tool = Tool::default();
+        lock(&tool.jobs).offer(job(1.0)).expect("it starts");
+        let snapshot = lock(&tool.jobs).running_ticket;
+        tool.link_asked();
+        assert!(!tool.raise_ticket_for_removal(), "nothing had landed to drop");
+        assert!(!snapshot_lands(&tool, snapshot), "the snapshot asked before the bump is not put");
+        assert!(lock(&tool.notice).is_none() && lock(&tool.refused).is_none(), "and says nothing");
+        assert!(!tool.offer_link("file:///a.pdf#page=1".into()), "the link asked before the bump is not put");
+        assert!(!tool.link_answered(true), "and is said not to be copied");
+        assert!(on_the_clipboard(&tool).is_empty());
+    }
+
+    /// Failure (C2): a plain Copy asked before the removal, whose text is made after it, is offered: the bump became the Copy's own ask, so the old
+    /// version's text reaches the clipboard after the removal started. Seen failing with the bump setting `text_ticket` (calling `text_asked`).
+    #[test]
+    fn a_plain_copy_asked_before_the_bump_has_no_text_offered_after_it() {
+        let tool = Tool::default();
+        tool.text_asked();
+        tool.raise_ticket_for_removal();
+        assert!(tool.take_offer_with(|| Some("old text".into())).is_none(), "asked before the bump, so refused");
+        // Control: with no bump the same Copy is offered.
+        let tool = Tool::default();
+        tool.text_asked();
+        assert!(tool.take_offer_with(|| Some("text".into())).is_some());
+    }
+
+    /// Failure (C3): an offer that has landed and isn't taken by the host yet is handed to it after the removal started, a picture of the old version, with
+    /// its "Copied." line. It is dropped, and the line with it. Seen failing with `ready.take()` left out of the bump.
+    #[test]
+    fn an_offer_waiting_for_the_host_is_dropped_by_the_bump() {
+        let tool = Tool::default();
+        lock(&tool.jobs).offer(job(1.0)).expect("it starts");
+        let snapshot = lock(&tool.jobs).running_ticket;
+        assert!(snapshot_lands(&tool, snapshot));
+        assert!(lock(&tool.notice).is_some(), "said when put");
+        assert!(tool.raise_ticket_for_removal(), "a landed offer was dropped");
+        assert!(on_the_clipboard(&tool).is_empty());
+        assert!(lock(&tool.notice).is_none(), "its line goes with it");
+        assert!(tool.take_offer(&[]).is_none(), "the host is given nothing");
+    }
+
+    /// Failure (C4): the bump leaves `ready_ticket` out of reach (at the top of the range, say), so no copy asked after it is ever put again in the session.
+    /// A snapshot, a Copy Link and a plain Copy asked after the bump are all put. Seen failing with `ready_ticket` set to `u64::MAX`.
+    #[test]
+    fn a_copy_asked_after_the_bump_is_put() {
+        let tool = Tool::default();
+        tool.raise_ticket_for_removal();
+        lock(&tool.jobs).offer(job(1.0)).expect("it starts");
+        let snapshot = lock(&tool.jobs).running_ticket;
+        assert!(snapshot_lands(&tool, snapshot));
+        assert_eq!(on_the_clipboard(&tool), [extract::UTI_PNG]);
+        tool.link_asked();
+        assert!(tool.offer_link("file:///a.pdf#page=1".into()));
+        tool.raise_ticket_for_removal();
+        tool.text_asked();
+        assert!(tool.take_offer_with(|| Some("text".into())).is_some());
+    }
+
+    /// Failure (rule 3, C5): the bump takes `ready` and then `jobs`, as a plain Copy once did, while a snapshot's answer holds `jobs` and takes `ready`, so
+    /// both wait on each other for good and the window stops answering. Seen hanging to the guard with the ticket taken under `ready`.
+    #[test]
+    fn a_bump_while_a_snapshot_lands_never_deadlocks() {
+        let tool = std::sync::Arc::new(Tool::default());
+        let landing = std::sync::Arc::clone(&tool);
+        let lander = std::thread::spawn(move || {
+            for ticket in 1..=3000u64 {
+                let jobs = lock(&landing.jobs);
+                snapshot_lands(&landing, ticket * 1000);
+                drop(jobs);
+            }
+        });
+        let bumping = std::sync::Arc::clone(&tool);
+        let bumper = std::thread::spawn(move || {
+            for _ in 0..3000 {
+                bumping.raise_ticket_for_removal();
+            }
+        });
+        recto_testpdf::returns_in_time("a bump against a landing snapshot", move || {
+            lander.join().expect("the lander");
+            bumper.join().expect("the bumper");
         });
     }
 
