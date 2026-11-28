@@ -25,11 +25,11 @@ mod workers;
 pub use keys::{FileIdentity, Keyring, MAX_KEYS};
 pub use links::Links;
 pub use points::Points;
-pub use removal::Removal;
 #[cfg(not(any(test, feature = "qa")))]
 use qa_holds::Ask;
 #[cfg(any(test, feature = "qa"))]
 pub use qa_holds::{Ask, Qa};
+pub use removal::Removal;
 use run::run_guarded;
 pub use selection::Selection;
 pub use waking::Wake;
