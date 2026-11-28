@@ -16,6 +16,7 @@ mod links;
 mod look;
 mod points;
 mod qa_holds;
+mod removal;
 mod run;
 mod selection;
 mod waking;

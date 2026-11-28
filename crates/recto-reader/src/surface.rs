@@ -635,6 +635,7 @@ Engine::pub fn note(&self) -> Option<String>
 Engine::pub fn places(&self) -> (u64, Vec<(u32, SavedPlace)>)
 Engine::pub fn points(&self) -> Points<'_>
 Engine::pub fn qa(&self) -> Qa<'_> [qa feature only]
+Engine::pub fn raise_floors_for_removal(&self) -> u32
 Engine::pub fn reading_anchor(&self) -> Option<(u32, f64)>
 Engine::pub fn report(&self) -> ReaderReport
 Engine::pub fn same_as(&self, other: &Self) -> bool
@@ -957,6 +958,7 @@ fn (pub(crate)) pub(crate) fn on_dark_paper(reader: &mut Reader) -> Option<(Vec<
 fn (pub(crate)) pub(crate) fn pages_on_show(reader: &mut Reader) -> Option<(Vec<(std::path::PathBuf, u32)>, u64)>
 fn (pub(crate)) pub(crate) fn picked(reader: &Reader) -> Option<(u32, ImagePick)>
 fn (pub(crate)) pub(crate) fn put_hidden(sets: &mut HiddenSets, tab: u32, file: PathBuf, set: Option<Arc<HiddenAnnots>>) -> Vec<u32>
+fn (pub(crate)) pub(crate) fn raise_floors(reader: &mut Reader) -> u32
 fn (pub(crate)) pub(crate) fn redraw_own_pages(reader: &mut Reader, tab: u32, file_pages: &[u32])
 fn (pub(crate)) pub(crate) fn set(reader: &mut Reader, tab: u32, on: bool) -> bool
 fn (pub(crate)) pub(crate) fn set_band(reader: &mut Reader, band: Option<(u32, u16, u16)>)
