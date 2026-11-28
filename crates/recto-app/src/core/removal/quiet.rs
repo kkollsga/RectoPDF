@@ -15,7 +15,7 @@ use recto_reader::Engine;
 // Nothing calls it in production until 4d's carrier does (`removal.md`, "Step 4c as built"); the headless test calls it.
 #[allow(dead_code)]
 pub(crate) fn renders(engine: &Engine, panes: &Panes) -> u32 {
-    panes.engines(engine).iter().map(|engine| engine.selection().raise_floors_for_removal()).sum()
+    panes.engines(engine).iter().map(|engine| engine.removal().raise_floors()).sum()
 }
 
 /// **Refuses every copy asked for before now** and drops one that landed and the host hasn't taken (`Tool::raise_ticket_for_removal`): whether one was

@@ -636,6 +636,7 @@ Engine::pub fn places(&self) -> (u64, Vec<(u32, SavedPlace)>)
 Engine::pub fn points(&self) -> Points<'_>
 Engine::pub fn qa(&self) -> Qa<'_> [qa feature only]
 Engine::pub fn reading_anchor(&self) -> Option<(u32, f64)>
+Engine::pub fn removal(&self) -> Removal<'_>
 Engine::pub fn report(&self) -> ReaderReport
 Engine::pub fn same_as(&self, other: &Self) -> bool
 Engine::pub fn selection(&self) -> Selection<'_>
@@ -826,6 +827,8 @@ ReaderCounts.pub jobs: u64
 ReaderCounts.pub viewport_steps: u64
 ReaderReport (pub struct)
 ReaderReport.(pub Value)
+Removal (pub struct, derives Clone, Copy)
+Removal::pub fn raise_floors(&self) -> u32
 Renew (pub(crate) enum, derives Clone, Copy, Debug, PartialEq, Eq)
 Running (pub(super) struct, derives Debug)
 SavedPlace (pub struct, derives Clone, Copy, Debug, PartialEq)
@@ -859,7 +862,6 @@ Selection::pub fn is_over_text(&self, x: f64, y: f64) -> bool
 Selection::pub fn let_go_image(&self) -> bool
 Selection::pub fn notice(&self) -> Option<Notice>
 Selection::pub fn press(&self, x: f64, y: f64, clicks: u32, shift: bool) -> Vec<Op>
-Selection::pub fn raise_floors_for_removal(&self) -> u32
 Selection::pub fn release(&self) -> Vec<Op>
 Selection::pub fn restore(&self, from: (u32, u32), to: (u32, u32))
 Selection::pub fn reveal(&self, page: u32, start: u32, end: u32)

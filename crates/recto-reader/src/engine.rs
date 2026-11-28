@@ -25,6 +25,7 @@ mod workers;
 pub use keys::{FileIdentity, Keyring, MAX_KEYS};
 pub use links::Links;
 pub use points::Points;
+pub use removal::Removal;
 #[cfg(not(any(test, feature = "qa")))]
 use qa_holds::Ask;
 #[cfg(any(test, feature = "qa"))]
