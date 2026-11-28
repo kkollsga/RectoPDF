@@ -1,0 +1,1 @@
+caches_lease About this process: its lock on the caches is taken as the host is built, and a launch that starts while the last one is still letting go of it is on hold until its first use finds it free.

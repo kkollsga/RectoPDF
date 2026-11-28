@@ -22,6 +22,10 @@ pub enum NotQuiet {
     AlreadyHeld,
     /// Something was still going at the bound: the queue's thread is there (`building`: a build, or a sweep or a clean-up that runs on it), or `uses` are out (of the Find key, or of the caches by a deleter). A build it stopped stays stopped.
     StillRunning { building: bool, uses: u32 },
+    /// Another process has the caches (its shared lock on `run/caches.lock` is held, so the exclusive one was refused, tried once): a removal waits for it, and nothing here was changed.
+    OtherProcess,
+    /// This process has no lease to take exclusively (the lock couldn't be opened, or the lease isn't the queues' own): no removal can prove the caches quiet from here.
+    NoLease,
 }
 
 /// The indexer, held for a removal. Dropping it lets asks run again. It's one clone of the queue's handle: no thread, timer or buffer.
@@ -37,6 +41,13 @@ impl std::fmt::Debug for IndexHold {
 impl Drop for IndexHold {
     fn drop(&mut self) {
         self.0.0.lock().on_hold = false;
+    }
+}
+
+impl IndexHold {
+    /// The lease the held queue asks before it starts anything, for `CachesQuiet` to check it is the one it takes exclusively.
+    pub(crate) fn lease(&self) -> &Arc<CachesLease> {
+        &self.0.0.caches
     }
 }
 

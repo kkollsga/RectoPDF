@@ -27,6 +27,13 @@ impl Drop for GenHold {
     }
 }
 
+impl GenHold {
+    /// The lease the held queue asks before it starts anything, for `CachesQuiet` to check it is the one it takes exclusively.
+    pub(crate) fn lease(&self) -> &Arc<CachesLease> {
+        &self.0.0.caches
+    }
+}
+
 impl Generator {
     /// Holds the generator for a removal's walk. The return is the acknowledgment that no job is running or writing, and none will start until the hold is dropped. On the walk's own
     /// thread, never the UI's: it waits, at most until `until`.

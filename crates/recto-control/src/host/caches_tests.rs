@@ -34,6 +34,8 @@ fn a_host_shares_one_lease_and_a_pending_removal_keeps_both_queues_on_hold() {
     let host = built(&paths);
     let after = recto_platform::open_handle_count().unwrap();
     assert_eq!(after, before + 1, "one descriptor for the process, which is the lease; both queues share it");
+    assert_eq!(host.caches_report(), "shared", "`qa state` says the lease is had");
+    assert!(host.caches_lease().is_some());
     let held = recto_platform::local::open_private_for_writing(&lock_path(&paths), true).unwrap();
     assert!(held.try_lock().is_err(), "the host holds the caches lock shared");
     drop(held);
@@ -50,6 +52,7 @@ fn a_host_shares_one_lease_and_a_pending_removal_keeps_both_queues_on_hold() {
     let before = recto_platform::open_handle_count().unwrap();
     let host = built(&paths);
     assert_eq!(recto_platform::open_handle_count().unwrap(), before, "a gated lease holds no descriptor");
+    assert_eq!(host.caches_report(), "gated", "`qa state` says why nothing is built");
     let indexer = host.indexer.as_ref().unwrap();
     // The hold waits for any thread the launch started: with the gate, none was.
     let hold = indexer.hold_for_removal(must_succeed()).expect("nothing is going, so the hold is had at once");
@@ -61,4 +64,13 @@ fn a_host_shares_one_lease_and_a_pending_removal_keeps_both_queues_on_hold() {
     let generator = host.generator().unwrap();
     generator.want_as_person(Path::new("/nowhere/1.pdf"), key(1), 3);
     assert_eq!(generator.state(key(1)), GenState::Idle, "a contents ask was taken");
+}
+
+/// Failure: a host with no indexer or generator reports a lease it doesn't have, so `qa state` says "shared" for a process that holds no lock.
+#[test]
+fn a_host_without_queues_has_no_lease_to_report() {
+    let (_dir, paths) = state();
+    let host = SessionHost::on_state(&paths, recto_agent::DrawableLoader);
+    assert!(host.caches_lease().is_none());
+    assert_eq!(host.caches_report(), serde_json::Value::Null);
 }

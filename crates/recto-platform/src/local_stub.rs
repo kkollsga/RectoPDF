@@ -206,6 +206,10 @@ pub fn open_private_for_writing(_path: &Path, _append: bool) -> io::Result<File>
     unsupported()
 }
 
+pub fn open_private_lock_file(_path: &Path) -> io::Result<File> {
+    unsupported()
+}
+
 pub fn make_private_file(_path: &Path) -> io::Result<()> {
     unsupported()
 }

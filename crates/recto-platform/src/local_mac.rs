@@ -360,8 +360,24 @@ pub fn write_private_file_durably(path: &Path, bytes: &[u8]) -> io::Result<()> {
 
 /// Opens a file of ours for writing, making it mode 0600 if it's new, with a planted link at its name not followed. Nothing's cut short: where to write is the caller's to say.
 pub fn open_private_for_writing(path: &Path, append: bool) -> io::Result<File> {
+    open_private_writer(path, append, 0)
+}
+
+/// Opens a file of ours to hold a lock on, as [`open_private_for_writing`] does (appending, made 0600, a link not followed) and **without waiting on a pipe**: a FIFO at the name
+/// opens at once (`O_NONBLOCK`) and is then refused, since only a plain file can carry a lock that means anything. Never writes: the descriptor is for `flock`.
+pub fn open_private_lock_file(path: &Path) -> io::Result<File> {
+    let file = open_private_writer(path, true, libc::O_NONBLOCK)?;
+    if file.metadata()?.is_file() {
+        Ok(file)
+    } else {
+        Err(io::Error::from(io::ErrorKind::InvalidInput))
+    }
+}
+
+/// The one open of the two above: `flags` are added to `O_NOFOLLOW`.
+fn open_private_writer(path: &Path, append: bool, flags: i32) -> io::Result<File> {
     let mut options = OpenOptions::new();
-    options.create(true).mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    options.create(true).mode(0o600).custom_flags(libc::O_NOFOLLOW | flags);
     if append {
         options.append(true);
     } else {

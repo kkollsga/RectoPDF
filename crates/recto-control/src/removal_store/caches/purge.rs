@@ -17,6 +17,7 @@
 //! - **The older build's `corpus`** is a level deeper than a pin holds, so it goes child by child: each child by its own tree (a file by a look and an unlink),
 //!   then `corpus` itself, looked at again, as a folder.
 
+use super::quiet::CachesQuiet;
 use super::{CacheCaps, TREE_ENTRIES, is_plain_cache_entry, names, plain_tree_in};
 use crate::removal_store::journals;
 use crate::removal_store::purge::{Place, PurgeStop, Purged, Seams, VolumeNow, check_pins, differs, purge_files, stop_of, synced};
@@ -31,21 +32,6 @@ use std::path::{Path, PathBuf};
 
 #[cfg(test)]
 use crate::removal_store::testing::Hook;
-
-/// What the caches' writers being stopped looks like to the purge: it can't be called without one. The index, heading and blocks jobs, the agent exports and this
-/// process's own agent claim are stopped and awaited by step 4, which makes the real one from its holds; there is no constructor in production yet.
-#[derive(Debug)]
-pub struct CachesQuiet {
-    _stopped: (),
-}
-
-impl CachesQuiet {
-    /// Stands for "no writer is running": a test runs no writer, or holds the real locks to stand for "not quiet".
-    #[cfg(any(test, feature = "test-seams"))]
-    pub fn assumed_for_tests() -> Self {
-        Self { _stopped: () }
-    }
-}
 
 /// Where the cache stores are.
 pub struct CacheRoots<'a> {
