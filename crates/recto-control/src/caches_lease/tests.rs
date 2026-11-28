@@ -1,0 +1,84 @@
+//! The caches lock: shared by every holder, never waited for, never had behind a removal's record, and let go however the descriptor is copied.
+
+use super::{CachesLease, another_process_holds, lock_path};
+use crate::removal_store::barrier::fixture::{Kind, seed};
+use crate::state::StatePaths;
+use recto_platform::local;
+use recto_testpdf::TempDir;
+
+/// A test state folder, made and ready.
+pub(crate) fn state() -> (TempDir, StatePaths) {
+    let dir = TempDir::new_in(&std::env::temp_dir().canonicalize().unwrap(), "recto-caches-lease-");
+    let paths = StatePaths::overridden(&dir.join("state")).unwrap();
+    paths.prepare().unwrap();
+    (dir, paths)
+}
+
+/// Whether an exclusive lock on the file can be had right now, by a descriptor of its own, which lets go again.
+fn exclusive_is_free(paths: &StatePaths) -> bool {
+    let file = local::open_private_for_writing(&lock_path(paths), true).unwrap();
+    let free = file.try_lock().is_ok();
+    let _ = file.unlock();
+    free
+}
+
+/// Failure: `take` locks exclusively, so a second process using the caches (an app and a `recto serve`) starts on hold; or a lease that wasn't had waits for the
+/// lock, or is never tried again, so a process that started during a removal's lock is on hold for its whole life.
+#[test]
+fn the_caches_lease_is_shared_and_waits_for_no_one() {
+    let (_dir, paths) = state();
+    let (first, second) = (CachesLease::take(&paths), CachesLease::take(&paths));
+    assert!(first.have() && second.have(), "two holders share it");
+    assert!(!exclusive_is_free(&paths), "while they live, another process can't have it exclusively");
+    drop((first, second));
+    assert!(exclusive_is_free(&paths), "and when they are gone it can");
+
+    let other = another_process_holds(&paths);
+    let late = CachesLease::take(&paths);
+    assert!(!late.have(), "a lock held exclusively is not had, and nobody waited for it");
+    assert!(!late.have(), "and the answer is the same the second time");
+    other.unlock().unwrap();
+    assert!(late.have(), "tried again on the same descriptor, it is had once the lock is let go");
+    assert!(!exclusive_is_free(&paths), "and it is held now");
+}
+
+/// Failure: a removal's record in the state folder at the take (in whatever shape, a damaged one as much as a good one) doesn't keep the lease from being had,
+/// so the sweep and the builds run and bring back the text the removal is about to take away; or a gated lease holds the lock, so a removal that resumes
+/// can't have it; or the gate is looked at again at every use, a disk read where one look was meant.
+#[test]
+fn a_removals_record_at_the_take_keeps_the_lease_from_being_had() {
+    for kind in [Kind::Pending(1), Kind::Garbage, Kind::TooNew, Kind::FolderIsFile] {
+        let (_dir, paths) = state();
+        seed(&paths.root, kind);
+        let lease = CachesLease::take(&paths);
+        assert!(!lease.have(), "{kind:?}");
+        assert!(exclusive_is_free(&paths), "{kind:?}: a gated lease holds nothing");
+        let record = paths.root.join("removal");
+        if record.is_dir() {
+            std::fs::remove_dir_all(&record).unwrap();
+        } else {
+            std::fs::remove_file(&record).unwrap();
+        }
+        assert!(!lease.have(), "{kind:?}: one look, kept, so the record going doesn't give the lease");
+    }
+    let (_dir, paths) = state();
+    seed(&paths.root, Kind::LedgerOnly);
+    assert!(CachesLease::take(&paths).have(), "the ledger alone is no record");
+}
+
+/// Failure: the drop closes the descriptor without unlocking it, so a child being started, which holds a copy of every descriptor until its exec, keeps the
+/// lock for as long as that takes and a removal on the same state finds it held.
+#[test]
+fn a_dropped_lease_lets_the_lock_go_while_a_copy_of_its_descriptor_is_open() {
+    let (_dir, paths) = state();
+    let lease = CachesLease::take(&paths);
+    assert!(lease.have());
+    // What a child being started holds: a copy of the open description, kept past the drop. Taken from the lock's own file as the lease holds it.
+    let copy = match &*lease.state.lock().unwrap() {
+        super::State::Shared(file) => file.try_clone().unwrap(),
+        _ => panic!("the lease is had, so it holds its file"),
+    };
+    drop(lease);
+    assert!(exclusive_is_free(&paths), "the lock went with the drop, though a copy of the descriptor is still open");
+    drop(copy);
+}
