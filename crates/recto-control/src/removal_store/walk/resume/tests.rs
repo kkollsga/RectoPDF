@@ -281,7 +281,6 @@ fn leg(pick: &dyn Fn(&Plan) -> u32, moment: Moment, expected: &BTreeSet<PathBuf>
     assert_eq!(&names(fx.root().parent().unwrap()), expected, "{what}: the state's tree");
     assert!(matches!(barrier::look(fx.root()), Looked::Nothing), "{what}: the record is gone");
     drop(finished.store_hold);
-    drop(writers);
     fx.world.assert_everything_is_let_go(&what);
     let writers = fx.world.writers();
     let again = resume(&at, READY, &writers, &mut TestLook, &mut install, &mut session, &mut Hooks::default());
