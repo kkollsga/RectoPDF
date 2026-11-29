@@ -138,6 +138,9 @@ Open follow-ups recorded overnight (not done):
   - Part 2, the survey a removal walks, pinned whole, built (`build/removal-command2`).
   - Part 2 follow-up (2026-11-29): `SameVolumeTwice` looks only at used volumes, so a used UUID that is also mounted on an unused volume passes; part 3's carrier refuses it. **Done (part 3: `mounted_once`).**
   - Part 3, the walk to the barrier, built (`build/removal-command3`).
+  - Follow-up (2026-11-29, part 3 review round 1): part 5's resume, finding a volume by UUID, must skip snapshot mounts too (`MNT_SNAPSHOT`), as `real_volumes_mounted` does.
+  - Follow-up (2026-11-29, part 3 review round 1): `confirmed()` in `walk/begin.rs` repeats Clear's preamble (`leftovers/run.rs:~394-401`), and `Watch`/`Moment` repeat `leftovers::run::{Steps, Moment}`: one shared preamble and one hook type for both walks.
+  - Follow-up (2026-11-29, part 3 review round 1): the walk's tests race on the process-wide record token under plain `cargo test` (one transaction in a process): add them to the H1/L1 note.
   - Follow-up (2026-11-29): the file wall's `test_files` doesn't know `#[cfg(all(test, ...))]`, so `walk/survey.rs:219`'s tests are scanned as production (no open there today).
   - Follow-up (2026-11-29): a brief for a branch off an unmerged branch must give `tools/worktree.sh new <branch> <path> <start>` its start; without it the branch begins at `main` (part 3's did, and the worker reset it before any commit).
   - Part 1 follow-ups (2026-11-29): `CachesLease::look_again` reads the disk under the lease's state lock while `Indexer::ask` (called under the indexer's lock, "never blocks") calls `have()`: move the open, try and look outside the mutex if it ever matters. H1 and L1 need nextest because `reopened` holds the process-wide token (`pending_at` via `begin_ok` and a fixture guard would fix it).
