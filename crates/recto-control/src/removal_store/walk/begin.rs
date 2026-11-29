@@ -15,7 +15,7 @@
 //! **The Mac only:** the record's store is.
 
 use super::survey::{Inventoried, PinsRefused, SurveyError, Volume, Where, barrier_pins, survey_for_removal};
-use crate::removal_store::barrier::{self, BeginError, Held, Looked as Recorded};
+use crate::removal_store::barrier::{self, BeginError, Held, Looked as Seen};
 use crate::removal_store::leftovers::leases::{Busy, Leases, Outside};
 use crate::removal_store::quiesce::{self, QUIESCE_LIMIT, Quieting, Writers};
 use recto_core::removal::{
@@ -24,6 +24,7 @@ use recto_core::removal::{
 };
 use recto_core::save::Target;
 use recto_platform::FileStamp;
+use recto_platform::volume::{MOUNT_CAP, real_volumes_mounted};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
@@ -255,8 +256,266 @@ pub enum Why {
 }
 
 /// The acknowledgment every step here gives.
+///
+/// An order error is the walk's own bug (it acknowledges each step by its own index), never the person's: a debug build stops on it, and part 7 gives it the
+/// words 4d-1 uses for a step out of order (`quiesce::COULDNT_LOCK`).
 fn done(progress: &mut Progress, plan: &Plan, index: u32) -> Result<(), Why> {
-    progress.acknowledge(plan, index, Ack::Done).map(drop).map_err(Why::Order)
+    progress.acknowledge(plan, index, Ack::Done).map(drop).map_err(|error| {
+        debug_assert!(false, "the walk acknowledged a step out of order: {error:?}");
+        Why::Order(error)
+    })
+}
+
+fn stop(at: Option<Effect>, why: Why) -> Stopped {
+    Stopped { at, why, left: Left::Nothing }
+}
+
+/// Asks the watch, and stops the walk where it is if it says so.
+fn ask(watch: &mut dyn Watch, index: u32, moment: Moment, effect: Effect) -> Result<(), Stopped> {
+    if watch.at(index, moment) {
+        Ok(())
+    } else {
+        Err(stop(Some(effect), Why::Asked))
+    }
+}
+
+/// The candidate port and the file it wrote, so every way out of the walk takes the file away (its `Drop`) unless `file` was let go: on the walk's success, and when
+/// a stop leaves [`Left::Record`], whose record names the candidate by its SHA and which a resume's classify needs. Every other stop discards it.
+struct Written<'c> {
+    port: &'c mut dyn Candidate,
+    folder: PathBuf,
+    file: Option<CandidateFile>,
+}
+
+impl Drop for Written<'_> {
+    fn drop(&mut self) {
+        if let Some(file) = self.file.take() {
+            self.port.discard(&self.folder, &file);
+        }
+    }
+}
+
+/// The index of the next step, which must be `effect`.
+fn expect(progress: &Progress, plan: &Plan, effect: Effect) -> Result<u32, Stopped> {
+    match progress.next(plan) {
+        Some(step) if step.effect() == effect => Ok(progress.acked()),
+        _ => Err(stop(Some(effect), Why::Order(OrderError::OutOfOrder))),
+    }
+}
+
+/// The leases, the look under them, the confirmation, and `TakeLeases` acknowledged. A refusal before the confirmation uses no plan up.
+fn confirmed<A: Copy + Eq>(
+    store: &Mutex<Confirmations<A>>,
+    asked: &Asked<'_, A>,
+    id: PlanId,
+    outside: Outside,
+    now: Instant,
+    watch: &mut dyn Watch,
+) -> Result<(Leases, Looked, Progress), Stopped> {
+    let first = Effect::TakeLeases;
+    ask(watch, 0, Moment::Before, first)?;
+    let mut leases = Leases::take(asked.at.state_root, outside).map_err(|busy| stop(Some(first), Why::Busy(busy)))?;
+    ask(watch, 0, Moment::Leased, first)?;
+    let looked = look(asked).map_err(|error| stop(Some(first), Why::Look(error)))?;
+    // An `update/` that has appeared since the leases is leased now, or the walk doesn't go; and before the confirmation is taken, so a refusal here doesn't
+    // use the plan up, as a clear's doesn't.
+    leases.look_again().map_err(|busy| stop(Some(first), Why::Busy(busy)))?;
+    let taken = store
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .take(id, &binding(asked, &looked.inventoried.canonical), &looked.plan, now);
+    let confirmed = taken.map_err(|refusal| stop(Some(first), Why::Confirm(refusal)))?;
+    let mut progress = Progress::start(&looked.plan, confirmed).map_err(|_| stop(Some(first), Why::Confirm(ConfirmRefusal::PlanChanged)))?;
+    done(&mut progress, &looked.plan, 0).map_err(|why| stop(Some(first), why))?;
+    ask(watch, 0, Moment::Acknowledged, first)?;
+    Ok((leases, looked, progress))
+}
+
+/// The seven `Quiesce` steps, each through [`Quieting::ack`], until the plan's next step is not one.
+fn quiesce_all(plan: &Plan, progress: &mut Progress, quieting: &mut Quieting, writers: &Writers<'_>, watch: &mut dyn Watch) -> Result<(), Stopped> {
+    while let Some(step) = progress.next(plan) {
+        let Effect::Quiesce(writer) = step.effect() else { return Ok(()) };
+        let (index, effect) = (progress.acked(), step.effect());
+        ask(watch, index, Moment::Before, effect)?;
+        quieting.ack(writer, writers).map_err(|refused| stop(Some(effect), Why::Quiet(refused)))?;
+        done(progress, plan, index).map_err(|why| stop(Some(effect), why))?;
+        ask(watch, index, Moment::Acknowledged, effect)?;
+    }
+    Ok(())
+}
+
+/// The mounts as the walk reads them: the Mac's table, or a test's.
+fn mounts(_watch: &dyn Watch) -> Option<Vec<(u64, [u8; 16])>> {
+    #[cfg(test)]
+    if let Some(given) = _watch.mounts() {
+        return given;
+    }
+    real_volumes_mounted(MOUNT_CAP)
+}
+
+/// The folder the candidate goes in and the path the target will have: the source's folder and path for a Save, the destination's folder (made real) and name
+/// for a Save As. `None` if the destination has no folder or name to speak of.
+fn place(canonical: &Path, target: Target<'_>) -> Option<(PathBuf, PathBuf)> {
+    match target {
+        Target::Same => Some((canonical.parent()?.to_path_buf(), canonical.to_path_buf())),
+        Target::NewFile(path) | Target::Replace(path) => {
+            let parent = path.parent().filter(|parent| !parent.as_os_str().is_empty()).unwrap_or(Path::new("."));
+            let folder = std::fs::canonicalize(parent).ok()?;
+            let target = folder.join(path.file_name()?);
+            Some((folder, target))
+        }
+    }
+}
+
+/// Whether the record a cut-short `barrier::begin` may have left is gone now: none there, or the plan's own, taken away (`abandon` refuses once a slot is written).
+fn taken_away(root: &Path, plan: &Plan) -> bool {
+    match barrier::look(root) {
+        Seen::Nothing => true,
+        Seen::Pending(recorded) if recorded.plan().digest() == plan.digest() => barrier::abandon(root, &recorded).is_ok(),
+        _ => false,
+    }
+}
+
+/// `barrier::begin`; in a test, stopped where the watch says.
+#[cfg(not(test))]
+fn persist(
+    root: &Path,
+    plan: &Plan,
+    surveyed: &recto_core::removal::Surveyed,
+    progress: &mut Progress,
+    facts: &BarrierFacts,
+    _watch: &dyn Watch,
+) -> Result<Held, BeginError> {
+    barrier::begin(root, plan, surveyed, &DESIGN_LIMITS, progress, facts)
+}
+
+#[cfg(test)]
+fn persist(
+    root: &Path,
+    plan: &Plan,
+    surveyed: &recto_core::removal::Surveyed,
+    progress: &mut Progress,
+    facts: &BarrierFacts,
+    watch: &dyn Watch,
+) -> Result<Held, BeginError> {
+    let Some(point) = watch.stop_barrier_at() else {
+        return barrier::begin(root, plan, surveyed, &DESIGN_LIMITS, progress, facts);
+    };
+    let at = |at: barrier::Point| if at == point { barrier::Flow::Stop } else { barrier::Flow::Go };
+    let opts = barrier::Opts {
+        at: &at,
+        ..barrier::Opts::standard()
+    };
+    barrier::begin_with(root, plan, surveyed, &DESIGN_LIMITS, progress, facts, &opts)
+}
+
+/// Takes the confirmation of plan `id` and walks to the barrier: leases, confirmation, the seven holds, the survey again under them, the pins and volumes, the
+/// candidate, the record. `Ok` has the record on the drive and every writer held; an `Err` has changed nothing (see [`Left`]).
+#[allow(clippy::too_many_arguments)]
+pub fn begin<A: Copy + Eq>(
+    store: &Mutex<Confirmations<A>>,
+    asked: &Asked<'_, A>,
+    id: PlanId,
+    outside: Outside,
+    writers: &Writers<'_>,
+    candidate: &mut dyn Candidate,
+    now: Instant,
+    watch: &mut dyn Watch,
+) -> Result<Begun, Stopped> {
+    let (leases, first, mut progress) = confirmed(store, asked, id, outside, now, watch)?;
+    let mut quieting = Quieting::new(leases, watch.quiesce_limit());
+    quiesce_all(&first.plan, &mut progress, &mut quieting, writers, watch)?;
+
+    // The first survey ran before the record store and the queues were held, so a journal, a sleep file or a corpus written since would be in no plan and stay
+    // after the removal. Under the holds nothing the plan covers can be written: look again, and what is found must be what was confirmed. Everything after
+    // this uses this survey, whose pins are the record's.
+    let next = Some(Effect::WriteCandidate);
+    let second = look(asked).map_err(|error| stop(next, Why::Look(error)))?;
+    if second.plan.digest() != first.plan.digest() {
+        return Err(stop(next, Why::PlanChanged));
+    }
+    let seen = &second.inventoried;
+    let (pins, roots) = barrier_pins(&seen.surveyed, &seen.pins, &seen.volumes).map_err(|refused| stop(next, Why::Pins(refused)))?;
+    if !mounted_once(&roots, &seen.volumes, mounts(watch).as_deref()) {
+        return Err(stop(next, Why::MountedTwice));
+    }
+    let (folder, target) = place(&seen.canonical, asked.target).ok_or_else(|| stop(next, Why::Candidate(CandidateRefused::Failed)))?;
+
+    let plan = second.plan;
+    let mut written = Written {
+        port: candidate,
+        folder: folder.clone(),
+        file: None,
+    };
+    let index = expect(&progress, &plan, Effect::WriteCandidate)?;
+    ask(watch, index, Moment::Before, Effect::WriteCandidate)?;
+    let file = written
+        .port
+        .write(&seen.canonical, asked.stamp, &folder, asked.kinds)
+        .map_err(|refused| stop(next, Why::Candidate(refused)))?;
+    written.file = Some(file.clone());
+    done(&mut progress, &plan, index).map_err(|why| stop(next, why))?;
+    ask(watch, index, Moment::Acknowledged, Effect::WriteCandidate)?;
+
+    let index = expect(&progress, &plan, Effect::VerifyCandidate)?;
+    let verifying = Some(Effect::VerifyCandidate);
+    ask(watch, index, Moment::Before, Effect::VerifyCandidate)?;
+    written
+        .port
+        .verify(&folder, &file)
+        .map_err(|refused| stop(verifying, Why::Candidate(refused)))?;
+    done(&mut progress, &plan, index).map_err(|why| stop(verifying, why))?;
+    ask(watch, index, Moment::Acknowledged, Effect::VerifyCandidate)?;
+
+    let index = expect(&progress, &plan, Effect::PersistBarrier)?;
+    let barrier_step = Some(Effect::PersistBarrier);
+    ask(watch, index, Moment::Before, Effect::PersistBarrier)?;
+    // The record store was told by its hold, at `Quiesce(Journals)`; the caches' exclusive lock is taken before the record is written. Without both proofs there
+    // is a writer that could still write beside the record.
+    if quieting.history().is_none() || quieting.caches().is_none() {
+        return Err(stop(barrier_step, Why::NotQuiet));
+    }
+    let facts = BarrierFacts {
+        target,
+        source: seen.version,
+        candidate_name: PathBuf::from(&file.name),
+        candidate: file.version,
+        candidate_sha: file.sha,
+        roots,
+        actor: asked.who,
+        pins,
+    };
+    match persist(asked.at.state_root, &plan, &seen.surveyed, &mut progress, &facts, watch) {
+        Ok(held) => {
+            written.file = None;
+            Ok(Begun {
+                plan,
+                progress,
+                held,
+                quieting,
+                inventoried: second.inventoried,
+                facts,
+                candidate: file,
+                folder,
+            })
+        }
+        Err(error) => {
+            // A record renamed into place with its first slot not written (or not known to be) is taken away at once. If it can't be, the holds stay, and the
+            // candidate the record names with them.
+            let cut = matches!(error, BeginError::NotDurable | BeginError::Stopped);
+            let left = if cut && !taken_away(asked.at.state_root, &plan) {
+                written.file = None;
+                Left::Record(quieting)
+            } else {
+                Left::Nothing
+            };
+            Err(Stopped {
+                at: barrier_step,
+                why: Why::Barrier(error),
+                left,
+            })
+        }
+    }
 }
 
 #[cfg(test)]

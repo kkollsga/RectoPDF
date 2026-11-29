@@ -8,5 +8,5 @@ mod begin;
 mod survey;
 
 #[cfg(target_os = "macos")]
-pub use begin::{Asked, Begun, Candidate, CandidateFile, CandidateRefused, Left, LookError, Looked, Moment, Stopped, Watch, Why, look, offer, walkable};
+pub use begin::{Asked, Begun, Candidate, CandidateFile, CandidateRefused, Left, LookError, Looked, Moment, Stopped, Watch, Why, begin, look, offer, walkable};
 pub use survey::{BarrierPins, Inventoried, PinsRefused, SurveyError, Volume, Where, barrier_pins, survey_for_removal, volumes_of};
