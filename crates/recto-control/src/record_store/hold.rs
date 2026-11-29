@@ -57,7 +57,7 @@ impl RemovalHold {
     /// `Pending`. Anything else at the name, another root's record, or one no longer there is `Withheld`.
     #[cfg(target_os = "macos")]
     pub fn resuming(store: &Arc<RecordStore>, record: &crate::removal_store::barrier::Held) -> Result<Self, HoldRefused> {
-        hold(store, Some(&|| record.root() == store.state_root() && record.is_there()))
+        hold(store, Some(&|| record.is_at(store.state_root())))
     }
 }
 

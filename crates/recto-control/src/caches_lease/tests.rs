@@ -252,3 +252,28 @@ fn a_gated_lease_is_had_again_once_the_record_is_gone() {
     other.unlock().unwrap();
     assert!(lease.have());
 }
+
+/// Failure: `look_again` reaches a lease a removal's quiet holds exclusively (from `Shared`, or from `Gated`), re-opens the file and takes it for the
+/// shared lock, so the quiet's lock goes with the dropped descriptor while the removal is still purging.
+#[test]
+fn look_again_leaves_a_lease_the_quiet_holds_alone() {
+    for gated in [false, true] {
+        let (_dir, paths) = state();
+        if gated {
+            seed(&paths.root, Kind::Pending(1));
+        }
+        let lease = CachesLease::take(&paths);
+        assert_eq!(lease.report(), if gated { "gated" } else { "shared" });
+        lease.take_exclusive().expect("the quiet's exclusive lock");
+        assert!(!exclusive_is_free(&paths));
+        lease.look_again();
+        assert_eq!(lease.report(), "exclusive", "gated: {gated}");
+        assert!(!exclusive_is_free(&paths), "gated: {gated}: the quiet's lock is still held");
+        lease.release_exclusive();
+        assert_eq!(
+            lease.report(),
+            if gated { "gated" } else { "shared" },
+            "gated: {gated}: released as the quiet would"
+        );
+    }
+}

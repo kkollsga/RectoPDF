@@ -484,9 +484,15 @@ impl Held {
         &self.root
     }
 
-    /// Whether the name still leads to the record held, with one link. A look at the folder: it may touch the disk.
+    /// Whether the name still leads to the record held, with one link, **and** `root/removal` still leads, by its path with no link followed, to the folder
+    /// held (a folder renamed away and another made in its place, with a record of its own, is not this record's). A look at the disk.
     pub(crate) fn is_there(&self) -> bool {
-        self.ours()
+        self.ours() && recto_platform::folder::identity_at(&dir_of(&self.root)).is_some_and(|at| self.folder.identity().is_ok_and(|held| held == at))
+    }
+
+    /// Whether this is the record held for the state folder `root`, and still there: what a resumed walk's doors ask, written once.
+    pub(crate) fn is_at(&self, root: &Path) -> bool {
+        self.root == root && self.is_there()
     }
 
     /// Whether the name still leads to the file held.

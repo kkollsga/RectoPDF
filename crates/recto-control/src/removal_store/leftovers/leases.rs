@@ -104,9 +104,7 @@ impl Leases {
     pub fn take_resuming(root: &Path, outside: Outside, record: &crate::removal_store::barrier::Held) -> Result<Self, Busy> {
         use crate::removal_store::gate;
         use crate::removal_store::gate::Withheld;
-        Self::take_with(root, outside, || {
-            record.root() == root && record.is_there() && gate::at(root) == Some(Withheld::Pending)
-        })
+        Self::take_with(root, outside, || record.is_at(root) && gate::at(root) == Some(Withheld::Pending))
     }
 
     /// `take`'s checks, written once. `record_ok` is the last one, after the locks (so what is found is found with nothing else moving): whether what is
@@ -295,6 +293,17 @@ mod tests {
         let (stranger, _) = crate::removal_store::barrier::fixture::rig().begin_ok(&root);
         assert_eq!(gate::at(&root), Some(Withheld::Pending));
         assert_eq!(Leases::take_resuming(&root, READY, &record).unwrap_err(), Busy::RemovalPending);
+        drop((stranger, record));
+
+        // `removal/` renamed away and another made in its place with a record of its own: the held descriptor still leads to the old folder and its
+        // record, the name by path to the new one, and the gate reads the new one's as pending.
+        let moved = self::root();
+        pending_at(moved.path(), 0);
+        let record = reopened(moved.path());
+        std::fs::rename(moved.join("removal"), moved.join("removal-aside")).unwrap();
+        let (stranger, _) = crate::removal_store::barrier::fixture::rig().begin_ok(&moved);
+        assert_eq!(gate::at(&moved), Some(Withheld::Pending));
+        assert_eq!(Leases::take_resuming(&moved, READY, &record).unwrap_err(), Busy::RemovalPending);
         drop(stranger);
     }
 }
