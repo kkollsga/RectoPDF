@@ -97,16 +97,16 @@ fn a_volume_in_use_that_is_also_mounted_again_refuses() {
 
 /// A test writer of the candidate: copies the source's bytes to `.mine.pdf.removal-1` in the folder, and counts what it was asked.
 #[derive(Default)]
-struct TestCandidate {
-    writes: u32,
-    verifies: u32,
-    discards: u32,
-    refuse: Option<CandidateRefused>,
+pub(crate) struct TestCandidate {
+    pub(crate) writes: u32,
+    pub(crate) verifies: u32,
+    pub(crate) discards: u32,
+    pub(crate) refuse: Option<CandidateRefused>,
     /// `discard` says it could not take the file away, and leaves it.
-    wont_go: bool,
+    pub(crate) wont_go: bool,
 }
 
-const CANDIDATE: &str = ".mine.pdf.removal-1";
+pub(crate) const CANDIDATE: &str = ".mine.pdf.removal-1";
 
 impl Candidate for TestCandidate {
     fn write(&mut self, source: &Path, _stamp: FileStamp, folder: &Path, _kinds: Kinds) -> Result<CandidateFile, CandidateRefused> {
@@ -139,17 +139,17 @@ impl Candidate for TestCandidate {
 }
 
 /// Something to run at a step: its index, the moment and what to do.
-type Run<'a> = (u32, Moment, Box<dyn FnMut() + 'a>);
+pub(crate) type Run<'a> = (u32, Moment, Box<dyn FnMut() + 'a>);
 
 /// What a test does at the walk's steps: stops it, or runs something, and sets the deadline and the mounts.
 #[derive(Default)]
-struct Hooks<'a> {
-    stop_at: Option<(u32, Moment)>,
-    run_at: Option<Run<'a>>,
-    limit: Option<Duration>,
-    barrier: Option<barrier::Point>,
-    at_point: Option<(barrier::Point, Box<dyn FnMut() + 'a>)>,
-    mounts: Option<Option<Mounted>>,
+pub(crate) struct Hooks<'a> {
+    pub(crate) stop_at: Option<(u32, Moment)>,
+    pub(crate) run_at: Option<Run<'a>>,
+    pub(crate) limit: Option<Duration>,
+    pub(crate) barrier: Option<barrier::Point>,
+    pub(crate) at_point: Option<(barrier::Point, Box<dyn FnMut() + 'a>)>,
+    pub(crate) mounts: Option<Option<Mounted>>,
 }
 
 impl Watch for Hooks<'_> {
@@ -181,13 +181,13 @@ impl Watch for Hooks<'_> {
 }
 
 /// A state of the document `mine.pdf`: a ledger, a journal, a backup and a record slot of it, with a world of quiesce holds over it.
-struct Fx {
-    world: World,
-    mine: PathBuf,
-    backups: PathBuf,
-    stamp: FileStamp,
-    confirmations: Mutex<Confirmations<u8>>,
-    candidate: TestCandidate,
+pub(crate) struct Fx {
+    pub(crate) world: World,
+    pub(crate) mine: PathBuf,
+    pub(crate) backups: PathBuf,
+    pub(crate) stamp: FileStamp,
+    pub(crate) confirmations: Mutex<Confirmations<u8>>,
+    pub(crate) candidate: TestCandidate,
 }
 
 fn make_private(folder: &Path) {
@@ -203,7 +203,7 @@ fn make_private(folder: &Path) {
     std::fs::set_permissions(folder, std::fs::Permissions::from_mode(0o700)).unwrap();
 }
 
-fn asked<'a>(paths: &'a StatePaths, backups: &'a Path, mine: &'a Path, stamp: FileStamp) -> Asked<'a, u8> {
+pub(crate) fn asked<'a>(paths: &'a StatePaths, backups: &'a Path, mine: &'a Path, stamp: FileStamp) -> Asked<'a, u8> {
     Asked {
         at: Where::of(paths, backups),
         document: mine,
@@ -218,7 +218,7 @@ fn asked<'a>(paths: &'a StatePaths, backups: &'a Path, mine: &'a Path, stamp: Fi
 }
 
 impl Fx {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         let world = World::new();
         let root = world.paths.root.clone();
         let mine = put(root.parent().unwrap(), "mine.pdf", b"%PDF-1.4 mine");
@@ -246,28 +246,28 @@ impl Fx {
         }
     }
 
-    fn root(&self) -> &Path {
+    pub(crate) fn root(&self) -> &Path {
         &self.world.paths.root
     }
 
-    fn offer(&self) -> PlanId {
+    pub(crate) fn offer(&self) -> PlanId {
         let asked = asked(&self.world.paths, &self.backups, &self.mine, self.stamp);
         let looked = look(&asked).unwrap_or_else(|e| panic!("{e:?}"));
         offer(&self.confirmations, &asked, &looked, &mut || 9, Instant::now()).unwrap()
     }
 
-    fn begin(&mut self, id: PlanId, watch: &mut dyn Watch) -> Result<Begun, Stopped> {
+    pub(crate) fn begin(&mut self, id: PlanId, watch: &mut dyn Watch) -> Result<Begun, Stopped> {
         let writers = self.world.writers();
         let asked = asked(&self.world.paths, &self.backups, &self.mine, self.stamp);
         begin(&self.confirmations, &asked, id, READY, &writers, &mut self.candidate, Instant::now(), watch)
     }
 
-    fn candidate_there(&self) -> bool {
+    pub(crate) fn candidate_there(&self) -> bool {
         self.mine.parent().unwrap().join(CANDIDATE).exists()
     }
 
     /// What is under the state's folders a walk that changed nothing leaves as it was.
-    fn tree(&self) -> [std::collections::BTreeMap<PathBuf, String>; 2] {
+    pub(crate) fn tree(&self) -> [std::collections::BTreeMap<PathBuf, String>; 2] {
         [tree(&self.root().join("session")), tree(&self.backups)]
     }
 }

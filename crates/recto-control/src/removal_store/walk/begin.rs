@@ -569,4 +569,4 @@ fn to_the_barrier<A: Copy + Eq>(
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
