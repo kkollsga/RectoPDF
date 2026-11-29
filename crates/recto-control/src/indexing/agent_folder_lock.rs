@@ -1,5 +1,5 @@
 //! **A measurement, not a rule** (removal Step 4d-3): how long [`Indexer::made_agent_folder`] holds the queue's lock (the lock `find_key`, through `begin_use`, also takes on the UI
-//! path), and how long a `find_key` on another thread waits while a loop of them runs. It asserts nothing about time. Run it on a release build, through the queue:
+//! path), and how long a `find_key` on another thread waits while one of them runs (one agent command's worth, released together by a barrier). It asserts nothing about time. Run it on a release build, through the queue:
 //! `tools/sysguard/heavy.sh cargo test --release -p recto-control agent_folder_lock -- --ignored --nocapture`, and write down `uptime` with the numbers.
 
 use super::*;
@@ -96,33 +96,5 @@ fn agent_folder_lock_hold_and_wait() {
         repeat_waits,
     );
 
-    // A flood of back-to-back calls, which is not a pattern any route makes today: a find_key on this thread while another loops made_agent_folder, new keys all the time.
-    let running = Arc::new(std::sync::atomic::AtomicBool::new(true));
-    let worker = {
-        let (indexer, running) = (Arc::clone(&indexer), Arc::clone(&running));
-        std::thread::spawn(move || {
-            let mut number = 1000;
-            while running.load(std::sync::atomic::Ordering::SeqCst) {
-                indexer.made_agent_folder(key_numbered(number));
-                number += 1;
-            }
-            number - 1000
-        })
-    };
-    let mut waits = Vec::with_capacity(300);
-    for _ in 0..300 {
-        let started = Instant::now();
-        let used = indexer.find_key();
-        waits.push(started.elapsed());
-        assert!(used.is_some());
-        drop(used);
-        std::thread::sleep(Duration::from_micros(200)); // ratchet: poll
-    }
-    running.store(false, std::sync::atomic::Ordering::SeqCst);
-    let calls = worker.join().unwrap();
-    say(
-        &format!("FLOOD: find_key wait while made_agent_folder loops ({calls} calls ran), 300 samples"),
-        waits,
-    );
     println!("uptime after: {}", uptime());
 }
