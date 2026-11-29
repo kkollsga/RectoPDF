@@ -16,6 +16,8 @@ use recto_session::record::{JournalHeader, journal_file_name, journal_start};
 struct TestInstall {
     refuse_install: Option<CandidateRefused>,
     refuse_read_back: Option<CandidateRefused>,
+    /// `read_back` answers with a stamp that is not the one `install` gave (another file at the target).
+    other_file_at_read_back: bool,
     installs: u32,
 }
 
@@ -36,7 +38,12 @@ impl Install for TestInstall {
         if let Some(refused) = self.refuse_read_back {
             return Err(refused);
         }
-        recto_platform::file_stamp(target).map_err(|_| CandidateRefused::Failed)
+        let stamp = recto_platform::file_stamp(target).map_err(|_| CandidateRefused::Failed)?;
+        Ok(if self.other_file_at_read_back {
+            FileStamp { size: stamp.size + 1, ..stamp }
+        } else {
+            stamp
+        })
     }
 }
 
@@ -321,9 +328,11 @@ fn publish_is_given_the_sources_inode_after_the_session_is_clean() {
 /// Both stop at their step, with the point of no return passed: the outcome is `ReplacementInDoubt` and nothing is said to be unwritten.
 #[test]
 fn an_install_or_read_back_that_fails_stops_with_the_replacement_in_doubt() {
-    for (install_fails, at, why) in [
-        (true, Effect::InstallTarget, Failed::Install(CandidateRefused::Failed)),
-        (false, Effect::ReadBackTarget, Failed::ReadBack(CandidateRefused::Failed)),
+    for (install_fails, other_file, at, why) in [
+        (true, false, Effect::InstallTarget, Failed::Install(CandidateRefused::Failed)),
+        (false, false, Effect::ReadBackTarget, Failed::ReadBack(CandidateRefused::Failed)),
+        // The read-back answers, but with another file than the install put there.
+        (false, true, Effect::ReadBackTarget, Failed::ReadBack(CandidateRefused::Failed)),
     ] {
         let mut fx = fx();
         let begun = begun(&mut fx);
@@ -331,6 +340,8 @@ fn an_install_or_read_back_that_fails_stops_with_the_replacement_in_doubt() {
         let refusal = Some(CandidateRefused::Failed);
         if install_fails {
             install.refuse_install = refusal;
+        } else if other_file {
+            install.other_file_at_read_back = true;
         } else {
             install.refuse_read_back = refusal;
         }
