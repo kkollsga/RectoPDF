@@ -190,6 +190,15 @@ pub fn pending_at(root: &Path, acked_steps_after: u32) -> Rig {
     r
 }
 
+/// The record a crash left at `root`, held again as a resumed walk holds it (`look`, then `reopen`). It takes the process's one token: drop it before the
+/// next `pending_at` or `reopened`.
+pub fn reopened(root: &Path) -> Held {
+    let Looked::Pending(recorded) = look(root) else {
+        panic!("a pending record at {root:?}")
+    };
+    reopen(root, &recorded).expect("reopened")
+}
+
 /// What a state root's `removal/` can hold, for a test of every answer the gate gives (and of every reader of it agreeing).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
