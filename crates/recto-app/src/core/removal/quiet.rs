@@ -13,7 +13,7 @@ use crate::panes::Panes;
 use recto_agent::{AgentError, Code, exit};
 use recto_control::host::SessionHost;
 use recto_control::record_store::RecordStore;
-use recto_control::removal_store::quiesce::{InApp, Quieting, Refused, Writers, code, words};
+use recto_control::removal_store::quiesce::{InApp, Quieting, Refused, Writers, name, words};
 use recto_core::removal::Writer;
 use recto_reader::Engine;
 use serde_json::{Value, json};
@@ -125,12 +125,12 @@ impl Seen {
         let held: Vec<&str> = WRITERS
             .iter()
             .filter(|writer| acked & (1 << **writer as u8) != 0)
-            .map(|writer| code(*writer))
+            .map(|writer| name(*writer))
             .collect();
         let stopped = WRITERS
             .iter()
             .find(|writer| **writer as u8 + 1 == self.stopped.load(Ordering::SeqCst))
-            .map(|writer| code(*writer));
+            .map(|writer| name(*writer));
         json!({ "acked": held, "stopped": stopped })
     }
 }

@@ -110,8 +110,8 @@ pub fn words(refused: &Refused) -> &'static str {
     }
 }
 
-/// The writer's name in the QA state and the logs.
-pub fn code(writer: Writer) -> &'static str {
+/// The writer's name in the QA state, never a refusal's code (named `name`, not `code`, so the table of codes doesn't read it as one: `recto-agent/tests/codes.rs`).
+pub fn name(writer: Writer) -> &'static str {
     match writer {
         Writer::Journals => "journals",
         Writer::SleepFiles => "sleep_files",
