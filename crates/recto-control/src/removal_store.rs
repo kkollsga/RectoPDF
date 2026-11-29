@@ -24,6 +24,7 @@ mod purge;
 pub mod quiesce;
 mod record;
 mod update_copy;
+pub mod walk;
 mod writer_temps;
 
 pub use backups::{survey_backups, survey_backups_pinned};

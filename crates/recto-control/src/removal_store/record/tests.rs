@@ -64,6 +64,18 @@ fn tab(id: u32, path: &str, inode: Option<u64>) -> TabEntry {
     }
 }
 
+/// The bytes of a record file holding one tab of the document at `path` as `at` stamped it: what a session leaves for it.
+pub(crate) fn slot_of_a_tab_at(path: &Path, at: recto_platform::FileStamp) -> Vec<u8> {
+    let mut entry = tab(1, path.to_str().unwrap(), None);
+    entry.file = Some(FileRecord {
+        size: at.size,
+        mtime_ns: at.mtime_ns,
+        device: at.device,
+        inode: at.inode,
+    });
+    record(vec![entry], 1)
+}
+
 fn mine() -> TabEntry {
     tab(1, MINE, Some(7))
 }
