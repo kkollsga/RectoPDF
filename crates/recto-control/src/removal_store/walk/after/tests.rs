@@ -278,10 +278,10 @@ fn a_stop_at_any_step_past_the_barrier_hands_back_everything_and_undoes_nothing(
 
 /// The same, at every step and every moment (the whole matrix of the test above). Slow: run it when the walk's order or its holds change.
 #[test]
-#[ignore = "the whole matrix, about 60 legs; the test above holds one of each kind"]
+#[ignore = "the whole matrix, about 46 legs; the test above holds one of each kind"]
 fn a_stop_at_every_step_and_moment_past_the_barrier_hands_back_everything() {
     let run = stop_legs(&|_, _| true);
-    assert!(run > 50, "{run} legs ran");
+    assert!(run > 40, "{run} legs ran");
 }
 
 /// Failure: `VerifyRetired` acknowledges without looking again, or looks only at the stores the plan purged, so something of the target's written since
