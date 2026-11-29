@@ -63,7 +63,40 @@ fn agent_folder_lock_hold_and_wait() {
     let repeat = timed(&mut std::iter::repeat_n(199, 200));
     say("repeat call (mark only), 200", repeat);
 
-    // A find_key on this thread while another loops made_agent_folder, new keys all the time (the longest hold there is).
+    // What one agent command costs a find_key: per round, thread A makes one agent folder and thread B takes one find_key, released together by a barrier, B timed from it.
+    let barrier = Arc::new(std::sync::Barrier::new(2));
+    let (mut new_key_waits, mut repeat_waits) = (Vec::with_capacity(1000), Vec::with_capacity(1000));
+    let rounds = 2000u32;
+    let asker = {
+        let (indexer, barrier) = (Arc::clone(&indexer), Arc::clone(&barrier));
+        std::thread::spawn(move || {
+            for round in 0..rounds {
+                barrier.wait();
+                // Even rounds a new key (mark and claim), odd rounds the one before it (mark only).
+                indexer.made_agent_folder(key_numbered(50_000 + round / 2 * 2));
+            }
+        })
+    };
+    for round in 0..rounds {
+        barrier.wait();
+        let started = Instant::now();
+        let used = indexer.find_key();
+        let waited = started.elapsed();
+        assert!(used.is_some());
+        drop(used);
+        if round % 2 == 0 { &mut new_key_waits } else { &mut repeat_waits }.push(waited);
+    }
+    asker.join().unwrap();
+    say(
+        "find_key wait, one made_agent_folder with a new key in the same instant (barrier), 1000 rounds",
+        new_key_waits,
+    );
+    say(
+        "find_key wait, one made_agent_folder with a repeat key in the same instant (barrier), 1000 rounds",
+        repeat_waits,
+    );
+
+    // A flood of back-to-back calls, which is not a pattern any route makes today: a find_key on this thread while another loops made_agent_folder, new keys all the time.
     let running = Arc::new(std::sync::atomic::AtomicBool::new(true));
     let worker = {
         let (indexer, running) = (Arc::clone(&indexer), Arc::clone(&running));
@@ -76,8 +109,8 @@ fn agent_folder_lock_hold_and_wait() {
             number - 1000
         })
     };
-    let mut waits = Vec::with_capacity(2000);
-    for _ in 0..2000 {
+    let mut waits = Vec::with_capacity(300);
+    for _ in 0..300 {
         let started = Instant::now();
         let used = indexer.find_key();
         waits.push(started.elapsed());
@@ -87,6 +120,9 @@ fn agent_folder_lock_hold_and_wait() {
     }
     running.store(false, std::sync::atomic::Ordering::SeqCst);
     let calls = worker.join().unwrap();
-    say(&format!("find_key wait while made_agent_folder loops ({calls} calls ran), 2000 samples"), waits);
+    say(
+        &format!("FLOOD: find_key wait while made_agent_folder loops ({calls} calls ran), 300 samples"),
+        waits,
+    );
     println!("uptime after: {}", uptime());
 }
