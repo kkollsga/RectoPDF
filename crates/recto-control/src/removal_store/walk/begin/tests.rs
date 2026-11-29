@@ -102,6 +102,8 @@ struct TestCandidate {
     verifies: u32,
     discards: u32,
     refuse: Option<CandidateRefused>,
+    /// `discard` says it could not take the file away, and leaves it.
+    wont_go: bool,
 }
 
 const CANDIDATE: &str = ".mine.pdf.removal-1";
@@ -129,6 +131,9 @@ impl Candidate for TestCandidate {
 
     fn discard(&mut self, folder: &Path, file: &CandidateFile) -> bool {
         self.discards += 1;
+        if self.wont_go {
+            return false;
+        }
         std::fs::remove_file(folder.join(&file.name)).is_ok()
     }
 }
@@ -143,6 +148,7 @@ struct Hooks<'a> {
     run_at: Option<Run<'a>>,
     limit: Option<Duration>,
     barrier: Option<barrier::Point>,
+    at_point: Option<(barrier::Point, Box<dyn FnMut() + 'a>)>,
     mounts: Option<Option<Mounted>>,
 }
 
@@ -160,8 +166,13 @@ impl Watch for Hooks<'_> {
         self.limit.unwrap_or(QUIESCE_LIMIT)
     }
 
-    fn stop_barrier_at(&self) -> Option<barrier::Point> {
-        self.barrier
+    fn barrier_point(&mut self, point: barrier::Point) -> bool {
+        if let Some((at, run)) = &mut self.at_point
+            && *at == point
+        {
+            run();
+        }
+        self.barrier == Some(point)
     }
 
     fn mounts(&self) -> Option<Option<Vec<(u64, [u8; 16])>>> {
@@ -288,11 +299,17 @@ fn a_walk_to_the_barrier_holds_every_writer_and_leaves_the_record() {
     assert!(fx.candidate_there());
 }
 
-/// Failure: a stop before the barrier leaves a hold, a lease, a record or the candidate (the writers stay quiet for good, or a file is left beside the
-/// document). For each step from `TakeLeases` to `PersistBarrier`, a stop at its start changes nothing and lets everything go.
+/// Failure: a stop before the barrier leaves a hold, a lease, a record or the candidate (the writers stay quiet for good, a lease is never given again, or a
+/// file is left beside the document). For each step from `TakeLeases` to `PersistBarrier`, a stop at its start, and at the moments after it (the leases taken,
+/// the step acknowledged), changes nothing and lets everything go.
 #[test]
 fn a_stop_before_the_barrier_at_any_step_leaves_nothing() {
-    for step in 0..=10 {
+    let mut stops = vec![(0, Moment::Before), (0, Moment::Leased), (0, Moment::Acknowledged)];
+    // The barrier's own step is not asked after: past it nothing may stop.
+    stops.extend((1..=10).map(|step| (step, Moment::Before)));
+    stops.extend((1..=9).map(|step| (step, Moment::Acknowledged)));
+    for (step, moment) in stops {
+        let what = format!("step {step} {moment:?}");
         let mut fx = Fx::new();
         let before = fx.tree();
         let id = fx.offer();
@@ -300,20 +317,21 @@ fn a_stop_before_the_barrier_at_any_step_leaves_nothing() {
             .begin(
                 id,
                 &mut Hooks {
-                    stop_at: Some((step, Moment::Before)),
+                    stop_at: Some((step, moment)),
                     ..Hooks::default()
                 },
             )
             .unwrap_err();
         assert!(
             matches!(stopped.why, Why::Asked) && matches!(stopped.left, Left::Nothing),
-            "step {step}: {stopped:?}"
+            "{what}: {stopped:?}"
         );
-        assert!(!gate::anything_there(fx.root()), "step {step}: a record");
-        assert_eq!(fx.tree(), before, "step {step}: the state changed");
-        assert!(!fx.candidate_there(), "step {step}: the candidate is left");
-        assert_eq!(fx.candidate.writes, fx.candidate.discards, "step {step}: what was written was taken away");
-        fx.world.assert_everything_is_let_go(&format!("step {step}"));
+        assert!(!gate::anything_there(fx.root()), "{what}: a record");
+        assert_eq!(fx.tree(), before, "{what}: the state changed");
+        assert!(!fx.candidate_there(), "{what}: the candidate is left");
+        assert_eq!(fx.candidate.writes, fx.candidate.discards, "{what}: what was written was taken away");
+        assert!(Leases::take(fx.root(), READY).is_ok(), "{what}: a lease is still held");
+        fx.world.assert_everything_is_let_go(&what);
     }
 }
 
@@ -478,4 +496,102 @@ fn a_record_cut_short_before_its_first_slot_is_taken_away() {
         fx.world.store.write_record(&record(3), &Default::default(), false).unwrap_err().code,
         "removal_pending"
     );
+}
+
+/// Restores what a test made unreadable, so its folder can be removed even when an assertion failed.
+struct Unlocked(PathBuf, PathBuf);
+
+impl Drop for Unlocked {
+    fn drop(&mut self) {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o700));
+        let _ = std::fs::set_permissions(&self.1, std::fs::Permissions::from_mode(0o600));
+    }
+}
+
+/// Failure: a `begin` that fails with an I/O error after the record was renamed into place (it can't be read back, and the unlink that would undo it fails
+/// too) leaves a record that nothing looks for: the walk says it changed nothing, lets the holds go, and the gate withholds for good. Whatever `begin`
+/// failed with, the walk looks for the record; one it can't take away keeps the holds and the candidate as `Left::Record`.
+#[test]
+fn a_begin_that_fails_after_its_rename_is_looked_for() {
+    use std::os::unix::fs::PermissionsExt;
+    let mut fx = Fx::new();
+    let id = fx.offer();
+    let (folder, record) = (fx.root().join("removal"), fx.root().join("removal").join("pending.v1"));
+    let _unlock = Unlocked(folder.clone(), record.clone());
+    let spoil = || {
+        // The record can't be opened again, and the folder won't let it be unlinked.
+        std::fs::set_permissions(&record, std::fs::Permissions::from_mode(0o000)).unwrap();
+        std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o500)).unwrap();
+    };
+    let stopped = fx
+        .begin(
+            id,
+            &mut Hooks {
+                at_point: Some((barrier::Point::FolderSynced, Box::new(spoil))),
+                ..Hooks::default()
+            },
+        )
+        .unwrap_err();
+    assert!(matches!(stopped.why, Why::Barrier(BeginError::Io(_))), "{:?}", stopped.why);
+    let Left::Record(quieting) = stopped.left else {
+        panic!("the record left behind was not looked for: {:?}", stopped.left)
+    };
+    assert_eq!(gate::at(fx.root()), Some(Withheld::Unreadable));
+    assert_eq!(quieting.acked().count_ones(), 7, "the holds stay");
+    assert!(fx.candidate_there(), "the candidate stays with the record");
+}
+
+/// Failure: the candidate's file can't be taken away and the walk says it changed nothing, so a hidden file is left beside the document unsaid. A stop with
+/// a candidate that won't go is `Left::Candidate` with its path, and everything else is let go.
+#[test]
+fn a_candidate_that_wont_go_is_said() {
+    let mut fx = Fx::new();
+    fx.candidate.wont_go = true;
+    let id = fx.offer();
+    let stopped = fx
+        .begin(
+            id,
+            &mut Hooks {
+                stop_at: Some((9, Moment::Before)),
+                ..Hooks::default()
+            },
+        )
+        .unwrap_err();
+    let Left::Candidate(path) = &stopped.left else { panic!("{stopped:?}") };
+    assert_eq!(path, &fx.mine.parent().unwrap().join(CANDIDATE));
+    assert!(path.exists());
+    assert!(!gate::anything_there(fx.root()));
+    fx.world.assert_everything_is_let_go("after the stop");
+}
+
+/// Failure: the document is a different file by the time the holds are taken (a link swapped for another file with the same stamp, as a hard link has) and the
+/// walk goes on, writing a candidate from, and a record for, a file that is not the one confirmed. A changed real path is `PlanChanged`, before the candidate.
+#[test]
+fn a_document_that_is_another_file_under_the_holds_stops_the_walk() {
+    let mut fx = Fx::new();
+    let dir = fx.mine.parent().unwrap().to_path_buf();
+    for folder in ["a", "b"] {
+        std::fs::create_dir(dir.join(folder)).unwrap();
+        std::fs::hard_link(&fx.mine, dir.join(folder).join("mine.pdf")).unwrap();
+    }
+    std::os::unix::fs::symlink(dir.join("a"), dir.join("via")).unwrap();
+    fx.mine = dir.join("via").join("mine.pdf");
+    let id = fx.offer();
+    let retarget = || {
+        std::fs::remove_file(dir.join("via")).unwrap();
+        std::os::unix::fs::symlink(dir.join("b"), dir.join("via")).unwrap();
+    };
+    let stopped = fx
+        .begin(
+            id,
+            &mut Hooks {
+                run_at: Some((1, Moment::Before, Box::new(retarget))),
+                ..Hooks::default()
+            },
+        )
+        .unwrap_err();
+    assert!(matches!(stopped.why, Why::PlanChanged), "{stopped:?}");
+    assert_eq!(fx.candidate.writes, 0);
+    fx.world.assert_everything_is_let_go("after the stop");
 }

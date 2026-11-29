@@ -21,11 +21,11 @@ use crate::removal_store::leftovers::leases::{Busy, Leases, Outside};
 use crate::removal_store::quiesce::{self, QUIESCE_LIMIT, Quieting, Writers};
 use recto_core::removal::{
     Ack, Actor, BarrierFacts, Binding, ConfirmRefusal, Confirmations, DESIGN_LIMITS, Effect, FileVersion, Kinds, OrderError, Plan, PlanId, Progress, Refusal,
-    Request, Store, TargetKey, Version,
+    Request, Store, TargetKey, Version, Writer,
 };
 use recto_core::save::Target;
 use recto_platform::FileStamp;
-use recto_platform::volume::{MOUNT_CAP, real_volumes_mounted};
+use recto_platform::volume::real_volumes_mounted;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
@@ -165,6 +165,9 @@ pub trait Candidate {
     fn discard(&mut self, folder: &Path, file: &CandidateFile) -> bool;
 }
 
+/// How many mounts the walk reads: a design limit (`docs/design/removal.md` §10, "Command slice part 3 as built"). A Mac has a dozen; more is refused.
+const MOUNT_CAP: usize = 128;
+
 /// The mounted volumes with a real UUID: device and UUID, as `recto_platform::volume::real_volumes_mounted` gives them.
 type Mounted = Vec<(u64, [u8; 16])>;
 
@@ -181,10 +184,10 @@ pub trait Watch {
         QUIESCE_LIMIT
     }
 
-    /// A test's: where `barrier::begin` is stopped, as a crash would.
+    /// A test's: called at each point of `barrier::begin`; `true` stops it there, as a crash would. It may also change what `begin` finds next.
     #[cfg(test)]
-    fn stop_barrier_at(&self) -> Option<barrier::Point> {
-        None
+    fn barrier_point(&mut self, _point: barrier::Point) -> bool {
+        false
     }
 
     /// A test's: the mounts as the walk reads them, in place of the Mac's table.
@@ -229,7 +232,7 @@ pub struct Stopped {
     pub left: Left,
 }
 
-/// What a stop leaves. `Nothing` unless a record could not be taken away.
+/// What a stop leaves. `Nothing` unless a record, or the candidate's file, could not be taken away.
 #[derive(Debug)]
 pub enum Left {
     Nothing,
@@ -237,6 +240,9 @@ pub enum Left {
     /// with the candidate, for the caller to keep for the process's life (part 7), and the gate withholds at the next launch.
     /// Boxed: a stop is the rare path and `Stopped` is returned by every step.
     Record(Box<Quieting>),
+    /// The candidate's file could not be taken away (the port's `discard` said no): its path, so part 7 can tell the person a hidden file was left. Nothing
+    /// else is left; everything was let go.
+    Candidate(PathBuf),
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -284,7 +290,7 @@ fn ask(watch: &mut dyn Watch, index: u32, moment: Moment, effect: Effect) -> Res
     }
 }
 
-/// The candidate port and the file it wrote, so every way out of the walk takes the file away (its `Drop`) unless `file` was let go: on the walk's success, and when
+/// The candidate port and the file it wrote, so every way out of the walk takes the file away (`begin` does it, `Drop` backs it up) unless `file` was let go: on the walk's success, and when
 /// a stop leaves [`Left::Record`], whose record names the candidate by its SHA and which a resume's classify needs. Every other stop discards it.
 struct Written<'c> {
     port: &'c mut dyn Candidate,
@@ -304,7 +310,10 @@ impl Drop for Written<'_> {
 fn expect(progress: &Progress, plan: &Plan, effect: Effect) -> Result<u32, Stopped> {
     match progress.next(plan) {
         Some(step) if step.effect() == effect => Ok(progress.acked()),
-        _ => Err(stop(Some(effect), Why::Order(OrderError::OutOfOrder))),
+        _ => {
+            debug_assert!(false, "the walk's next step is not {effect:?}");
+            Err(stop(Some(effect), Why::Order(OrderError::OutOfOrder)))
+        }
     }
 }
 
@@ -381,7 +390,7 @@ fn taken_away(root: &Path, plan: &Plan) -> bool {
     }
 }
 
-/// `barrier::begin`; in a test, stopped where the watch says.
+/// `barrier::begin`; in a test, stopped, or changed, where the watch says.
 #[cfg(not(test))]
 fn persist(
     root: &Path,
@@ -389,7 +398,7 @@ fn persist(
     surveyed: &recto_core::removal::Surveyed,
     progress: &mut Progress,
     facts: &BarrierFacts,
-    _watch: &dyn Watch,
+    _watch: &mut dyn Watch,
 ) -> Result<Held, BeginError> {
     barrier::begin(root, plan, surveyed, &DESIGN_LIMITS, progress, facts)
 }
@@ -401,12 +410,16 @@ fn persist(
     surveyed: &recto_core::removal::Surveyed,
     progress: &mut Progress,
     facts: &BarrierFacts,
-    watch: &dyn Watch,
+    watch: &mut dyn Watch,
 ) -> Result<Held, BeginError> {
-    let Some(point) = watch.stop_barrier_at() else {
-        return barrier::begin(root, plan, surveyed, &DESIGN_LIMITS, progress, facts);
+    let watch = std::cell::RefCell::new(watch);
+    let at = |point: barrier::Point| {
+        if watch.borrow_mut().barrier_point(point) {
+            barrier::Flow::Stop
+        } else {
+            barrier::Flow::Go
+        }
     };
-    let at = |at: barrier::Point| if at == point { barrier::Flow::Stop } else { barrier::Flow::Go };
     let opts = barrier::Opts {
         at: &at,
         ..barrier::Opts::standard()
@@ -428,30 +441,60 @@ pub fn begin<A: Copy + Eq>(
     watch: &mut dyn Watch,
 ) -> Result<Begun, Stopped> {
     let (leases, first, mut progress) = confirmed(store, asked, id, outside, now, watch)?;
+
+    // Before any hold is taken: the pins can be made and no volume in use is mounted twice. Reading the mount table asks the disks, which must not be done with
+    // the seven holds taken (a stalled disk would hold every writer); the survey under the holds must then find the same volumes (`to_the_barrier`).
+    let next = Some(Effect::Quiesce(Writer::Journals));
+    let early = &first.inventoried;
+    let (_, roots) = barrier_pins(&early.surveyed, &early.pins, &early.volumes).map_err(|refused| stop(next, Why::Pins(refused)))?;
+    if !mounted_once(&roots, &early.volumes, mounts(watch).as_deref()) {
+        return Err(stop(next, Why::MountedTwice));
+    }
+
     let mut quieting = Quieting::new(leases, watch.quiesce_limit());
     quiesce_all(&first.plan, &mut progress, &mut quieting, writers, watch)?;
+    let mut written = Written {
+        port: candidate,
+        folder: PathBuf::new(),
+        file: None,
+    };
+    let mut walked = to_the_barrier(asked, first, progress, quieting, &mut written, watch);
+    // Every stop takes the candidate away; one that can't be taken away is said (the walk's stop is otherwise a change of nothing).
+    if let Err(stopped) = &mut walked
+        && let Some(file) = written.file.take()
+        && !written.port.discard(&written.folder, &file)
+    {
+        stopped.left = Left::Candidate(written.folder.join(&file.name));
+    }
+    walked
+}
 
+/// From the seven holds to the record: the survey again under them, the pins, the candidate, the record.
+fn to_the_barrier<A: Copy + Eq>(
+    asked: &Asked<'_, A>,
+    first: Looked,
+    mut progress: Progress,
+    quieting: Quieting,
+    written: &mut Written<'_>,
+    watch: &mut dyn Watch,
+) -> Result<Begun, Stopped> {
     // The first survey ran before the record store and the queues were held, so a journal, a sleep file or a corpus written since would be in no plan and stay
     // after the removal. Under the holds nothing the plan covers can be written: look again, and what is found must be what was confirmed. Everything after
     // this uses this survey, whose pins are the record's.
     let next = Some(Effect::WriteCandidate);
     let second = look(asked).map_err(|error| stop(next, Why::Look(error)))?;
-    if second.plan.digest() != first.plan.digest() {
+    if second.plan.digest() != first.plan.digest() || second.inventoried.canonical != first.inventoried.canonical {
         return Err(stop(next, Why::PlanChanged));
+    }
+    if second.inventoried.volumes != first.inventoried.volumes {
+        return Err(stop(next, Why::Look(LookError::Survey(SurveyError::VolumesChanged))));
     }
     let seen = &second.inventoried;
     let (pins, roots) = barrier_pins(&seen.surveyed, &seen.pins, &seen.volumes).map_err(|refused| stop(next, Why::Pins(refused)))?;
-    if !mounted_once(&roots, &seen.volumes, mounts(watch).as_deref()) {
-        return Err(stop(next, Why::MountedTwice));
-    }
     let (folder, target) = place(&seen.canonical, asked.target).ok_or_else(|| stop(next, Why::Candidate(CandidateRefused::Failed)))?;
 
     let plan = second.plan;
-    let mut written = Written {
-        port: candidate,
-        folder: folder.clone(),
-        file: None,
-    };
+    written.folder = folder.clone();
     let index = expect(&progress, &plan, Effect::WriteCandidate)?;
     ask(watch, index, Moment::Before, Effect::WriteCandidate)?;
     let file = written
@@ -505,10 +548,12 @@ pub fn begin<A: Copy + Eq>(
             })
         }
         Err(error) => {
-            // A record renamed into place with its first slot not written (or not known to be) is taken away at once. If it can't be, the holds stay, and the
-            // candidate the record names with them.
-            let cut = matches!(error, BeginError::NotDurable | BeginError::Stopped);
-            let left = if cut && !taken_away(asked.at.state_root, &plan) {
+            // `barrier::begin` takes away what it made on a failure it knows of, but a failure after the rename (a file it could not read, an unlink that failed,
+            // an acknowledgment refused after slot 0) can leave the record: look for it after every failure but the two that made nothing (another record was
+            // there, or this process had another transaction), and take away the plan's own at once. If that can't be done, the holds stay, and the candidate
+            // the record names with them.
+            let made_nothing = matches!(error, BeginError::Pending | BeginError::Busy);
+            let left = if !made_nothing && !taken_away(asked.at.state_root, &plan) {
                 written.file = None;
                 Left::Record(Box::new(quieting))
             } else {
