@@ -626,6 +626,9 @@ mod tests {
         write(&root, &pdf, key(1), &doc(), &sample()).unwrap();
         let (from, to) = (root.join(sealed_name(&pdf, key(1), &[7; 16])), root.join(sealed_name(&pdf, key(2), &[7; 16])));
         assert!(!fs::read(&from).unwrap().windows(12).any(|w| w == b"Introduction"), "kept sealed");
+        // The seal alone refuses it: `decode` also checks the corpus key, so the seal's own bind is asked directly.
+        let mut moved = fs::read(&from).unwrap();
+        assert!(doc_seal::open(&doc(), doc_seal::Purpose::Contents, key(2).as_bytes(), &mut moved).is_err());
         fs::rename(&from, &to).unwrap();
         assert_eq!(read(&root, &pdf, key(2), &doc()), None);
         assert!(!to.exists(), "and the copy that doesn't open is removed");
