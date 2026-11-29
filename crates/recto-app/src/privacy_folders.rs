@@ -48,12 +48,12 @@ const FOLDERS: &[Folder] = &[
         claimed_out_of_spotlight: false,
         named_in_notice_as: "which files RectoPDF opened and saved",
     },
-    // The document keys' file (S4b). The store marks it out of Time Machine and the name ends `.noindex`, but PRIVACY.md doesn't say so yet: the notice is the owner's to change (decision 12), and this row changes with it.
+    // The document keys' file (S4b).
     Folder {
         at: "keys.noindex",
-        claimed_out_of_backups: false,
-        claimed_out_of_spotlight: false,
-        named_in_notice_as: "",
+        claimed_out_of_backups: true,
+        claimed_out_of_spotlight: true,
+        named_in_notice_as: "the documents' keys",
     },
     Folder {
         at: "corpus.noindex",

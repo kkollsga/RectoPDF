@@ -402,6 +402,10 @@ impl DocKeys {
         let bytes = encode(&table, wrap).map_err(Failed::Change)?;
         local::write_private_file_durably(&self.file, &bytes).map_err(|error| Failed::Disk(error.kind()))?;
         // The folder is in the caches already, so a failure to say so changes nothing.
+        // The folder is what a backup tool and `PRIVACY.md` name, so it is marked as well as the file.
+        if let Some(folder) = self.file.parent() {
+            let _ = local::exclude_from_backups(folder);
+        }
         let _ = local::exclude_from_backups(&self.file);
         let seen = file_stamp(&self.file).ok();
         drop(lock);
