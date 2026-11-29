@@ -31,7 +31,7 @@ use std::fs::File;
 use std::hash::{BuildHasher, Hasher};
 use std::io::{self, Write as _};
 use std::os::unix::fs::{FileExt as _, MetadataExt as _};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 #[cfg(any(test, feature = "test-seams"))]
@@ -194,6 +194,8 @@ pub struct Held {
     dev: u64,
     ino: u64,
     layout: Layout,
+    /// The state root the record was opened under (what `begin` and `reopen` were given): a resume checks it is the store's own.
+    root: PathBuf,
     /// The plan this record is of: nothing is written or retired for another.
     digest: PlanDigest,
     /// The process-wide token, given back when this is dropped. `None` only for a test that runs two walks on purpose ([`Opts::alone`]).
@@ -442,6 +444,7 @@ fn begin_inner(
         dev: seen.dev(),
         ino: seen.ino(),
         layout: encoded.layout,
+        root: root.to_path_buf(),
         digest: plan.digest(),
         _token: token,
     };
@@ -474,6 +477,16 @@ fn full_sync(effect: Effect) -> bool {
 impl Held {
     pub const fn layout(&self) -> Layout {
         self.layout
+    }
+
+    /// The state root this record was opened under.
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    /// Whether the name still leads to the record held, with one link. A look at the folder: it may touch the disk.
+    pub(crate) fn is_there(&self) -> bool {
+        self.ours()
     }
 
     /// Whether the name still leads to the file held.
@@ -598,6 +611,7 @@ pub fn reopen(root: &Path, recorded: &Recorded) -> Result<Held, AbandonError> {
                 dev: meta.dev(),
                 ino: meta.ino(),
                 layout: recorded.layout(),
+                root: root.to_path_buf(),
                 digest: recorded.plan().digest(),
                 _token: Some(token),
             })
