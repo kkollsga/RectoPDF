@@ -154,6 +154,8 @@ pub enum ResumeStop {
     Busy(Busy),
     /// A writer couldn't be held again.
     Quiet(quiesce::Refused),
+    /// A kept walk was refused before anything was let go: the reason, and the [`Stuck`] handed back whole (its holds are all still there).
+    Kept(Box<ResumeStop>, Box<Stuck>),
     /// The walk stopped past its first step: nothing was undone, and the holds are in the [`Stuck`] for the process's life.
     Walk(Box<Stuck>),
 }
@@ -218,6 +220,8 @@ pub fn resume(
 
 /// The same, for a [`Stuck`] this process kept: its holds are let go first and taken again; its `Held` is the record (or, after a failed `Held::retire`, the record
 /// is looked for, and if it is gone the walk is finished).
+///
+/// **The record is looked at before anything is let go** (read only): a refusal there is [`ResumeStop::Kept`], which hands the `Stuck` back whole.
 #[allow(clippy::too_many_arguments)]
 pub fn resume_stuck(
     stuck: Box<Stuck>,
@@ -229,15 +233,31 @@ pub fn resume_stuck(
     session: &mut dyn InSession,
     watch: &mut dyn Watch,
 ) -> Result<Finished, Box<ResumeStop>> {
+    let kept_whole = |stuck: Box<Stuck>, why: ResumeStop| Box::new(ResumeStop::Kept(Box::new(why), stuck));
+    // Another root's `at`, or a record that has gone from the name, is looked for before any look at a disk that isn't the walk's.
+    if stuck.held.as_ref().is_some_and(|held| !held.is_at(at.state_root)) {
+        return Err(kept_whole(stuck, ResumeStop::NotOurs(Withheld::Pending)));
+    }
+    let found = match gate::pending_of(at.state_root, stuck.plan.digest()) {
+        Ok(found) => found,
+        Err(withheld) => return Err(kept_whole(stuck, ResumeStop::NotOurs(withheld))),
+    };
+    match (&stuck.held, &found, &stuck.holding, stuck.installed) {
+        (Some(held), Some(recorded), _, _) if recorded.layout() == held.layout() => {}
+        (Some(_), _, _, _) => return Err(kept_whole(stuck, ResumeStop::NotOurs(Withheld::Pending))),
+        // The retirement failed and the record is there: reopened below, whatever the install said.
+        (None, Some(_), _, _) => {}
+        // The retirement failed and the record is gone: finished, but only a walk that got to the store's hold alone and installed can say so.
+        (None, None, Holding::Store(_), Some(_)) => {}
+        (None, None, _, _) => return Err(kept_whole(stuck, ResumeStop::NotBegun)),
+    }
     let Stuck {
-        plan,
         held,
         holding,
         inventoried,
         installed,
         ..
     } = *stuck;
-    let digest = plan.digest();
     let kept = Kept {
         canonical: inventoried.canonical,
         installed,
@@ -258,27 +278,25 @@ pub fn resume_stuck(
         session,
         watch,
     };
-    let found = gate::pending_of(at.state_root, digest);
     match (held, found) {
-        (_, Err(withheld)) => Err(Box::new(ResumeStop::NotOurs(withheld))),
-        (Some(held), Ok(Some(recorded))) if recorded.layout() == held.layout() && held.is_there() => resuming.go_on(&recorded, held, Some(kept)),
-        (Some(_), Ok(_)) => Err(Box::new(ResumeStop::NotOurs(Withheld::Pending))),
+        (Some(held), Some(recorded)) => resuming.go_on(&recorded, held, Some(kept)),
         // The retirement failed, and the record is gone after all: the walk is finished, and the caches' lease looks at the gate again.
-        (None, Ok(None)) => match (store_hold, kept.installed) {
+        (None, None) => match (store_hold, kept.installed) {
             (Some(store_hold), Some(installed)) => {
                 if let Some(lease) = writers.lease {
                     lease.look_again();
                 }
                 Ok(Finished { store_hold, installed })
             }
-            _ => Err(Box::new(ResumeStop::NotBegun)),
+            _ => unreachable!("checked before anything was let go"),
         },
         // The retirement failed and the record is there: it is reopened like any other (the store's hold goes first, so it is taken again).
-        (None, Ok(Some(recorded))) => {
+        (None, Some(recorded)) => {
             drop(store_hold);
             let held = reopen(at.state_root, &recorded)?;
             resuming.go_on(&recorded, held, Some(kept))
         }
+        (Some(_), None) => unreachable!("checked before anything was let go"),
     }
 }
 
@@ -319,23 +337,16 @@ impl Resuming<'_> {
         walkable(&plan).map_err(|store| stop(ResumeStop::NotWalkable(store)))?;
         let facts = recorded.facts().clone();
         let mode = plan.request().mode();
-        let acked = progress.acked();
-        let position = |effect: Effect| plan.steps().iter().position(|step| step.effect() == effect).map(|at| at as u32);
         // The source's path: a kept walk knows it; for a Save it is the target's own; for a Save As the record has none, and a ledger's link is only a hint a stale
         // one could make a survey look at the wrong place and pass. Past `VerifyRetired` nothing reads it, so the target's stands in.
         let canonical = match (&kept, mode) {
             (Some(kept), _) => kept.canonical.clone(),
-            (None, TargetMode::SaveAs) if position(Effect::VerifyRetired).is_some_and(|at| at >= acked) => return Err(stop(ResumeStop::SourceUnknown)),
+            (None, TargetMode::SaveAs) if !progress.past(&plan, Effect::VerifyRetired) => return Err(stop(ResumeStop::SourceUnknown)),
             (None, _) => facts.target.clone(),
         };
         // By UUID and without snapshots, before the leases and the holds: a stalled disk must not hold every writer.
         let volumes = volumes_by_uuid(&facts.roots, mounts(&*self.watch).as_deref()).ok_or_else(|| stop(ResumeStop::Volumes))?;
-        let installed = self.classify(
-            &facts,
-            mode,
-            position(Effect::InstallTarget).is_some_and(|at| at < acked),
-            kept.and_then(|kept| kept.installed),
-        )?;
+        let installed = self.classify(&facts, mode, progress.past(&plan, Effect::InstallTarget), kept.and_then(|kept| kept.installed))?;
 
         let leases = Leases::take_resuming(self.at.state_root, self.outside, &held).map_err(|busy| stop(ResumeStop::Busy(busy)))?;
         // The record store's hold, beside the record: the walk's own, then acknowledged by the `Quiesce(Journals)` step below.

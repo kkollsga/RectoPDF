@@ -166,7 +166,7 @@ pub trait Candidate {
 }
 
 /// How many mounts the walk reads: a design limit (`docs/design/removal.md` §10, "Command slice part 3 as built"). A Mac has a dozen; more is refused.
-pub(super) const MOUNT_CAP: usize = 128;
+const MOUNT_CAP: usize = 128;
 
 /// The mounted volumes with a real UUID: device and UUID, as `recto_platform::volume::real_volumes_mounted` gives them.
 type Mounted = Vec<(u64, [u8; 16])>;

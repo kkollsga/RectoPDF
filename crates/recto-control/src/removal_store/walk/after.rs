@@ -9,8 +9,8 @@
 //! Find text and the session made clean, each written through the record store's hold. The tests fill both with fakes.
 //!
 //! **Past the barrier the walk only goes forward or stops where it is.** A stop never undoes anything: no purge is retried, no file put back, no hold let go. It
-//! hands everything it holds back as a [`Stuck`], for the process's life (part 7); resume, and the classify a resume needs, are part 5's. Nothing in production
-//! calls [`walk_on`] yet: there is no command, QA verb, word or event here, and a stop is a typed [`Failed`] whose words are part 7's.
+//! hands everything it holds back as a [`Stuck`], for the process's life (part 7); `resume.rs` walks on from one, or from the record in a new process. Nothing in
+//! production calls [`walk_on`] yet: there is no command, QA verb, word or event here, and a stop is a typed [`Failed`] whose words are part 7's.
 //!
 //! **What is let go, and when.** `ReleaseLeases` lets go of everything but the record store's hold ([`Quieting::into_history`]): the queues, the caches' exclusive
 //! lock and the leases. The hold stays until the record is gone (`RetireBarrier`), since its drop lets the store read the disk again and a store that read it while the
@@ -189,12 +189,7 @@ fn order() -> Failed {
 impl Walk {
     fn new(begun: Begun, installed: Option<Installed>) -> Self {
         // A resume whose record has `ReleaseLeases` acknowledged holds only the record store's hold from the start, as a walk that got there does.
-        let released = begun
-            .plan
-            .steps()
-            .iter()
-            .position(|step| step.effect() == Effect::ReleaseLeases)
-            .is_some_and(|at| (at as u32) < begun.progress.acked());
+        let released = begun.progress.past(&begun.plan, Effect::ReleaseLeases);
         let walk = Self {
             plan: begun.plan,
             progress: begun.progress,

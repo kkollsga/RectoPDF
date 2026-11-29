@@ -591,3 +591,18 @@ fn resume_refuses_another_plans_digest() {
     assert_eq!(Progress::resume(&b, &Checkpoint::new(a.digest(), 0)), Err(OrderError::WrongPlan));
     assert!(Progress::resume(&b, &Checkpoint::new(b.digest(), barrier + 1)).is_ok());
 }
+
+/// Catches a walk that asks "is this step acknowledged" its own way (a resume that repeats an install, or releases early the wrong time): a step is past exactly
+/// when its slot is acknowledged, never before, and an effect the plan doesn't have is never past.
+#[test]
+fn a_step_is_past_exactly_when_it_is_acknowledged() {
+    let (plan, _) = same_length_plans();
+    let install = position(&plan, Effect::InstallTarget) as u32;
+    assert!(!progress_after(&plan, install).past(&plan, Effect::InstallTarget), "next, not acknowledged");
+    assert!(progress_after(&plan, install + 1).past(&plan, Effect::InstallTarget), "acknowledged");
+    assert!(!progress_after(&plan, install + 1).past(&plan, Effect::ReadBackTarget), "the one after is not");
+    assert!(
+        !progress_after(&plan, 0).past(&plan, Effect::Purge(Store::CorpusText)),
+        "an effect the plan has no step for"
+    );
+}

@@ -3,9 +3,10 @@
 #![cfg(target_os = "macos")]
 
 use super::*;
+use crate::record_store::HoldRefused;
 use crate::removal_store::barrier::fixture::{pending_at, reopened, rig};
 use crate::removal_store::barrier::{Flow, Looked, Opts, Point};
-use crate::removal_store::quiesce::tests::{READY, World, record};
+use crate::removal_store::quiesce::tests::{READY, World};
 use crate::removal_store::walk::after::Failed;
 use crate::removal_store::walk::after::tests::{FakeSession, TestInstall, acked_on_disk, begun, fx, go, index_of, stuck_of};
 use crate::removal_store::walk::begin::tests::{Fx, Hooks, asked};
@@ -261,11 +262,7 @@ fn leg(pick: &dyn Fn(&Plan) -> u32, moment: Moment, expected: &BTreeSet<PathBuf>
                         Err(Busy::RemovalPending),
                         "{what}: the leases are free (only the record stops them)"
                     );
-                    assert_eq!(
-                        store.write_record(&record(3), &Default::default(), false).unwrap_err().code,
-                        "removal_pending",
-                        "{what}: the store stays held"
-                    );
+                    assert_eq!(store.hold_for_removal().err(), Some(HoldRefused::AlreadyHeld), "{what}: the store stays held");
                     released_at_retire.set(true);
                 }),
             )
@@ -301,6 +298,7 @@ fn a_resume_after_a_kill_at_each_phase_ends_as_a_whole_walk_does() {
     let mut legs = 0;
     for effect in [
         Effect::Rewrite(Store::SessionRecord),
+        Effect::ClearFindText,
         Effect::Purge(Store::Journal),
         Effect::VerifyRetired,
         Effect::MarkNoReturn,
@@ -312,11 +310,7 @@ fn a_resume_after_a_kill_at_each_phase_ends_as_a_whole_walk_does() {
         leg(&*before(effect), Moment::Before, &expected);
         legs += 1;
     }
-    for (effect, moment) in [
-        (Effect::InstallTarget, Moment::Acted),
-        (Effect::ReleaseLeases, Moment::Acted),
-        (Effect::MarkComplete, Moment::Acknowledged),
-    ] {
+    for (effect, moment) in [(Effect::InstallTarget, Moment::Acted), (Effect::ReleaseLeases, Moment::Acted)] {
         leg(&*before(effect), moment, &expected);
         legs += 1;
     }
@@ -382,11 +376,8 @@ fn assert_nothing_done(fx: &Fx, acked: u32, before: &[std::collections::BTreeMap
             .hold_for_removal(soon)
             .unwrap_or_else(|e| panic!("{what}: the generator stayed held: {e:?}")),
     );
-    assert_eq!(
-        fx.world.store.write_record(&record(3), &Default::default(), false).unwrap_err().code,
-        "removal_pending",
-        "{what}"
-    );
+    // Not held (`AlreadyHeld` is looked at first, so `Withheld` means no hold is on it), and the record still withholds.
+    assert_eq!(fx.world.store.hold_for_removal().err(), Some(HoldRefused::Withheld), "{what}: the store's hold");
     drop(reopened(fx.root()));
 }
 
@@ -467,7 +458,7 @@ fn walk_on_for(
     super::super::after::walk_on(begun, at, writers, install, session, watch)
 }
 
-/// Failure: a kept walk can't be continued in its own process: `resume_stuck` doesn't let go of the queue holds first (the store's hold is `AlreadyHeld`), or
+/// Failure: a kept walk can't be continued in its own process: `resume_stuck` doesn't let go of the holds first (the leases are still held, so `take_resuming`, which comes first, says `Busy(Windowless)`), or
 /// after a failed `Held::retire` the record is gone and the caches' lease is left gated for the process's life.
 #[test]
 fn a_kept_stuck_walk_is_resumed_in_its_own_process() {
@@ -594,4 +585,96 @@ fn a_resuming_quieting_acknowledges_the_hold_it_was_given() {
             why: Why::AlreadyHeld
         })
     );
+}
+
+/// Failure: a resume that is refused after the leases and the seven holds were taken (here the indexer is missing at `IndexJobs`, after `Journals` took the
+/// store's hold) leaves one of them held for the process's life: a lease, the store's hold or the token. Nothing is left held, and the record stays.
+#[test]
+fn a_resume_refused_after_the_holds_are_taken_leaves_nothing_held() {
+    use crate::removal_store::quiesce::{Refused, Why, Writers};
+    let mut fx = fx();
+    let mut install = TestInstall::default();
+    killed_before(&mut fx, Effect::Purge(Store::Journal), &mut install);
+    fx.world = fx.world.restarted();
+    let (acked, before) = (acked_on_disk(&fx), fx.tree());
+
+    let at = Where::of(&fx.world.paths, &fx.backups);
+    let writers = Writers {
+        indexer: None,
+        ..fx.world.writers()
+    };
+    let mut session = FakeSession::new(&fx.world.bumps);
+    let stop = resume(&at, READY, &writers, &mut TestLook, &mut install, &mut session, &mut Hooks::default()).unwrap_err();
+    assert!(
+        matches!(
+            *stop,
+            ResumeStop::Quiet(Refused {
+                writer: Writer::IndexJobs,
+                why: Why::NoLease
+            })
+        ),
+        "{stop:?}"
+    );
+    drop((writers, session));
+    assert_nothing_done(&fx, acked, &before, "a refusal after the holds");
+}
+
+/// A kept walk stopped at `Before` of `effect`, with the world it is in.
+fn kept_at(effect: Effect) -> (Fx, Box<Stuck>, TestInstall) {
+    let mut fx = fx();
+    let walking = begun(&mut fx);
+    let index = index_of(&walking.plan, effect);
+    let mut install = TestInstall::default();
+    let mut session = FakeSession::new(&fx.world.bumps);
+    let mut hooks = Hooks {
+        stop_at: Some((index, Moment::Before)),
+        ..Hooks::default()
+    };
+    let stuck = stuck_of(go(&fx, walking, &mut install, &mut session, &mut hooks));
+    drop(session);
+    (fx, stuck, install)
+}
+
+/// Failure: a kept walk is resumed under another state root's `at` (a copy of the same record there passes every look but the one that asks whose it is), or a
+/// record that has gone from its name, and the walk's holds are let go before the refusal, so the `Stuck` the caller keeps is no longer whole. Both are
+/// `Kept(NotOurs)` with the `Stuck` handed back, still holding everything, and the first is refused before any look at the other root.
+#[test]
+fn a_kept_stuck_walk_is_refused_whole_for_another_root_or_a_record_that_is_gone() {
+    let (fx, stuck, mut install) = kept_at(Effect::Purge(Store::Backup));
+    let other = World::new();
+    let removal = other.paths.root.join("removal");
+    recto_platform::local::ensure_private_dir(&removal).unwrap();
+    std::fs::copy(fx.root().join("removal").join("pending.v1"), removal.join("pending.v1")).unwrap();
+    let (writers, mut session) = (fx.world.writers(), FakeSession::new(&fx.world.bumps));
+    let elsewhere = Where::of(&other.paths, &fx.backups);
+    let stop = resume_stuck(
+        stuck,
+        &elsewhere,
+        READY,
+        &writers,
+        &mut TestLook,
+        &mut install,
+        &mut session,
+        &mut Hooks::default(),
+    )
+    .unwrap_err();
+    let ResumeStop::Kept(why, stuck) = *stop else { panic!("{stop:?}") };
+    assert!(matches!(*why, ResumeStop::NotOurs(Withheld::Pending)), "{why:?}");
+    assert!(matches!(stuck.holding, Holding::All(_)) && stuck.held.is_some());
+    assert_eq!(fx.world.lease.report(), "exclusive", "nothing was let go");
+    // And it is still whole: the right root continues it.
+    let at = Where::of(&fx.world.paths, &fx.backups);
+    let finished =
+        resume_stuck(stuck, &at, READY, &writers, &mut TestLook, &mut install, &mut session, &mut Hooks::default()).unwrap_or_else(|s| panic!("{s:?}"));
+    drop(finished.store_hold);
+
+    let (fx, stuck, mut install) = kept_at(Effect::Purge(Store::Backup));
+    std::fs::remove_file(fx.root().join("removal").join("pending.v1")).unwrap();
+    let (writers, mut session) = (fx.world.writers(), FakeSession::new(&fx.world.bumps));
+    let at = Where::of(&fx.world.paths, &fx.backups);
+    let stop = resume_stuck(stuck, &at, READY, &writers, &mut TestLook, &mut install, &mut session, &mut Hooks::default()).unwrap_err();
+    let ResumeStop::Kept(why, stuck) = *stop else { panic!("{stop:?}") };
+    assert!(matches!(*why, ResumeStop::NotOurs(Withheld::Pending)), "{why:?}");
+    assert!(matches!(stuck.holding, Holding::All(_)) && stuck.held.is_some());
+    assert_eq!(fx.world.lease.report(), "exclusive", "nothing was let go");
 }
