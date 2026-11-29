@@ -736,3 +736,9 @@ What went wrong, and what changes:
   - Answered: the words when work won't stop; Find reading live not said.
   - Open: should a redaction clear the clipboard if RectoPDF's copy is still the last thing on it? My recommendation is yes.
 
+
+## 2026-11-29 morning: 4d-2 merged, 4d-3 held by the memory gate
+
+- **4d-2:** about 94 minutes to hand-back, 235k tokens, sent back once. The review found nothing blocking. Its one serious finding was a privacy match: a view whose stamp was behind the replaced file kept removed content. I settled it as an inode-only match. The second finding was a test comment that claimed a seed that wasn't run. CI was green at 15:37.
+- **My mistake, in the 4d-3 brief:** the measurement I specified ran `made_agent_folder` in a back-to-back loop. That measured the std mutex's unfairness, with find_key waiting up to 9 s, not what one command costs. One run took 21 minutes of the machine. The worker caught it and asked. I changed the measurement to barrier rounds, one call against one find_key: p99 126 µs. The loop was removed. Lesson: a contention measurement models the rate a real route produces, and a loop with no rate is load, not a measurement.
+- **Queue:** the 4d-3 full check waited about 70 minutes behind the memory gate (32–35% free, needs 40%). The memory was held by another project's iOS Simulator; load was 2–4. The watchdog returned on the stall four times; it returns at once while the cause hasn't changed, so I waited on memory with a once-a-minute check instead of restarting it again. The gate was not lowered.
