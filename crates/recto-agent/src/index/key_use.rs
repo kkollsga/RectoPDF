@@ -44,10 +44,16 @@ impl std::fmt::Debug for CacheUse<'_> {
     }
 }
 
+/// Whose the key is: the session's, borrowed, or one made for the use (a document's, from the key file), which is wiped when the use ends. Neither is `Clone`.
+enum Held<'a> {
+    Borrowed(&'a FindKey),
+    Owned(FindKey),
+}
+
 /// The key, for as long as one thing uses it. Not `Clone`: a second use is a second `find_key`. Hold it for as long as what it's used for writes.
 #[must_use = "a use of the key ends when this is dropped: hold it for as long as what's opened with the key can write"]
 pub struct KeyUse<'a> {
-    key: &'a FindKey,
+    key: Held<'a>,
     // Dropped with the key's use: the one place a use ends.
     use_of_caches: CacheUse<'a>,
 }
@@ -56,7 +62,7 @@ impl<'a> KeyUse<'a> {
     /// A use nobody counts.
     pub fn plain(key: &'a FindKey) -> Self {
         Self {
-            key,
+            key: Held::Borrowed(key),
             use_of_caches: CacheUse { counted: None },
         }
     }
@@ -64,8 +70,16 @@ impl<'a> KeyUse<'a> {
     /// A use `counter` has already counted, and is told of when it ends.
     pub fn counted(key: &'a FindKey, counter: &'a dyn UseEnded) -> Self {
         Self {
-            key,
+            key: Held::Borrowed(key),
             use_of_caches: CacheUse::counted(counter),
+        }
+    }
+
+    /// This same use, with another key, which the use now owns: the count moves across, so it ends once, at this use's own drop. The old key isn't held any more.
+    pub fn with_key(self, key: FindKey) -> KeyUse<'a> {
+        KeyUse {
+            key: Held::Owned(key),
+            use_of_caches: self.use_of_caches,
         }
     }
 }
@@ -74,7 +88,10 @@ impl Deref for KeyUse<'_> {
     type Target = FindKey;
 
     fn deref(&self) -> &FindKey {
-        self.key
+        match &self.key {
+            Held::Borrowed(key) => key,
+            Held::Owned(key) => key,
+        }
     }
 }
 
@@ -84,5 +101,34 @@ impl std::fmt::Debug for KeyUse<'_> {
         out.debug_struct("KeyUse")
             .field("counted", &self.use_of_caches.counted.is_some())
             .finish_non_exhaustive()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    struct Counter(AtomicU32);
+
+    impl UseEnded for Counter {
+        fn use_ended(&self) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    /// Failure (simple removal S4): a counted use made owned tells its counter twice (the old use dropped and a new one made), or never, so a removal's hold ends while a document's key is still in use, or waits for ever.
+    #[test]
+    fn an_owned_use_is_one_use_and_ends_once() {
+        let (session, document) = (FindKey::for_tests(1), FindKey::for_tests(2));
+        let counter = Counter(AtomicU32::new(0));
+        let borrowed = KeyUse::counted(&session, &counter);
+        assert_eq!(borrowed.bytes(), session.bytes());
+        let owned = borrowed.with_key(document);
+        assert_eq!(counter.0.load(Ordering::SeqCst), 0, "the use ended when its key changed");
+        assert_eq!(owned.bytes(), &[2; 32], "the use still gives the old key");
+        assert!(!format!("{owned:?}").contains('2'), "a use's Debug shows a key");
+        drop(owned);
+        assert_eq!(counter.0.load(Ordering::SeqCst), 1, "a use ends once");
     }
 }

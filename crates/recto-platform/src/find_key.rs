@@ -7,6 +7,8 @@
 //!
 //! **The indexer never gets this key** (the security read of 2026-11-15, S1: a helper swapped in the app's bundle after its check would have been handed the key to every corpus). It gets a key *bound* to the one corpus it's building, derived from this one by `recto_index::seal::grant_for`, which opens and seals that corpus and no other, on its stdin before its job: never in its arguments, its environment or a file. [`FindKey::write_to`] refuses any key that isn't bound, and [`FindKey::read_from`] takes nothing else.
 //!
+//! A key may be one document's ([`FindKey::for_document`]): its bytes are that document's key, and what it seals says the document's key id in the clear, so a sweep can tell whose it is without the key.
+//!
 //! **What's overwritten, and what isn't** (as true as Rust lets this be said): the key's own 32 bytes, in one box they're written into in place (from the OS's randomness, the pipe, the Keychain's data or a key file's bytes, never through a copy on the stack) and never moved, and a key file's bytes once read, are overwritten when they go (`zeroize`). Not: the copy CoreFoundation makes to add the key to the Keychain or to hand it back, which is its memory to free ([`keychain`]); the bytes in the pipe's kernel buffer until the helper reads them; and, from slice 2, what HKDF and AES derive from it on their own stacks beyond what `aes-gcm`'s `zeroize` covers. A process that can read this one's memory has the key anyway.
 
 use std::io::{self, Read, Write};
@@ -72,10 +74,15 @@ pub struct FindKey {
     source: Source,
     /// For a key bound to one corpus, that corpus's key (not secret: it names the corpus, as its folder does), and then `bytes` are that corpus's own root key. `None` for the session's key, from which every corpus's is derived.
     binding: Option<[u8; KEY_BYTES]>,
+    /// For a key that is one document's, that document's key id (not secret). `None` for the session's own key.
+    document: Option<[u8; DOCUMENT_ID_BYTES]>,
 }
 
-/// The version of what crosses a helper's stdin: a bound key, then its source, then its corpus. Anything else is refused.
-const FRAME_VERSION: u8 = 2;
+/// How long a document's key id is.
+pub const DOCUMENT_ID_BYTES: usize = 16;
+
+/// The version of what crosses a helper's stdin: a bound key, then its source, then its corpus, then its document's id (all zero for none). Anything else is refused.
+const FRAME_VERSION: u8 = 3;
 
 impl FindKey {
     /// A new key for this run alone.
@@ -99,7 +106,12 @@ impl FindKey {
     fn fresh(source: Source) -> io::Result<Self> {
         let mut bytes = Box::new([0u8; KEY_BYTES]);
         getrandom::fill(bytes.as_mut_slice()).map_err(|_| io::Error::other("no randomness"))?;
-        Ok(Self { bytes, source, binding: None })
+        Ok(Self {
+            bytes,
+            source,
+            binding: None,
+            document: None,
+        })
     }
 
     /// The key kept in a test state folder's own file, made the first time. A file that's there and isn't exactly 32 bytes, or that anyone but this user may read or write (any bit of group or other in its mode), or isn't a plain file of theirs, is refused, never fixed: the caller runs on a key in memory.
@@ -158,18 +170,42 @@ impl FindKey {
             bytes: Box::new([0u8; KEY_BYTES]),
             source,
             binding: None,
+            document: None,
         };
         key.bytes.copy_from_slice(bytes);
         Some(key)
     }
 
-    /// A key bound to one corpus: `root` is that corpus's own root key, derived from the session's key by `recto_index::seal::grant_for`, the only caller, and `corpus` its corpus key. It keeps the session's source, as what it seals is the session's. Copied straight into the key's own box.
+    /// One document's key: `key` is that document's own key from the key file, `id` its id. It keeps the session's source, as what it seals is the session's and lasts as that does, and is copied straight into the key's own box. `None` for a bound `session` (a helper's key never makes more keys) and for an all-zero `id`, which the frame reads as no document.
     #[must_use]
-    pub fn bound(root: &[u8; KEY_BYTES], source: Source, corpus: [u8; KEY_BYTES]) -> Self {
+    pub fn for_document(session: &FindKey, id: [u8; DOCUMENT_ID_BYTES], key: &[u8; KEY_BYTES]) -> Option<Self> {
+        if session.binding.is_some() || id == [0; DOCUMENT_ID_BYTES] {
+            return None;
+        }
+        let mut made = Self {
+            bytes: Box::new([0u8; KEY_BYTES]),
+            source: session.source,
+            binding: None,
+            document: Some(id),
+        };
+        made.bytes.copy_from_slice(key);
+        Some(made)
+    }
+
+    /// The document this key is the key of, if it is one document's.
+    pub fn document(&self) -> Option<&[u8; DOCUMENT_ID_BYTES]> {
+        self.document.as_ref()
+    }
+
+    /// A key bound to one corpus: `root` is that corpus's own root key, derived from the session's key by `recto_index::seal::grant_for`, the only caller, `corpus` its corpus key, and `document` the id of the document whose key it came from, if any. It keeps the session's source, as what it seals is the session's. Copied straight into the key's own box.
+    #[must_use]
+    pub fn bound(root: &[u8; KEY_BYTES], source: Source, corpus: [u8; KEY_BYTES], document: Option<[u8; DOCUMENT_ID_BYTES]>) -> Self {
         let mut key = Self {
             bytes: Box::new([0u8; KEY_BYTES]),
             source,
             binding: Some(corpus),
+            // An all-zero id is the frame's word for no document.
+            document: document.filter(|id| *id != [0; DOCUMENT_ID_BYTES]),
         };
         key.bytes.copy_from_slice(root);
         key
@@ -189,7 +225,7 @@ impl FindKey {
         self.source
     }
 
-    /// Hands a key bound to one corpus to a helper, on its stdin before anything else is written there: the frame's version, the 32 bytes, its source's byte (what the helper seals says whether it lasts), and the 32 bytes of the corpus it's bound to. Never a session's key.
+    /// Hands a key bound to one corpus to a helper, on its stdin before anything else is written there: the frame's version, the 32 bytes, its source's byte (what the helper seals says whether it lasts), the 32 bytes of the corpus it's bound to, and the 16 bytes of its document's id (zero for none). Never a session's key.
     ///
     /// # Errors
     ///
@@ -204,10 +240,11 @@ impl FindKey {
         pipe.write_all(&[FRAME_VERSION])?;
         pipe.write_all(self.bytes.as_slice())?;
         pipe.write_all(&[self.source.byte()])?;
-        pipe.write_all(corpus)
+        pipe.write_all(corpus)?;
+        pipe.write_all(&self.document.unwrap_or([0; DOCUMENT_ID_BYTES]))
     }
 
-    /// The helper's end: the frame's version, then 32 bytes read straight into the key's own memory, so no buffer holds a copy, then its source's byte and its corpus. `stdin` must be read unbuffered for that: [`read_from_stdin`]. What it gives is always bound to that corpus.
+    /// The helper's end: the frame's version, then 32 bytes read straight into the key's own memory, so no buffer holds a copy, then its source's byte, its corpus and its document's 16 id bytes (zero for none). `stdin` must be read unbuffered for that: [`read_from_stdin`]. What it gives is always bound to that corpus.
     ///
     /// # Errors
     ///
@@ -222,6 +259,7 @@ impl FindKey {
             bytes: Box::new([0u8; KEY_BYTES]),
             source: Source::Memory,
             binding: None,
+            document: None,
         };
         pipe.read_exact(key.bytes.as_mut_slice())?;
         let mut source = [0u8; 1];
@@ -230,6 +268,9 @@ impl FindKey {
         let mut corpus = [0u8; KEY_BYTES];
         pipe.read_exact(&mut corpus)?;
         key.binding = Some(corpus);
+        let mut document = [0u8; DOCUMENT_ID_BYTES];
+        pipe.read_exact(&mut document)?;
+        key.document = (document != [0; DOCUMENT_ID_BYTES]).then_some(document);
         Ok(key)
     }
 
@@ -240,6 +281,7 @@ impl FindKey {
             bytes: Box::new([byte; KEY_BYTES]),
             source: Source::Memory,
             binding: None,
+            document: None,
         }
     }
 }
@@ -401,6 +443,46 @@ mod keychain;
 mod tests {
     use super::*;
 
+    /// Failure (simple removal S4): a helper reads a frame of the old version, which has no document, so its corpus would be taken for the session's.
+    #[test]
+    fn a_frame_of_another_version_is_refused() {
+        let bound = FindKey::bound(&[4; 32], Source::Memory, [5; 32], None);
+        let mut frame = Vec::new();
+        bound.write_to(&mut frame).unwrap();
+        assert_eq!(frame.len(), 1 + 32 + 1 + 32 + 16);
+        assert!(FindKey::read_from(&mut frame.as_slice()).is_ok());
+        let mut old = frame.clone();
+        old[0] = 2;
+        assert!(FindKey::read_from(&mut old.as_slice()).is_err(), "a version 2 frame was read");
+        old.truncate(old.len() - 16);
+        assert!(FindKey::read_from(&mut old.as_slice()).is_err(), "a version 2 frame, as it was, was read");
+        // A frame of this version with its 16 id bytes missing is cut short, not a frame with no document.
+        assert_eq!(frame.len() - 16, 66);
+        assert!(FindKey::read_from(&mut &frame[..66]).is_err(), "a frame without its document id was read");
+    }
+
+    /// Failure (simple removal S4): a bound key says it has a document when the id is all zero, which the frame reads back as none, so what is written and what is read differ.
+    #[test]
+    fn a_zero_document_id_is_no_document() {
+        let bound = FindKey::bound(&[4; 32], Source::Memory, [5; 32], Some([0; DOCUMENT_ID_BYTES]));
+        assert_eq!(bound.document(), None);
+        assert_eq!(FindKey::bound(&[4; 32], Source::Memory, [5; 32], Some([1; 16])).document(), Some(&[1; 16]));
+    }
+
+    /// Failure (simple removal S4): a helper's bound key makes document keys, or an all-zero id (which the frame reads as no document) makes one that can't be told from the session's.
+    #[test]
+    fn for_document_refuses_a_bound_session_and_a_zero_id() {
+        let session = FindKey::for_tests(1);
+        assert!(FindKey::for_document(&session, [0; DOCUMENT_ID_BYTES], &[2; 32]).is_none());
+        let bound = FindKey::bound(&[4; 32], Source::Memory, [5; 32], None);
+        assert!(FindKey::for_document(&bound, [1; DOCUMENT_ID_BYTES], &[2; 32]).is_none());
+        let made = FindKey::for_document(&session, [1; DOCUMENT_ID_BYTES], &[2; 32]).unwrap();
+        assert_eq!(
+            (made.bytes(), made.source(), made.binding(), made.document()),
+            (&[2; 32], session.source(), None, Some(&[1; 16]))
+        );
+    }
+
     /// Failure (the security read's F1): a release check that couldn't be made (Security.framework not had, this copy's code not found, a requirement that didn't compile) is taken for "not the team's release", whose key in memory may build over the person's lasting index; or one made and failed is taken for one not made. Each answer has its refusal, and only "not the team's" may replace.
     #[test]
     #[cfg(target_os = "macos")]
@@ -447,7 +529,7 @@ mod tests {
         assert_ne!(key.bytes(), FindKey::in_memory().unwrap().bytes(), "two fresh keys are the same");
         // The session's key never crosses a pipe (S1): only one bound to a corpus does.
         assert!(key.write_to(&mut Vec::new()).is_err(), "a session's key was written to a helper");
-        let bound = FindKey::bound(&[5u8; KEY_BYTES], Source::Keychain, [6u8; KEY_BYTES]);
+        let bound = FindKey::bound(&[5u8; KEY_BYTES], Source::Keychain, [6u8; KEY_BYTES], None);
         assert_eq!(format!("{bound:?}"), "FindKey(keychain, one corpus)");
         let mut pipe = Vec::new();
         bound.write_to(&mut pipe).unwrap();

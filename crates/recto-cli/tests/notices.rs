@@ -157,7 +157,7 @@ fn recto_carries_no_keychain_code() {
 #[test]
 fn the_headings_helper_carries_no_find_text_cipher() {
     let Some(bundle) = built_bundle() else { return };
-    let seal_marks: [&[u8]; 2] = [b"RECTOSL1", b"recto find text v4"];
+    let seal_marks: [&[u8]; 2] = [b"RECTOSL2", b"recto find text v4"];
     let carries = |name: &str| {
         let path = if name == "recto-headings" {
             bundle.join(STRUCTURE_HELPER)

@@ -2529,3 +2529,29 @@ fn a_corpus_opened_while_its_build_lock_is_held_notes_no_use() {
     assert!(ReadyCorpus::open(tk(), &root, key).unwrap().is_some());
     assert!(!paths.used.exists() && !paths.lock.exists(), "a reader made the lock, or wrote without it");
 }
+
+/// Failure (simple removal S4): a corpus built under one document's key, whose header is 16 bytes longer than a session's, isn't read back as it was built: the header is read capped at its old size and opens nothing, or a page's text is lost. And the same corpus isn't opened by the session's key.
+#[test]
+fn a_corpus_built_under_a_documents_key_reads_back_whole() {
+    let dir = Temp::new();
+    let root = dir.0.join("corpora");
+    let key = CorpusKey::from_hex(&"ab".repeat(32)).unwrap();
+    let document = FindKey::for_document(tk(), [3; 16], &[8; 32]).unwrap();
+    let texts: Vec<Option<String>> = vec![Some("first page".into()), None, Some("third page, with more".into())];
+    build_text_corpus(&document, &root, (key, None), &texts).unwrap();
+    assert!(
+        ReadyCorpus::open(tk(), &root, key).map_or(true, |opened| opened.is_none()),
+        "the session's key opened a document's corpus"
+    );
+    let corpus = ReadyCorpus::open(&document, &root, key)
+        .unwrap()
+        .expect("the document's key doesn't open its corpus");
+    assert_eq!(corpus.pages(), 3);
+    let mut buffer = Vec::new();
+    for (number, text) in texts.iter().enumerate() {
+        let page = corpus.page(number as u32, &mut buffer).unwrap();
+        assert_eq!(page.text, text.as_deref().unwrap_or(""), "page {number}");
+    }
+    let header = std::fs::metadata(CorpusPaths::new(&root, key).seal()).unwrap().len();
+    assert_eq!(header, seal::HEADER_BYTES as u64);
+}
