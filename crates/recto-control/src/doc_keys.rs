@@ -251,7 +251,7 @@ impl DocKeys {
         loop {
             match lock.try_lock() {
                 Ok(()) => break,
-                Err(TryLockError::WouldBlock) if started.elapsed() < self.patience => std::thread::sleep(LOCK_POLL),
+                Err(TryLockError::WouldBlock) if started.elapsed() < self.patience => std::thread::sleep(LOCK_POLL), // ratchet: poll
                 Err(TryLockError::WouldBlock) => return Err(Failed::Busy),
                 Err(TryLockError::Error(error)) => return Err(Failed::Disk(error.kind())),
             }
