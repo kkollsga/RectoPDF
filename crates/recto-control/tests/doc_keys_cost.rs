@@ -69,8 +69,7 @@ fn what_the_store_holds_and_costs() {
             made += 1;
         }
         // A fresh store: what it holds once it has read this file, over what it held before.
-        let start = live();
-        let before = start;
+        let before = live();
         let store = DocKeys::new(&paths);
         let _ = store.read(&wrap, &doc(0), |_, _| ());
         let held = live() - before;
@@ -95,10 +94,14 @@ fn what_the_store_holds_and_costs() {
             let file = std::fs::metadata(paths.doc_keys()).unwrap().len();
             println!("DOC_KEYS_COST file at 1,024 entries: {file} bytes");
             assert_eq!(file, 86_086);
-            // Gone: the store drops and nothing it held is left over what was there before it.
-            drop(store);
+            // Gone: a store used and dropped leaves nothing over what was there before it (the maker above has its own table, and changed it).
+            let start = live();
+            {
+                let scoped = DocKeys::new(&paths);
+                let _ = scoped.read(&wrap, &doc(0), |_, _| ());
+            }
             let left = live() - start;
-            println!("DOC_KEYS_COST live over the start after the store dropped: {left} bytes");
+            println!("DOC_KEYS_COST live over the start after a store was used and dropped: {left} bytes");
             assert!(left <= 0, "{left} bytes left over after a drop");
         }
     }
