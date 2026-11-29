@@ -389,24 +389,6 @@ fn install_failure_is_never_nothing_written() {
     assert!(!o.nothing_written() && !o.may_cancel());
 }
 
-/// Catches a restart resuming a transaction whose barrier was never acknowledged.
-#[test]
-fn resume_only_after_barrier() {
-    let p = ok(&[]);
-    let barrier = position(&p, Effect::PersistBarrier) as u32;
-    for acked in 0..=barrier {
-        assert_eq!(Progress::resume(&p, &Checkpoint::new(p.digest(), acked)), Err(OrderError::NotResumable));
-    }
-    let r = Progress::resume(&p, &Checkpoint::new(p.digest(), barrier + 1)).unwrap();
-    assert_eq!(r.acked(), barrier + 1);
-    assert_eq!(r.next(&p), Some(p.steps()[barrier as usize + 1]));
-    assert!(Progress::resume(&p, &Checkpoint::new(p.digest(), p.steps().len() as u32)).is_ok());
-    assert_eq!(
-        Progress::resume(&p, &Checkpoint::new(p.digest(), p.steps().len() as u32 + 1)),
-        Err(OrderError::NotResumable)
-    );
-}
-
 /// Catches a signed original being rewritten in place, or a Save As touching the source it keeps.
 #[test]
 fn signed_original_refuses_save_and_save_as_keeps_it() {
@@ -579,17 +561,6 @@ fn progress_starts_only_from_its_own_confirmation() {
     let (a, b) = same_length_plans();
     assert_eq!(Progress::start(&b, confirmed(&a)), Err(OrderError::WrongPlan));
     assert!(Progress::start(&a, confirmed(&a)).is_ok());
-}
-
-/// Catches a persisted count being resumed against a plan it was not made for, and the order of
-/// the checks: another plan is `WrongPlan` even where the count alone would be `NotResumable`.
-#[test]
-fn resume_refuses_another_plans_digest() {
-    let (a, b) = same_length_plans();
-    let barrier = position(&a, Effect::PersistBarrier) as u32;
-    assert_eq!(Progress::resume(&b, &Checkpoint::new(a.digest(), barrier + 1)), Err(OrderError::WrongPlan));
-    assert_eq!(Progress::resume(&b, &Checkpoint::new(a.digest(), 0)), Err(OrderError::WrongPlan));
-    assert!(Progress::resume(&b, &Checkpoint::new(b.digest(), barrier + 1)).is_ok());
 }
 
 /// Catches a walk that asks "is this step acknowledged" its own way (a resume that repeats an install, or releases early the wrong time): a step is past exactly

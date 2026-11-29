@@ -121,11 +121,6 @@ pub(super) fn list_capped(folder: &Folder, cap: usize) -> Result<Vec<Entry>, Lis
     Ok(listed)
 }
 
-/// The store a name in a `journals` folder is in, as the survey says.
-pub(super) fn entry_store(name: &OsStr) -> Store {
-    store_of(names::kind_of(name))
-}
-
 /// The key of a name in a `journals` folder: the folder's place and the name, in `store`. The survey's key, and the purge's.
 pub(super) fn journal_key(store: Store, prefix: &[u8], name: &OsStr) -> ArtifactKey {
     let mut bytes = prefix.to_vec();

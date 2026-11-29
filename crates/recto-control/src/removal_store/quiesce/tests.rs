@@ -4,9 +4,9 @@ use super::*;
 use crate::blocking;
 use crate::caches_lease::state;
 use crate::record_store::Flavor;
-use crate::removal_store::barrier::fixture::{Rig, rig};
 use crate::removal_store::gate;
 use crate::removal_store::leftovers::leases::Outside;
+use crate::removal_store::pending_fixture::{Rig, rig};
 use crate::state::StatePaths;
 use recto_agent::blocks::BlocksAsk;
 use recto_core::removal::{Ack, Binding, CONFIRM_LIMITS, Confirmations, Effect, Outcome, PlanId, Progress, TargetKey, Version};
@@ -156,39 +156,6 @@ impl World {
         let generator = Generator::new(&paths.generated, Arc::clone(&lease));
         Self {
             _dir: dir,
-            paths,
-            store,
-            lease,
-            indexer,
-            generator,
-            bumps: Bumps::default(),
-        }
-    }
-
-    /// A new process over the same state folder: the store, the lease, the indexer and the generator are dropped (in that order) and opened again over the same
-    /// paths, as a launch opens them. The store is then loaded, which reads `Withheld(Pending)` with a record there, as a launch does. The temp folder stays.
-    #[cfg(target_os = "macos")]
-    pub(crate) fn restarted(self) -> World {
-        let Self {
-            _dir,
-            paths,
-            store,
-            lease,
-            indexer,
-            generator,
-            bumps: _,
-        } = self;
-        drop(store);
-        drop(lease);
-        drop(indexer);
-        drop(generator);
-        let store = Arc::new(RecordStore::open(&paths, Flavor::App));
-        let _ = store.load();
-        let lease = Arc::new(CachesLease::take(&paths));
-        let indexer = Indexer::new(&paths.corpus, crate::find_keys::plan(&paths, crate::find_keys::Host::Cli), Arc::clone(&lease));
-        let generator = Generator::new(&paths.generated, Arc::clone(&lease));
-        Self {
-            _dir,
             paths,
             store,
             lease,

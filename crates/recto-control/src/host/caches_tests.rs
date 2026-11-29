@@ -2,7 +2,7 @@
 
 use super::SessionHost;
 use crate::caches_lease::{lock_path, state};
-use crate::removal_store::barrier::fixture::{Kind, seed};
+use crate::removal_store::pending_fixture::{Kind, seed};
 use recto_agent::generated::{GenState, Generating};
 use recto_agent::index::{Indexing, JobState};
 use recto_index::corpus::CorpusKey;
@@ -46,7 +46,7 @@ fn a_host_shares_one_lease_and_a_pending_removal_keeps_both_queues_on_hold() {
     drop(host);
 
     let (_dir, paths) = state();
-    seed(&paths.root, Kind::Pending(1));
+    seed(&paths.root, Kind::Pending);
     let old = paths.corpus.join("ab".repeat(32)).join("v3");
     std::fs::create_dir_all(&old).unwrap();
     let before = recto_platform::open_handle_count().unwrap();

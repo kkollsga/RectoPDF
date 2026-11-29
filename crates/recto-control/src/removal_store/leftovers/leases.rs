@@ -11,8 +11,6 @@
 //! - **The windowless session's lock** (`run/session-windowless.lock`): blocks a `recto session` load, where the `.damaged` rotation and the `.v<N>` copy happen.
 //! - **What only the app knows** ([`Outside`]): it keeps its own record (`session.lock`), the record isn't beside a newer app's, and the sleeper's pass over older
 //!   sleep files, which touches `update/before/journals`, has finished. The app's own rotation runs only in `load`, before any command is taken.
-//! - **A resume takes the same leases, beside its own record and no other** ([`Leases::take_resuming`]): the same checks in the same order, and where a clear
-//!   is refused by any record, a resumed removal wants this process's own record at the name, under this state folder, and the gate reading it as pending.
 //!
 //! The locks are `flock`s on a descriptor kept here: dropped, or the process ended, they go.
 
@@ -96,15 +94,6 @@ impl Leases {
     /// Takes every lease once, or says which was not had. The record's own lease and the sleeper's are the app's to say ([`Outside`]).
     pub fn take(root: &Path, outside: Outside) -> Result<Self, Busy> {
         Self::take_with(root, outside, || !crate::removal_store::gate::anything_there(root))
-    }
-
-    /// The leases for a resumed removal: every check [`Leases::take`] makes, in the same order, except that the last wants a record, and only this walk's:
-    /// `record` opened under this `root`, still at its name, and the gate reading it as pending. Anything else there, or nothing, is `RemovalPending`.
-    #[cfg(target_os = "macos")]
-    pub fn take_resuming(root: &Path, outside: Outside, record: &crate::removal_store::barrier::Held) -> Result<Self, Busy> {
-        use crate::removal_store::gate;
-        use crate::removal_store::gate::Withheld;
-        Self::take_with(root, outside, || record.is_at(root) && gate::at(root) == Some(Withheld::Pending))
     }
 
     /// `take`'s checks, written once. `record_ok` is the last one, after the locks (so what is found is found with nothing else moving): whether what is
@@ -224,8 +213,8 @@ mod tests {
     /// read as much as a good one), against files the removal's plan has pinned. No lease is given, and a state folder with none gives it as before.
     #[test]
     fn an_unfinished_removal_stops_the_clear() {
-        use crate::removal_store::barrier::fixture::{Kind, seed};
-        for kind in [Kind::Pending(1), Kind::Garbage, Kind::TooNew, Kind::FolderIsFile] {
+        use crate::removal_store::pending_fixture::{Kind, seed};
+        for kind in [Kind::Pending, Kind::Garbage, Kind::FolderIsFile] {
             let root = root();
             seed(root.path(), kind);
             assert_eq!(Leases::take(&root, READY).unwrap_err(), Busy::RemovalPending, "{kind:?}");
@@ -249,61 +238,5 @@ mod tests {
             }),
             Busy::Starting
         );
-    }
-
-    /// Failure: a resumed removal is refused the leases beside its own record (so it can never be finished), is given them for another folder's record or for
-    /// one that is gone (it then claims a state folder it has no record of), or skips a lock a clear would be refused by; and a clear (`take`) is let by.
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn a_resume_takes_the_leases_beside_its_own_record_only() {
-        use crate::removal_store::barrier::fixture::{pending_at, reopened};
-        use crate::removal_store::gate::{self, Withheld};
-        let root = root();
-        pending_at(root.path(), 0);
-        let record = reopened(root.path());
-        assert_eq!(Leases::take(&root, READY).unwrap_err(), Busy::RemovalPending, "a clear still stops");
-        assert!(Leases::take_resuming(&root, READY, &record).is_ok(), "a resume beside its own record");
-        // Every other check still stands.
-        assert_eq!(
-            Leases::take_resuming(&root, Outside { beside_newer: true, ..READY }, &record).unwrap_err(),
-            Busy::BesideNewer
-        );
-        assert_eq!(
-            Leases::take_resuming(&root, Outside { keeps_record: false, ..READY }, &record).unwrap_err(),
-            Busy::Starting
-        );
-        let windowless = try_lock(&root.join("run").join("session-windowless.lock")).unwrap().expect("its lock");
-        assert_eq!(Leases::take_resuming(&root, READY, &record).unwrap_err(), Busy::Windowless);
-        drop(windowless);
-        drop(record);
-
-        // Another folder's record is not this one's.
-        let other = self::root();
-        pending_at(other.path(), 0);
-        let theirs = reopened(other.path());
-        assert_eq!(Leases::take_resuming(&root, READY, &theirs).unwrap_err(), Busy::RemovalPending);
-        drop(theirs);
-
-        // The record gone from the name: nothing to resume.
-        let record = reopened(root.path());
-        std::fs::remove_file(root.join("removal").join("pending.v1")).unwrap();
-        assert_eq!(Leases::take_resuming(&root, READY, &record).unwrap_err(), Busy::RemovalPending);
-
-        // Another record at the name (a stranger's, begun since): pending to the gate, but not the one held.
-        let (stranger, _) = crate::removal_store::barrier::fixture::rig().begin_ok(&root);
-        assert_eq!(gate::at(&root), Some(Withheld::Pending));
-        assert_eq!(Leases::take_resuming(&root, READY, &record).unwrap_err(), Busy::RemovalPending);
-        drop((stranger, record));
-
-        // `removal/` renamed away and another made in its place with a record of its own: the held descriptor still leads to the old folder and its
-        // record, the name by path to the new one, and the gate reads the new one's as pending.
-        let moved = self::root();
-        pending_at(moved.path(), 0);
-        let record = reopened(moved.path());
-        std::fs::rename(moved.join("removal"), moved.join("removal-aside")).unwrap();
-        let (stranger, _) = crate::removal_store::barrier::fixture::rig().begin_ok(&moved);
-        assert_eq!(gate::at(&moved), Some(Withheld::Pending));
-        assert_eq!(Leases::take_resuming(&moved, READY, &record).unwrap_err(), Busy::RemovalPending);
-        drop(stranger);
     }
 }

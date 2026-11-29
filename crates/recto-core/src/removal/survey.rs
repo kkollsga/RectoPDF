@@ -36,11 +36,6 @@ impl ArtifactKey {
     pub fn as_bytes(&self) -> &[u8; 32] {
         &self.0
     }
-
-    /// A key read back from a transaction record (`barrier`).
-    pub(super) const fn from_bytes(bytes: [u8; 32]) -> Self {
-        Self(bytes)
-    }
 }
 
 /// One artifact an adapter found.
@@ -149,16 +144,6 @@ pub struct Surveyed {
 }
 
 impl Surveyed {
-    /// A survey a record gives back (`Recorded::surveyed`): the history is whole, since a record is only made of a removal's whole one.
-    pub(super) const fn recorded(complete: StoreSet, artifacts: Vec<Artifact>, keys: Vec<ArtifactKey>) -> Self {
-        Self {
-            complete,
-            artifacts,
-            keys,
-            history: true,
-        }
-    }
-
     pub fn inventory(&self) -> Inventory<'_> {
         Inventory::with_history(self.complete, &self.artifacts, &self.keys, self.history)
     }

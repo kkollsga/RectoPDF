@@ -3,11 +3,9 @@
 use super::*;
 use crate::record_store::{Flavor, RecordStore};
 use crate::removal_store::leftovers::leases::Outside;
-use crate::removal_store::purge::tests::{Rig, journal_step};
-use crate::removal_store::purge::{HistoryRoots, PurgeStop, purge_history};
 use crate::state::StatePaths;
-use recto_core::removal::Store;
 use recto_testpdf::TempDir;
+use std::path::Path;
 use std::sync::Arc;
 
 const READY: Outside = Outside {
@@ -35,47 +33,20 @@ fn other_state() -> TempDir {
     TempDir::new_in(&std::env::temp_dir().canonicalize().unwrap(), "recto-quiet-")
 }
 
-/// Failure: a hold on one state folder and the leases on another make a proof, so a purge of a folder whose record store is still writing, or whose windowless
-/// record a `recto serve` keeps, runs on a proof that covers neither. One folder's pair is a proof, and with it a pinned journal is purged.
+/// Failure: a hold on one state folder and the leases on another make a proof, so a removal of a folder whose record store is still writing, or whose windowless
+/// record a `recto serve` keeps, runs on a proof that covers neither. One folder's pair is a proof; a hold with another folder's leases is none.
 #[test]
 fn a_proof_of_quiet_is_made_only_from_one_state_folders_hold_and_leases() {
-    let rig = Rig::new();
-    let a = State::on(rig.dir.path());
+    let a_dir = other_state();
+    let a = State::on(&a_dir);
     let hold = a.store.hold_for_removal().expect("held");
     let leases = Leases::take(&a.paths.root, READY).expect("leases");
-    let quiet = HistoryQuiet::of(&hold, &leases).expect("one folder's pair is a proof");
-    let (wanted, _) = journal_step(&rig);
-    let roots = HistoryRoots {
-        state_root: &a.paths.root,
-        backups: &rig.backups,
-    };
-    let purged = purge_history(Store::Journal, &wanted, &roots, rig.volume(), &quiet).expect("purged");
-    assert_eq!(purged.removed, 2);
+    assert!(HistoryQuiet::of(&hold, &leases).is_some(), "one folder's pair is a proof");
 
     let b_dir = other_state();
     let b = State::on(&b_dir);
     let leases_of_b = Leases::take(&b.paths.root, READY).expect("leases of B");
     assert!(HistoryQuiet::of(&hold, &leases_of_b).is_none(), "A's hold with B's leases proves nothing");
-}
-
-/// Failure: a proof made for one state folder is accepted for another's roots, so the purge unlinks a pinned journal in a folder nobody proved quiet. The answer
-/// is `OtherState`, and the journal is still there.
-#[test]
-fn a_history_purge_with_another_state_folders_proof_touches_nothing() {
-    let rig = Rig::new();
-    let (wanted, _) = journal_step(&rig);
-    let before = rig.files();
-    let a_dir = other_state();
-    let a = State::on(&a_dir);
-    let hold = a.store.hold_for_removal().expect("held");
-    let leases = Leases::take(&a.paths.root, READY).expect("leases");
-    let quiet = HistoryQuiet::of(&hold, &leases).expect("A's proof");
-    let roots = HistoryRoots {
-        state_root: rig.dir.path(),
-        backups: &rig.backups,
-    };
-    assert_eq!(purge_history(Store::Journal, &wanted, &roots, rig.volume(), &quiet), Err(PurgeStop::OtherState));
-    assert_eq!(rig.files(), before, "nothing was unlinked");
 }
 
 /// The places in a manifest where recto-control's `test-seams` is named outside a `dev-dependencies` section, each as the section and the line. A line counts when it is in

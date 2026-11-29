@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::record_store::{Flavor, Loaded, RecordStore};
-use crate::removal_store::barrier::fixture::{Kind, pending_at, seed, tree};
+use crate::removal_store::pending_fixture::{Kind, pending_at, seed, tree};
 use crate::removal_store::testing::Restore;
 use crate::state::StatePaths;
 use recto_session::HistorySource as _;
@@ -36,8 +36,9 @@ fn empty_record() -> SessionRecord {
 
 /// Failure: one reader of the state folder says "nothing pending" where another says something is: the record store loads a session (and brings back what a
 /// removal is purging) while the updater refuses, or the other way about (an update copies the history being purged). For every shape of `removal/`, the
-/// gate, both flavors of the record store's load and the updater's look give the same answer, and only a folder with no record, or the ledger alone, is
-/// "nothing": a record that can't be read, one of a newer version, one that isn't ours or isn't readable here is as much a record as a good one.
+/// gate, both flavors of the record store's load and the updater's look give the same answer, and only a folder with nothing at the name, or the ledger alone, is
+/// "nothing": anything at the name that isn't a plain file (a link, a pipe, a folder, `removal` itself a link or a file) is as much there as a plain file, whatever
+/// its bytes.
 #[test]
 fn every_reader_gives_the_same_answer_for_every_shape_of_the_removal_folder() {
     for kind in Kind::ALL {
@@ -72,35 +73,43 @@ fn every_reader_gives_the_same_answer_for_every_shape_of_the_removal_folder() {
     }
 }
 
-/// Failure: a pending record answers by what step it had reached: `state` says how far it got, and not a path or a name (a QA read is a report to a
-/// stranger).
+/// Failure: `qa removal-state` says more than what is there, or the wrong word for it, or names a path or the record's name (a QA read is a report to a
+/// stranger). For every shape of `removal/` it is `{"state": <the kind's answer>}` and nothing else.
 #[test]
-fn the_state_says_how_far_and_names_nothing() {
-    let dir = temp();
-    pending_at(dir.path(), 2);
-    let state = state(dir.path());
-    assert_eq!(state["state"], "pending");
-    assert!(
-        state["acked"].as_u64().unwrap() > 0 && state["steps"].as_u64().unwrap() > state["acked"].as_u64().unwrap(),
-        "{state}"
-    );
-    assert!(state["outcome"].is_string(), "{state}");
-    let text = state.to_string();
-    assert!(!text.contains(dir.path().to_str().unwrap()) && !text.contains("/d/a.pdf"), "a path in {text}");
-    assert_eq!(state.as_object().unwrap().len(), 4, "{state}");
+fn the_state_says_what_is_there_and_names_nothing() {
+    for kind in Kind::ALL {
+        let dir = temp();
+        let _put_back = (kind == Kind::ReadOnly).then(|| Restore(dir.join("removal").join("pending.v1")));
+        seed(dir.path(), kind);
+        let state = state(dir.path());
+        assert_eq!(state, serde_json::json!({ "state": kind.answer() }), "{kind:?}");
+        let text = state.to_string();
+        assert!(
+            !text.contains(dir.path().to_str().unwrap()) && !text.contains("pending.v1"),
+            "{kind:?}: a name in {text}"
+        );
+    }
 }
 
-/// Failure (the gate's reason for being): a removal killed after its barrier, at each of its steps, and the app started again. The load brings back
+/// Failure (the gate's reason for being): anything at the removal's name, of every shape, and the app started. The load brings back
 /// what the plan is purging (a `session.v1` that went back comes forward over the session; damaged slots are rotated aside, the oldest deleted; temporaries
 /// are swept; a history is copied for going back), or a write or a delete follows (the session, a journal, a checkpoint, a sleep file, a history taken for a
 /// document being opened), or an update's copy is put over the session. Every one of them is refused or returns nothing, and the state folder is
 /// byte for byte, name for name, inode for inode and time for time what the crash left.
 #[test]
-fn a_restart_after_a_crash_at_any_step_reads_moves_writes_and_deletes_nothing() {
-    for later in 0..=3 {
+fn a_load_with_anything_at_the_name_reads_moves_writes_and_deletes_nothing() {
+    let withholding = Kind::ALL.into_iter().filter(|kind| kind.answer() != "nothing");
+    for (kind, flavor) in withholding.flat_map(|kind| [Flavor::App, Flavor::Windowless].map(|flavor| (kind, flavor))) {
+        let later = format!("{kind:?} {flavor:?}");
+        let want = if kind.answer() == "pending" {
+            Withheld::Pending
+        } else {
+            Withheld::Unreadable
+        };
         let dir = temp();
         let root = dir.path();
-        pending_at(root, later);
+        let _put_back = (kind == Kind::ReadOnly).then(|| Restore(root.join("removal").join("pending.v1")));
+        seed(root, kind);
         // What a load would act on: a session that went back (`session.v1`, marked), damaged slots with a temporary beside them, the journals' folder with
         // a journal of the document being purged, and the update's whole copy of an older session.
         std::fs::create_dir_all(root.join("session.v1")).unwrap();
@@ -116,12 +125,12 @@ fn a_restart_after_a_crash_at_any_step_reads_moves_writes_and_deletes_nothing() 
         std::fs::write(root.join("update").join("before").join("record.a.json"), b"the history being purged").unwrap();
 
         let paths = paths(&dir);
-        let store = RecordStore::open_as(&paths, Flavor::App, 3);
+        let store = RecordStore::open_as(&paths, flavor, 3);
         let before = tree(root);
         let loaded = store.load();
-        assert!(matches!(loaded, Loaded::Withheld(Withheld::Pending)), "later {later}: {loaded:?}");
-        assert!(!root.join("session.damaged").exists(), "later {later}: damaged slots were rotated aside");
-        assert!(!root.join("session.v3").exists(), "later {later}: a copy was made going forward");
+        assert!(matches!(loaded, Loaded::Withheld(got) if got == want), "{later}: {loaded:?}");
+        assert!(!root.join("session.damaged").exists(), "{later}: damaged slots were rotated aside");
+        assert!(!root.join("session.v3").exists(), "{later}: a copy was made going forward");
 
         let stamp = recto_platform::FileStamp {
             size: 1,
@@ -134,7 +143,7 @@ fn a_restart_after_a_crash_at_any_step_reads_moves_writes_and_deletes_nothing() 
         let base: record::EditsRecord = serde_json::from_str(r#"{"file_pages":3,"pages":[]}"#).unwrap();
         let refused = |what: &str, result: Result<(), crate::record_store::StoreError>| {
             let error = result.expect_err(what);
-            assert_eq!(error.code, "removal_pending", "later {later}: {what}");
+            assert_eq!(error.code, want.code(), "{later}: {what}");
         };
         refused("write_checkpoint", store.write_checkpoint(&journal, &header, &base));
         refused(
@@ -142,64 +151,30 @@ fn a_restart_after_a_crash_at_any_step_reads_moves_writes_and_deletes_nothing() 
             store.write_record(&empty_record(), &record::PlaceDelta::default(), true).map(|_| ()),
         );
         let (_, error) = store.write_journals(&recto_session::JournalWork::default(), true);
-        assert_eq!(error.map(|error| error.code), Some("removal_pending"), "later {later}: write_journals");
-        assert!(store.keep_pages_of(path, stamp, &[0]).is_none(), "later {later}: keep_pages_of");
-        assert_eq!(
-            store.write_sleep_bytes(path, stamp, b"a sleep file"),
-            0,
-            "later {later}: a sleep file was written"
-        );
+        assert_eq!(error.map(|error| error.code), Some(want.code()), "{later}: write_journals");
+        assert!(store.keep_pages_of(path, stamp, &[0]).is_none(), "{later}: keep_pages_of");
+        assert_eq!(store.write_sleep_bytes(path, stamp, b"a sleep file"), 0, "{later}: a sleep file was written");
         let older = store.remove_older_sleep_files(8);
-        assert_eq!(older.removed, 0, "later {later}: older sleep files were removed");
+        assert_eq!(older.removed, 0, "{later}: older sleep files were removed");
         store.remove_journal(&journal);
         store.remove_sleep(stamp, path);
-        assert!(store.read_list(&journal).is_none(), "later {later}: a list was read");
-        assert!(store.read_sleep(stamp, path).is_none(), "later {later}: a sleep file was read");
-        assert!(store.history_of(Some(stamp), path).is_none(), "later {later}: a history was taken");
+        assert!(store.read_list(&journal).is_none(), "{later}: a list was read");
+        assert!(store.read_sleep(stamp, path).is_none(), "{later}: a sleep file was read");
+        assert!(store.history_of(Some(stamp), path).is_none(), "{later}: a history was taken");
         // The updater's own put-back of its copy, as `fall_back_if_unreadable` and the installer would run it.
         recto_update::install::restore_record(&root.join("update").join("before"), &root.join("session"));
 
-        assert_eq!(tree(root), before, "later {later}: the state folder changed");
+        assert_eq!(tree(root), before, "{later}: the state folder changed");
         assert_eq!(
             std::fs::read(root.join("session").join("record.a.json")).unwrap(),
             b"damaged, not a record",
-            "later {later}: the session's slot was written over"
+            "{later}: the session's slot was written over"
         );
     }
 }
 
-/// Failure: the one-transaction token is given back late or never (a `Held` dropped, a failed call), so a second removal in the same process is refused
-/// for good; or it isn't held at all, so two walks write one record. While a `Held` lives, `begin`, `reopen` and `abandon` are `Busy` and change nothing;
-/// once it is dropped they work, and a `begin` that failed gives it back at once.
-#[test]
-fn one_transaction_in_a_process_is_held_by_its_held_and_given_back_when_it_goes() {
-    use crate::removal_store::barrier::{AbandonError, BeginError, Looked, abandon, begin, fixture::rig, look, reopen};
-    let r = rig();
-    let dir = temp();
-    let (held, _progress) = r.begin_held(dir.path());
-    let mut again = r.progress();
-    assert_eq!(
-        begin(dir.path(), &r.plan, &r.surveyed, &r.limits, &mut again, &r.facts).unwrap_err(),
-        BeginError::Busy
-    );
-    let Looked::Pending(recorded) = look(dir.path()) else { panic!("a record") };
-    assert_eq!(reopen(dir.path(), &recorded).unwrap_err(), AbandonError::Busy);
-    assert_eq!(abandon(dir.path(), &recorded).unwrap_err(), AbandonError::Busy);
-    drop(held);
-    // Given back: a reopen works and holds it itself; an abandon of a record with a slot written is refused for that, not as busy.
-    drop(reopen(dir.path(), &recorded).expect("the token is given back"));
-    assert_eq!(abandon(dir.path(), &recorded).unwrap_err(), AbandonError::RecoveryRequired);
-    // A begin that fails (a record is there already) doesn't keep it.
-    let mut again = r.progress();
-    assert_eq!(
-        begin(dir.path(), &r.plan, &r.surveyed, &r.limits, &mut again, &r.facts).unwrap_err(),
-        BeginError::Pending
-    );
-    drop(reopen(dir.path(), &recorded).expect("a failed begin gave it back"));
-}
-
 /// Failure: the record is looked at from somewhere that isn't the gate (a startup path that treats `Nothing` as it likes, or a command that gives it a path a
-/// document named), so what an unfinished removal does is decided twice. Outside the barrier's own tests, only `gate.rs` calls `barrier::look`; and only the
+/// document named), so what an unfinished removal does is decided twice. Outside tests and fixtures, only `gate.rs` spells the record's name; and only the
 /// record store, the leftovers' leases and check, and the app's QA verb name the gate. A line that is a comment, and a file's tests (from its
 /// `#[cfg(test)]` on, or in a `tests` folder or file), name them freely.
 #[test]
@@ -240,15 +215,13 @@ fn only_the_gate_looks_at_the_record_and_only_a_few_ask_the_gate() {
         found.sort();
         found
     };
-    assert_eq!(in_code(&["barrier::look("]), ["removal_store/gate.rs"], "where the record is looked at");
+    assert_eq!(in_code(&["\"pending.v1\""]), ["removal_store/gate.rs"], "where the record's name is looked at");
     assert_eq!(
         in_code(&[
             "gate::at(",
             "gate::state(",
             "gate::anything_there(",
             "gate::backups_may_change(",
-            "gate::pending_of(",
-            "gate::pending(",
             "removal_store::gate"
         ]),
         [
@@ -262,16 +235,12 @@ fn only_the_gate_looks_at_the_record_and_only_a_few_ask_the_gate() {
             "record_store/withheld.rs",
             "removal_store/leftovers/leases.rs",
             "removal_store/leftovers/run.rs",
-            // The walk asks the gate once, for the record its own cut-short begin left, and abandons only that one.
-            "removal_store/walk/begin.rs",
-            // A resume and an abandon find the record through the gate (`pending`), and act only on the one they hold.
-            "removal_store/walk/resume.rs"
         ],
         "who asks the gate"
     );
 }
 
-/// Failure: a damaged, too-new or not-ours record lets a backup be made or pruned (only a readable pending one is looked at), or a record's ledger-only folder
+/// Failure: anything at the name that isn't a plain file lets a backup be made or pruned (only a plain file is looked at), or a ledger-only folder
 /// withholds them. For every shape of `removal/`, backups may change exactly when the gate says nothing is there.
 #[test]
 fn backups_may_not_change_while_any_record_shape_is_there() {
@@ -305,7 +274,7 @@ fn old_backups_stay_while_a_record_is_there() {
         let dir = temp();
         let paths = paths(&dir);
         if pending {
-            pending_at(&paths.root, 1);
+            pending_at(&paths.root);
         }
         let file = old_backup(&paths.root);
         let _host = SessionHost::new(recto_agent::DrawableLoader).with_backups(&paths);
@@ -328,7 +297,7 @@ fn a_save_while_a_record_is_there_is_still_noted() {
         let root = dir.join("state");
         std::fs::create_dir_all(&root).unwrap();
         if pending {
-            pending_at(&root, 1);
+            pending_at(&root);
         }
         let file = dir.join("a.pdf");
         std::fs::write(&file, b"%PDF-1.4 a").unwrap();

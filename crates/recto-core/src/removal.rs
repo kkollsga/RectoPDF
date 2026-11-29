@@ -9,7 +9,6 @@
 //! Every value is small and copyable, no refusal repeats input, and the input is capped before any
 //! allocation.
 
-mod barrier;
 mod confirm;
 mod digest;
 mod ledger;
@@ -19,10 +18,6 @@ mod plan;
 mod progress;
 mod survey;
 
-pub use barrier::{
-    Actor, BarrierFacts, BarrierRefusal, Checkpoint, Decoded, Encoded, Layout, MAX_BARRIER_BYTES, Pin, PinKind, Recorded, decode_barrier,
-    decode_barrier_within, encode_barrier, encode_barrier_within, needs_pin, wanted,
-};
 pub use confirm::{Binding, CONFIRM_LIMITS, ConfirmLimits, ConfirmRefusal, Confirmations, Confirmed, PlanId, TargetKey, Version};
 pub use digest::PlanDigest;
 pub use ledger::{Entry, FileVersion, Gap, HEADER_LEN, Ledger, MAX_LEDGER_BYTES, MAX_PATH_BYTES, encode, encode_header, read as read_ledger};

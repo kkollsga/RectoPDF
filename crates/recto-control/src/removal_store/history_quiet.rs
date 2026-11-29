@@ -8,38 +8,24 @@
 use crate::record_store::RemovalHold;
 use crate::removal_store::leftovers::leases::Leases;
 use std::marker::PhantomData;
-use std::path::Path;
 
 /// What the history's writers being quiet looks like to the purge. Not `Clone`, no `Default`: it can only be had from a real hold and real leases of one state
 /// folder (or, in a test, assumed).
 #[derive(Debug)]
 pub struct HistoryQuiet<'a> {
-    /// The state folder the proof is for. `None` only for the test's assumed one, which is for every folder.
-    root: Option<&'a Path>,
     _held: PhantomData<&'a RemovalHold>,
 }
 
 impl<'a> HistoryQuiet<'a> {
     /// The proof, if `hold` and `leases` are of the same state folder (plain path equality: in production both come from the same `StatePaths::root`).
     pub fn of(hold: &'a RemovalHold, leases: &'a Leases) -> Option<HistoryQuiet<'a>> {
-        (hold.state_root() == leases.state_root()).then(|| HistoryQuiet {
-            root: Some(hold.state_root()),
-            _held: PhantomData,
-        })
+        (hold.state_root() == leases.state_root()).then_some(HistoryQuiet { _held: PhantomData })
     }
 
     /// Stands for "the record store writes nothing and no windowless record is kept": a test runs no writer.
     #[cfg(any(test, feature = "test-seams"))]
     pub fn assumed_for_tests() -> HistoryQuiet<'static> {
-        HistoryQuiet {
-            root: None,
-            _held: PhantomData,
-        }
-    }
-
-    /// Whether this proof is for the folder `roots` are in.
-    pub(super) fn is_for(&self, state_root: &Path) -> bool {
-        self.root.is_none_or(|root| root == state_root)
+        HistoryQuiet { _held: PhantomData }
     }
 }
 

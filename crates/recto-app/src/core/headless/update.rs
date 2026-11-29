@@ -468,7 +468,7 @@ fn fall_back_leaves_a_withheld_load_alone() {
     let back = recto_update::plan::Plan { keep_record: true, ..plan };
     disk.went_back(&back, "kept_ending");
     let before = disk.update_files().before();
-    let copy_before = recto_control::removal_store::barrier::fixture::tree(&before);
+    let copy_before = recto_control::removal_store::pending_fixture::tree(&before);
     assert!(!copy_before.is_empty(), "the copy to fall back on is there");
     super::removal_pending::pending_at_root(&disk);
     let app = disk.builder().update(&bed).start();
@@ -478,7 +478,7 @@ fn fall_back_leaves_a_withheld_load_alone() {
         assert_eq!(std::fs::read_to_string(session.join(slot)).unwrap(), damaged, "{slot} was written over");
     }
     assert_eq!(
-        recto_control::removal_store::barrier::fixture::tree(&before),
+        recto_control::removal_store::pending_fixture::tree(&before),
         copy_before,
         "update/before was read or moved"
     );

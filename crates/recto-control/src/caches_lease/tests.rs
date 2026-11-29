@@ -1,7 +1,7 @@
 //! The caches lock: shared by every holder, never waited for, never had behind a removal's record, and let go however the descriptor is copied.
 
 use super::{CachesLease, another_process_holds, lock_path, state};
-use crate::removal_store::barrier::fixture::{Kind, seed};
+use crate::removal_store::pending_fixture::{Kind, seed};
 use crate::state::StatePaths;
 use recto_platform::local;
 
@@ -38,7 +38,7 @@ fn the_caches_lease_is_shared_and_waits_for_no_one() {
     let other = another_process_holds(&paths);
     let late = CachesLease::take(&paths);
     assert!(!late.have());
-    seed(&paths.root, Kind::Pending(1));
+    seed(&paths.root, Kind::Pending);
     other.unlock().unwrap();
     assert!(
         !late.have(),
@@ -52,7 +52,7 @@ fn the_caches_lease_is_shared_and_waits_for_no_one() {
 /// can't have it; or the gate is looked at again at every use, a disk read where one look was meant.
 #[test]
 fn a_removals_record_at_the_take_keeps_the_lease_from_being_had() {
-    for kind in [Kind::Pending(1), Kind::Garbage, Kind::TooNew, Kind::FolderIsFile] {
+    for kind in [Kind::Pending, Kind::Garbage, Kind::FolderIsFile] {
         let (_dir, paths) = state();
         seed(&paths.root, kind);
         let lease = CachesLease::take(&paths);
@@ -144,7 +144,7 @@ fn recto_local_index_clear_during_a_removal_clears_nothing() {
     drop(other);
 
     // A removal's record in the state folder.
-    seed(&paths.root, Kind::Pending(1));
+    seed(&paths.root, Kind::Pending);
     for all in [false, true] {
         let error = clear(all, &mut session).unwrap_err();
         assert_eq!((error.code, error.exit), (Code::REMOVAL_BUSY, exit::BUSY), "record, all: {all}");
@@ -209,71 +209,4 @@ fn a_pipe_with_a_reader_is_refused_at_once() {
         .expect("the take waited on a pipe with a reader");
     assert_eq!(answer, ("unopened", false), "a pipe was taken for the lock");
     drop(reader);
-}
-
-/// Failure: a lease gated at the launch, or by a quiet's drop while the record was still there, stays gated for the process's life after the removal has
-/// ended (no index, no contents text until a relaunch); or `look_again` gives the lease over a record that is still there, does nothing, holds a lock while
-/// gated, opens a descriptor each time it is asked once the lease is had, or waits on a lock another process holds.
-#[test]
-fn a_gated_lease_is_had_again_once_the_record_is_gone() {
-    let (_dir, paths) = state();
-    seed(&paths.root, Kind::Pending(1));
-    let lease = CachesLease::take(&paths);
-    assert_eq!((lease.report(), lease.have()), ("gated", false));
-
-    lease.look_again();
-    assert_eq!((lease.report(), lease.have()), ("gated", false), "the record is still there");
-    assert!(exclusive_is_free(&paths), "and a gated lease holds nothing");
-
-    std::fs::remove_file(paths.root.join("removal").join("pending.v1")).unwrap();
-    lease.look_again();
-    assert_eq!(lease.report(), "shared");
-    assert!(lease.have());
-    assert!(!exclusive_is_free(&paths), "had again, it holds the shared lock");
-
-    let before = recto_platform::open_handle_count().expect("this system counts handles");
-    lease.look_again();
-    assert_eq!(
-        (lease.report(), recto_platform::open_handle_count()),
-        ("shared", Some(before)),
-        "a lease that is had is left as it is"
-    );
-
-    // Another process holds the lock when the record goes: not had yet, and had once it lets go. Nothing waited.
-    let (_dir, paths) = state();
-    seed(&paths.root, Kind::Pending(1));
-    let lease = CachesLease::take(&paths);
-    assert_eq!(lease.report(), "gated");
-    let other = another_process_holds(&paths);
-    std::fs::remove_file(paths.root.join("removal").join("pending.v1")).unwrap();
-    lease.look_again();
-    assert_eq!(lease.report(), "not_had");
-    assert!(!lease.have());
-    other.unlock().unwrap();
-    assert!(lease.have());
-}
-
-/// Failure: `look_again` reaches a lease a removal's quiet holds exclusively (from `Shared`, or from `Gated`), re-opens the file and takes it for the
-/// shared lock, so the quiet's lock goes with the dropped descriptor while the removal is still purging.
-#[test]
-fn look_again_leaves_a_lease_the_quiet_holds_alone() {
-    for gated in [false, true] {
-        let (_dir, paths) = state();
-        if gated {
-            seed(&paths.root, Kind::Pending(1));
-        }
-        let lease = CachesLease::take(&paths);
-        assert_eq!(lease.report(), if gated { "gated" } else { "shared" });
-        lease.take_exclusive().expect("the quiet's exclusive lock");
-        assert!(!exclusive_is_free(&paths));
-        lease.look_again();
-        assert_eq!(lease.report(), "exclusive", "gated: {gated}");
-        assert!(!exclusive_is_free(&paths), "gated: {gated}: the quiet's lock is still held");
-        lease.release_exclusive();
-        assert_eq!(
-            lease.report(),
-            if gated { "gated" } else { "shared" },
-            "gated: {gated}: released as the quiet would"
-        );
-    }
 }

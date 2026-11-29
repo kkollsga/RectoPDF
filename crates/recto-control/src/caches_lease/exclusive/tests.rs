@@ -2,7 +2,7 @@
 
 use crate::caches_lease::{CachesLease, another_process_holds, state};
 use crate::indexing::NotQuiet;
-use crate::removal_store::barrier::fixture::{Kind, seed};
+use crate::removal_store::pending_fixture::{Kind, seed};
 
 /// Failure: the exclusive lock is waited for (the test would hang), or a refused try leaves the lease without its shared lock, so a process that was refused
 /// is no longer counted by the next removal; or the lease reads as had while it is held exclusively, so a starter that asks it builds beside the purge.
@@ -55,7 +55,7 @@ fn a_lease_that_is_not_had_is_refused_and_still_tried_again() {
 #[test]
 fn a_gated_lease_opens_the_lock_and_goes_back_to_gated() {
     let (_dir, paths) = state();
-    seed(&paths.root, Kind::Pending(1));
+    seed(&paths.root, Kind::Pending);
     let lease = CachesLease::take(&paths);
     assert_eq!(lease.report(), "gated");
     let other = another_process_holds(&paths);
@@ -130,7 +130,7 @@ fn a_lease_is_taken_exclusively_only_by_the_quiet() {
     }
     assert_eq!(
         callers,
-        vec![("removal_store/caches/quiet.rs".to_string(), 2)],
+        vec![("removal_store/caches_quiet.rs".to_string(), 2)],
         "who calls the lease's exclusive take and release"
     );
 }
