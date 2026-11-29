@@ -18,11 +18,20 @@
 //!
 //! **The Mac only:** the record's store is.
 
-use super::after::Installed;
-use super::survey::Volume;
-use recto_core::removal::{BarrierFacts, FileVersion, TargetMode};
+use super::after::{Finished, Holding, InSession, Install, Installed, Stuck, walk_resumed};
+use super::begin::{Begun, CandidateFile, Watch, mounts, walkable};
+use super::survey::{Inventoried, Volume, Where};
+use crate::caches_lease::CachesLease;
+use crate::record_store::RemovalHold;
+use crate::removal_store::barrier::{self, AbandonError, Held};
+use crate::removal_store::gate::{self, Withheld};
+use crate::removal_store::leftovers::leases::{Busy, Leases, Outside};
+use crate::removal_store::purge::Pins;
+use crate::removal_store::quiesce::{self, Quieting, Writers};
+use recto_core::removal::{BarrierFacts, Effect, FileVersion, Recorded, Store, TargetMode, Writer};
 use recto_platform::FileStamp;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 /// What is at a path, as D4/D5's port reads it by its descriptor: nothing, a file (its stamp, its volume's UUID, its SHA-256), or something it can't read.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -111,6 +120,251 @@ pub fn volumes_by_uuid(roots: &[[u8; 16]], mounts: Option<&[(u64, [u8; 16])]>) -
             }
         })
         .collect()
+}
+
+/// Why a resume went no further. Every one before [`ResumeStop::Walk`] changed nothing and let everything go (the record stays, and the gate and the lease
+/// withhold as at the launch). It carries no path and no name; its words are part 7's.
+#[derive(Debug)]
+pub enum ResumeStop {
+    /// No record is there.
+    Nothing,
+    /// A record is there but no slot is written: nothing was purged, and it is abandoned, not resumed ([`abandon`]).
+    NotBegun,
+    /// This process holds a walk of a record already (a kept [`Stuck`]): [`resume_stuck`] continues that one.
+    InHand,
+    /// Something is at the record's name that isn't a record this can act on (damaged, too new, not ours; or, for a kept walk, another plan's).
+    NotOurs(Withheld),
+    /// The record couldn't be reopened.
+    Reopen(AbandonError),
+    /// The record's plan has a step the walk can't do ([`walkable`]).
+    NotWalkable(Store),
+    /// A volume the record names isn't mounted exactly once (or the mount table couldn't be read).
+    Volumes,
+    /// A Save As record has no path for its source, and `VerifyRetired` still needs it.
+    SourceUnknown,
+    /// The files are not what the record says they must be: recovery is needed. Nothing was done.
+    Uncertain(Uncertain),
+    /// A lease isn't had.
+    Busy(Busy),
+    /// A writer couldn't be held again.
+    Quiet(quiesce::Refused),
+    /// The walk stopped past its first step: nothing was undone, and the holds are in the [`Stuck`] for the process's life.
+    Walk(Box<Stuck>),
+}
+
+/// Why an abandon didn't.
+#[derive(Debug, PartialEq, Eq)]
+pub enum AbandonStop {
+    Nothing,
+    /// This process holds a walk of a record already.
+    InHand,
+    NotOurs(Withheld),
+    /// A slot is written, so a step may have run: only going forward is safe, and the record stays.
+    RecoveryRequired,
+    Failed(AbandonError),
+}
+
+/// What a kept [`Stuck`] knows that a record doesn't: the source's path, and what the install said (the file it replaced, for a Save As).
+struct Kept {
+    canonical: PathBuf,
+    installed: Option<Installed>,
+}
+
+/// The ports and places of one resume, borrowed for its whole length.
+struct Resuming<'a> {
+    at: &'a Where<'a>,
+    outside: Outside,
+    writers: &'a Writers<'a>,
+    look: &'a mut dyn Look,
+    install: &'a mut dyn Install,
+    session: &'a mut dyn InSession,
+    watch: &'a mut dyn Watch,
+}
+
+/// A resume of the record at `at.state_root`, in a process that holds no walk of it.
+#[allow(clippy::too_many_arguments)]
+pub fn resume(
+    at: &Where<'_>,
+    outside: Outside,
+    writers: &Writers<'_>,
+    look: &mut dyn Look,
+    install: &mut dyn Install,
+    session: &mut dyn InSession,
+    watch: &mut dyn Watch,
+) -> Result<Finished, Box<ResumeStop>> {
+    let recorded = match gate::pending(at.state_root) {
+        Ok(Some(recorded)) => recorded,
+        Ok(None) => return Err(Box::new(ResumeStop::Nothing)),
+        Err(withheld) => return Err(Box::new(ResumeStop::NotOurs(withheld))),
+    };
+    let held = reopen(at.state_root, &recorded)?;
+    Resuming { at, outside, writers, look, install, session, watch }.go_on(&recorded, held, None)
+}
+
+/// The same, for a [`Stuck`] this process kept: its holds are let go first and taken again; its `Held` is the record (or, after a failed `Held::retire`, the record
+/// is looked for, and if it is gone the walk is finished).
+#[allow(clippy::too_many_arguments)]
+pub fn resume_stuck(
+    stuck: Box<Stuck>,
+    at: &Where<'_>,
+    outside: Outside,
+    writers: &Writers<'_>,
+    look: &mut dyn Look,
+    install: &mut dyn Install,
+    session: &mut dyn InSession,
+    watch: &mut dyn Watch,
+) -> Result<Finished, Box<ResumeStop>> {
+    let Stuck {
+        plan,
+        held,
+        holding,
+        inventoried,
+        installed,
+        ..
+    } = *stuck;
+    let digest = plan.digest();
+    let kept = Kept {
+        canonical: inventoried.canonical,
+        installed,
+    };
+    // After a failed `Held::retire` there is no `Held`, and the store's hold is what a finished walk hands back, so it is taken out before the rest is let go.
+    let mut store_hold = None;
+    match (&held, holding) {
+        (None, Holding::Store(hold)) => store_hold = Some(hold),
+        // The queues' holds, the caches' lock and the leases: let go first, so they are taken again below (the store's gate and the lease's still read the record).
+        (_, other) => drop(other),
+    }
+    let mut resuming = Resuming { at, outside, writers, look, install, session, watch };
+    let found = gate::pending_of(at.state_root, digest);
+    match (held, found) {
+        (_, Err(withheld)) => Err(Box::new(ResumeStop::NotOurs(withheld))),
+        (Some(held), Ok(Some(recorded))) if recorded.layout() == held.layout() && held.is_there() => resuming.go_on(&recorded, held, Some(kept)),
+        (Some(_), Ok(_)) => Err(Box::new(ResumeStop::NotOurs(Withheld::Pending))),
+        // The retirement failed, and the record is gone after all: the walk is finished, and the caches' lease looks at the gate again.
+        (None, Ok(None)) => match (store_hold, kept.installed) {
+            (Some(store_hold), Some(installed)) => {
+                if let Some(lease) = writers.lease {
+                    lease.look_again();
+                }
+                Ok(Finished { store_hold, installed })
+            }
+            _ => Err(Box::new(ResumeStop::NotBegun)),
+        },
+        // The retirement failed and the record is there: it is reopened like any other (the store's hold goes first, so it is taken again).
+        (None, Ok(Some(recorded))) => {
+            drop(store_hold);
+            let held = reopen(at.state_root, &recorded)?;
+            resuming.go_on(&recorded, held, Some(kept))
+        }
+    }
+}
+
+/// Takes away a record under which nothing was done (no slot written), and looks at the caches' lease again. The store's hold isn't abandon's: a launch whose
+/// session was withheld keeps its cached gate until its next load (owner question A, part 7).
+pub fn abandon(at: &Where<'_>, lease: Option<&Arc<CachesLease>>) -> Result<(), AbandonStop> {
+    let recorded = match gate::pending(at.state_root) {
+        Ok(Some(recorded)) => recorded,
+        Ok(None) => return Err(AbandonStop::Nothing),
+        Err(withheld) => return Err(AbandonStop::NotOurs(withheld)),
+    };
+    barrier::abandon(at.state_root, &recorded).map_err(|error| match error {
+        AbandonError::Busy => AbandonStop::InHand,
+        AbandonError::RecoveryRequired => AbandonStop::RecoveryRequired,
+        other => AbandonStop::Failed(other),
+    })?;
+    if let Some(lease) = lease {
+        lease.look_again();
+    }
+    Ok(())
+}
+
+fn reopen(root: &Path, recorded: &Recorded) -> Result<Held, Box<ResumeStop>> {
+    barrier::reopen(root, recorded).map_err(|error| {
+        Box::new(match error {
+            AbandonError::Busy => ResumeStop::InHand,
+            other => ResumeStop::Reopen(other),
+        })
+    })
+}
+
+impl Resuming<'_> {
+    /// The core both resumes share: the walk's place from the record, the target classified, the leases, the seven holds again, and the walk on. Every refusal
+    /// before the walk drops `held` (its token goes back) and everything taken, and leaves the record.
+    fn go_on(&mut self, recorded: &Recorded, held: Held, kept: Option<Kept>) -> Result<Finished, Box<ResumeStop>> {
+        let stop = |stop: ResumeStop| Box::new(stop);
+        let (plan, progress) = recorded.resume().map_err(|_| stop(ResumeStop::NotBegun))?;
+        walkable(&plan).map_err(|store| stop(ResumeStop::NotWalkable(store)))?;
+        let facts = recorded.facts().clone();
+        let mode = plan.request().mode();
+        let acked = progress.acked();
+        let position = |effect: Effect| plan.steps().iter().position(|step| step.effect() == effect).map(|at| at as u32);
+        // The source's path: a kept walk knows it; for a Save it is the target's own; for a Save As the record has none, and a ledger's link is only a hint a stale
+        // one could make a survey look at the wrong place and pass. Past `VerifyRetired` nothing reads it, so the target's stands in.
+        let canonical = match (&kept, mode) {
+            (Some(kept), _) => kept.canonical.clone(),
+            (None, TargetMode::SaveAs) if position(Effect::VerifyRetired).is_some_and(|at| at >= acked) => return Err(stop(ResumeStop::SourceUnknown)),
+            (None, _) => facts.target.clone(),
+        };
+        // By UUID and without snapshots, before the leases and the holds: a stalled disk must not hold every writer.
+        let volumes = volumes_by_uuid(&facts.roots, mounts(&*self.watch).as_deref()).ok_or_else(|| stop(ResumeStop::Volumes))?;
+        let installed = self.classify(&facts, mode, position(Effect::InstallTarget).is_some_and(|at| at < acked), kept.and_then(|kept| kept.installed))?;
+
+        let leases = Leases::take_resuming(self.at.state_root, self.outside, &held).map_err(|busy| stop(ResumeStop::Busy(busy)))?;
+        // The record store's hold, beside the record: the walk's own, then acknowledged by the `Quiesce(Journals)` step below.
+        let hold = RemovalHold::resuming(self.writers.store, &held).map_err(|why| {
+            stop(ResumeStop::Quiet(quiesce::Refused {
+                writer: Writer::Journals,
+                why: quiesce::Why::Record(why),
+            }))
+        })?;
+        let mut quieting = Quieting::resuming(leases, self.watch.quiesce_limit(), hold);
+        // The seven writers again, in the plan's order and outside `Progress` (the record has them acknowledged already).
+        for step in plan.steps() {
+            if let Effect::Quiesce(writer) = step.effect() {
+                quieting.ack(writer, self.writers).map_err(|refused| stop(ResumeStop::Quiet(refused)))?;
+            }
+        }
+
+        let folder = facts.target.parent().map(Path::to_path_buf).unwrap_or_default();
+        let begun = Begun {
+            plan,
+            progress,
+            held,
+            quieting,
+            inventoried: Inventoried {
+                surveyed: recorded.surveyed(),
+                // Not read past the barrier: the steps that remain take their pins from the record's facts.
+                pins: Pins::default(),
+                canonical,
+                version: facts.source,
+                volumes,
+            },
+            candidate: CandidateFile {
+                name: facts.candidate_name.clone().into_os_string(),
+                version: facts.candidate,
+                sha: facts.candidate_sha,
+            },
+            facts,
+            folder,
+        };
+        walk_resumed(begun, installed, self.at, self.writers, self.install, self.session, self.watch).map_err(|stuck| stop(ResumeStop::Walk(stuck)))
+    }
+
+    /// What the files are, before anything is done: `None` to go on from the install, or what the install did if it did it already (what a kept walk knows
+    /// of it, if it is the same file).
+    fn classify(&mut self, facts: &BarrierFacts, mode: TargetMode, install_acked: bool, told: Option<Installed>) -> Result<Option<Installed>, Box<ResumeStop>> {
+        // A record whose target has no folder is a stranger's: the candidate can't be found.
+        let Some(folder) = facts.target.parent() else {
+            return Err(Box::new(ResumeStop::Uncertain(Uncertain::CandidateGone)));
+        };
+        let target = self.look.look(&facts.target);
+        let candidate = self.look.look(&folder.join(&facts.candidate_name));
+        match standing(mode, install_acked, target, candidate, facts) {
+            Standing::GoOn => Ok(None),
+            Standing::Installed(seen) => Ok(Some(told.filter(|told| told.stamp == seen.stamp).unwrap_or(seen))),
+            Standing::Uncertain(why) => Err(Box::new(ResumeStop::Uncertain(why))),
+        }
+    }
 }
 
 #[cfg(test)]

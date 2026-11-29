@@ -3,6 +3,17 @@
 #![cfg(target_os = "macos")]
 
 use super::*;
+use crate::removal_store::barrier::fixture::{pending_at, reopened, rig};
+use crate::removal_store::barrier::{Flow, Looked, Opts, Point};
+use crate::removal_store::quiesce::tests::{READY, World, record};
+use crate::removal_store::walk::after::Failed;
+use crate::removal_store::walk::after::tests::{FakeSession, TestInstall, acked_on_disk, begun, fx, go, index_of, stuck_of};
+use crate::removal_store::walk::begin::tests::{Fx, Hooks, asked};
+use crate::removal_store::walk::begin::{Moment, begin, look, offer};
+use recto_core::removal::Plan;
+use recto_core::save::Target;
+use std::collections::BTreeSet;
+use std::time::{Duration, Instant};
 
 const A: [u8; 16] = [0xA; 16];
 const B: [u8; 16] = [0xB; 16];
@@ -123,3 +134,378 @@ fn volumes_are_found_by_uuid_once() {
 }
 
 
+
+/// Reads what is at a path by `stat`, with the fake SHA `TestCandidate` gives its file (the SHA's logic is held by the pure `standing`).
+struct TestLook;
+
+impl Look for TestLook {
+    fn look(&mut self, path: &Path) -> Seen {
+        match recto_platform::file_stamp(path) {
+            Ok(stamp) => Seen::File {
+                stamp,
+                volume: recto_platform::volume::volume_identity(path),
+                sha: SHA,
+            },
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Seen::Missing,
+            Err(_) => Seen::Unreadable,
+        }
+    }
+}
+
+/// Every name under `dir` (not what they are: a resumed walk's inodes and times differ from an uninterrupted one's).
+fn names(dir: &Path) -> BTreeSet<PathBuf> {
+    fn go(folder: &Path, root: &Path, out: &mut BTreeSet<PathBuf>) {
+        for entry in std::fs::read_dir(folder).into_iter().flatten().flatten() {
+            out.insert(entry.path().strip_prefix(root).unwrap().to_owned());
+            if entry.path().is_dir() {
+                go(&entry.path(), root, out);
+            }
+        }
+    }
+    let mut out = BTreeSet::new();
+    go(dir, dir, &mut out);
+    out
+}
+
+/// What the state looks like after a whole walk that nothing interrupted.
+fn uninterrupted() -> BTreeSet<PathBuf> {
+    let mut fx = fx();
+    let begun = begun(&mut fx);
+    let (mut install, mut session) = (TestInstall::default(), FakeSession::new(&fx.world.bumps));
+    let finished = go(&fx, begun, &mut install, &mut session, &mut Hooks::default()).unwrap_or_else(|stuck| panic!("{:?}", stuck.why));
+    drop(finished.store_hold);
+    names(fx.root().parent().unwrap())
+}
+
+fn index_after(plan: &Plan, effect: Effect) -> u32 {
+    index_of(plan, effect)
+}
+
+/// One leg of the matrix: a walk killed at `(pick(plan), moment)` (everything dropped whole), a new process over the same folder, and a resume that ends as
+/// the uninterrupted walk does.
+fn leg(pick: &dyn Fn(&Plan) -> u32, moment: Moment, expected: &BTreeSet<PathBuf>) {
+    let mut fx = fx();
+    let begun = begun(&mut fx);
+    let index = pick(&begun.plan);
+    let retire = index_of(&begun.plan, Effect::RetireBarrier);
+    let what = format!("step {index} {moment:?}");
+    let mut install = TestInstall::default();
+    {
+        let mut session = FakeSession::new(&fx.world.bumps);
+        let mut hooks = Hooks {
+            stop_at: Some((index, moment)),
+            ..Hooks::default()
+        };
+        let stuck = stuck_of(go(&fx, begun, &mut install, &mut session, &mut hooks));
+        assert_eq!(stuck.why, Failed::Asked, "{what}");
+        drop(stuck);
+    }
+    fx.world = fx.world.restarted();
+    assert_eq!(fx.world.lease.report(), "gated", "{what}: a new process, with the record there");
+
+    let (root, store) = (fx.root().to_path_buf(), std::sync::Arc::clone(&fx.world.store));
+    let released_at_retire = std::cell::Cell::new(false);
+    let mut hooks = Hooks {
+        run_at: (index == retire).then(|| -> crate::removal_store::walk::begin::tests::Run<'_> {
+            (
+                retire,
+                Moment::Before,
+                Box::new(|| {
+                    // `ReleaseLeases` is acknowledged in the record, so the resume holds what a walk that got there holds: the store's hold only, and no slot written.
+                    let Looked::Pending(recorded) = barrier::look(&root) else { panic!("no record") };
+                    assert_eq!(recorded.acked(), retire, "{what}: the early release wrote a slot");
+                    assert_eq!(
+                        Leases::take(&root, READY).map(drop),
+                        Err(Busy::RemovalPending),
+                        "{what}: the leases are free (only the record stops them)"
+                    );
+                    assert_eq!(store.write_record(&record(3), &Default::default(), false).unwrap_err().code, "removal_pending", "{what}: the store stays held");
+                    released_at_retire.set(true);
+                }),
+            )
+        }),
+        ..Hooks::default()
+    };
+    let at = Where::of(&fx.world.paths, &fx.backups);
+    let writers = fx.world.writers();
+    let mut session = FakeSession::new(&fx.world.bumps);
+    let finished = resume(&at, READY, &writers, &mut TestLook, &mut install, &mut session, &mut hooks).unwrap_or_else(|stop| panic!("{what}: {stop:?}"));
+    assert_eq!(released_at_retire.get(), index == retire, "{what}");
+    assert_eq!(install.installs, 1, "{what}: installed once over the whole history");
+    assert_eq!(&names(fx.root().parent().unwrap()), expected, "{what}: the state's tree");
+    assert!(matches!(barrier::look(fx.root()), Looked::Nothing), "{what}: the record is gone");
+    drop(finished.store_hold);
+    drop(writers);
+    fx.world.assert_everything_is_let_go(&what);
+    let writers = fx.world.writers();
+    let again = resume(&at, READY, &writers, &mut TestLook, &mut install, &mut session, &mut Hooks::default());
+    assert!(matches!(again.as_ref().map_err(|stop| &**stop), Err(ResumeStop::Nothing)), "{what}: a second resume");
+}
+
+/// Failure: a resume after a kill ends differently from a whole walk: holds not taken again (a purge refused, or `publish` past its assert), an install done
+/// twice (the rename of a missing candidate fails), a step repeated that isn't idempotent, a lease left gated, or a state tree that differs. One leg at each
+/// phase boundary, so each path between two slots is crossed once: eleven legs. The `RetireBarrier` leg also holds that a resume past `ReleaseLeases` holds only
+/// the store, with no slot written.
+#[test]
+fn a_resume_after_a_kill_at_each_phase_ends_as_a_whole_walk_does() {
+    let expected = uninterrupted();
+    let before = |effect: Effect| -> Box<dyn Fn(&Plan) -> u32> { Box::new(move |plan| index_after(plan, effect)) };
+    let mut legs = 0;
+    for effect in [
+        Effect::Rewrite(Store::SessionRecord),
+        Effect::Purge(Store::Journal),
+        Effect::VerifyRetired,
+        Effect::MarkNoReturn,
+        Effect::ReadBackTarget,
+        Effect::CleanSession,
+        Effect::PublishInvalidation,
+        Effect::RetireBarrier,
+    ] {
+        leg(&*before(effect), Moment::Before, &expected);
+        legs += 1;
+    }
+    for (effect, moment) in [
+        (Effect::InstallTarget, Moment::Acted),
+        (Effect::ReleaseLeases, Moment::Acted),
+        (Effect::MarkComplete, Moment::Acknowledged),
+    ] {
+        leg(&*before(effect), moment, &expected);
+        legs += 1;
+    }
+    assert_eq!(legs, 11);
+}
+
+/// The whole matrix of the test above: every step after the barrier at each moment (`RetireBarrier` at its start only), 46 legs. Slow: run it when the walk's
+/// order, its holds or the resume change.
+#[test]
+#[ignore = "the whole matrix, about 46 legs; the test above holds one leg at each phase boundary"]
+fn a_resume_after_a_kill_at_every_step_and_moment_ends_as_a_whole_walk_does() {
+    let expected = uninterrupted();
+    let probe = {
+        let mut fx = fx();
+        begun(&mut fx).plan
+    };
+    let (barrier_at, last) = (index_of(&probe, Effect::PersistBarrier), index_of(&probe, Effect::RetireBarrier));
+    let mut legs = 0;
+    for index in barrier_at + 1..=last {
+        for moment in [Moment::Before, Moment::Acted, Moment::Acknowledged] {
+            if index == last && moment != Moment::Before {
+                continue;
+            }
+            leg(&|_| index, moment, &expected);
+            legs += 1;
+        }
+    }
+    assert!(legs > 40, "{legs} legs ran");
+}
+
+/// Kills a walk at `Before` of `effect` and returns what is left for a new process: the state's tree with identities.
+fn killed_before(fx: &mut Fx, effect: Effect, install: &mut TestInstall) {
+    let begun = begun(fx);
+    let index = index_of(&begun.plan, effect);
+    let mut session = FakeSession::new(&fx.world.bumps);
+    let mut hooks = Hooks {
+        stop_at: Some((index, Moment::Before)),
+        ..Hooks::default()
+    };
+    drop(stuck_of(go(fx, begun, install, &mut session, &mut hooks)));
+}
+
+/// What a refused resume must have left: the record as it was, every hold and lease free, and the token given back.
+fn assert_nothing_done(fx: &Fx, acked: u32, before: &[std::collections::BTreeMap<PathBuf, String>; 2], what: &str) {
+    assert_eq!(acked_on_disk(fx), acked, "{what}: the record's slots");
+    assert_eq!(&fx.tree(), before, "{what}: the state changed");
+    assert_eq!(fx.world.lease.report(), "gated", "{what}: the lease");
+    assert_eq!(Leases::take(fx.root(), READY).map(drop), Err(Busy::RemovalPending), "{what}: a lease is still held");
+    let soon = Instant::now() + Duration::from_secs(10);
+    drop(fx.world.indexer.hold_for_removal(soon).unwrap_or_else(|e| panic!("{what}: the indexer stayed held: {e:?}")));
+    drop(fx.world.generator.hold_for_removal(soon).unwrap_or_else(|e| panic!("{what}: the generator stayed held: {e:?}")));
+    assert_eq!(fx.world.store.write_record(&record(3), &Default::default(), false).unwrap_err().code, "removal_pending", "{what}");
+    drop(reopened(fx.root()));
+}
+
+/// Failure: a resume classifies a Save by the target's existence, so a document replaced by another file (a new inode) after the kill is overwritten by the
+/// install. The resume says `SourceChanged`, does nothing, and lets everything go.
+#[test]
+fn a_resume_refuses_a_target_that_is_another_file_and_does_nothing() {
+    let mut fx = fx();
+    let mut install = TestInstall::default();
+    killed_before(&mut fx, Effect::InstallTarget, &mut install);
+    let other = fx.mine.with_file_name("other.pdf");
+    std::fs::write(&other, b"%PDF-1.4 another file").unwrap();
+    std::fs::rename(&other, &fx.mine).unwrap();
+    fx.world = fx.world.restarted();
+    let (acked, before) = (acked_on_disk(&fx), fx.tree());
+
+    let at = Where::of(&fx.world.paths, &fx.backups);
+    let (writers, mut session) = (fx.world.writers(), FakeSession::new(&fx.world.bumps));
+    let stop = resume(&at, READY, &writers, &mut TestLook, &mut install, &mut session, &mut Hooks::default()).unwrap_err();
+    assert!(matches!(*stop, ResumeStop::Uncertain(Uncertain::SourceChanged)), "{stop:?}");
+    assert_eq!(install.installs, 0);
+    drop((writers, session));
+    assert_nothing_done(&fx, acked, &before, "a changed target");
+}
+
+/// Failure: a Save As record is resumed before `VerifyRetired` with a source path guessed from the ledger (a stale link makes the survey look at the wrong
+/// place and pass). The record has no path for the source, so the resume says `SourceUnknown` and leaves the record as it was.
+#[test]
+fn a_save_as_resume_before_verify_retired_refuses_for_want_of_the_source() {
+    let mut fx = fx();
+    let destination = fx.mine.with_file_name("copy.pdf");
+    let mut install = TestInstall::default();
+    {
+        let mut ask = asked(&fx.world.paths, &fx.backups, &fx.mine, fx.stamp);
+        ask.target = Target::NewFile(&destination);
+        let looked = look(&ask).unwrap_or_else(|e| panic!("{e:?}"));
+        let id = offer(&fx.confirmations, &ask, &looked, &mut || 9, Instant::now()).unwrap();
+        let writers = fx.world.writers();
+        let begun = begin(&fx.confirmations, &ask, id, READY, &writers, &mut fx.candidate, Instant::now(), &mut Hooks::default()).unwrap_or_else(|e| panic!("{e:?}"));
+        let index = index_of(&begun.plan, Effect::VerifyRetired);
+        let mut session = FakeSession::new(&fx.world.bumps);
+        let mut hooks = Hooks {
+            stop_at: Some((index, Moment::Before)),
+            ..Hooks::default()
+        };
+        let at = Where::of(&fx.world.paths, &fx.backups);
+        drop(stuck_of(walk_on_for(&at, &writers, begun, &mut install, &mut session, &mut hooks)));
+    }
+    fx.world = fx.world.restarted();
+    let (acked, before) = (acked_on_disk(&fx), fx.tree());
+
+    let at = Where::of(&fx.world.paths, &fx.backups);
+    let (writers, mut session) = (fx.world.writers(), FakeSession::new(&fx.world.bumps));
+    let stop = resume(&at, READY, &writers, &mut TestLook, &mut install, &mut session, &mut Hooks::default()).unwrap_err();
+    assert!(matches!(*stop, ResumeStop::SourceUnknown), "{stop:?}");
+    drop((writers, session));
+    assert_nothing_done(&fx, acked, &before, "a Save As");
+}
+
+fn walk_on_for(
+    at: &Where<'_>,
+    writers: &crate::removal_store::quiesce::Writers<'_>,
+    begun: Begun,
+    install: &mut TestInstall,
+    session: &mut FakeSession<'_>,
+    watch: &mut Hooks<'_>,
+) -> Result<Finished, Box<Stuck>> {
+    super::super::after::walk_on(begun, at, writers, install, session, watch)
+}
+
+/// Failure: a kept walk can't be continued in its own process: `resume_stuck` doesn't let go of the queue holds first (the store's hold is `AlreadyHeld`), or
+/// after a failed `Held::retire` the record is gone and the caches' lease is left gated for the process's life.
+#[test]
+fn a_kept_stuck_walk_is_resumed_in_its_own_process() {
+    let mut fx = fx();
+    let walking = begun(&mut fx);
+    let backup = index_of(&walking.plan, Effect::Purge(Store::Backup));
+    let mut install = TestInstall::default();
+    let mut session = FakeSession::new(&fx.world.bumps);
+    let mut hooks = Hooks {
+        stop_at: Some((backup, Moment::Before)),
+        ..Hooks::default()
+    };
+    let stuck = stuck_of(go(&fx, walking, &mut install, &mut session, &mut hooks));
+    let at = Where::of(&fx.world.paths, &fx.backups);
+    let writers = fx.world.writers();
+    let finished = resume_stuck(stuck, &at, READY, &writers, &mut TestLook, &mut install, &mut session, &mut Hooks::default()).unwrap_or_else(|s| panic!("{s:?}"));
+    assert!(
+        !fx.backups.read_dir().unwrap().flatten().any(|e| e.file_name().to_string_lossy().ends_with(".pdf")),
+        "the backup is gone"
+    );
+    assert_eq!(fx.world.lease.report(), "shared");
+    drop((finished.store_hold, writers, session));
+    fx.world.assert_everything_is_let_go("a kept walk resumed");
+
+    // A retirement that failed after the record was taken away: the walk's `Held` is gone, the record too.
+    let mut fx = self::fx();
+    let walking = begun(&mut fx);
+    let retire = index_of(&walking.plan, Effect::RetireBarrier);
+    let mut install = TestInstall::default();
+    let mut session = FakeSession::new(&fx.world.bumps);
+    let mut hooks = Hooks {
+        stop_at: Some((retire, Moment::Before)),
+        ..Hooks::default()
+    };
+    let mut stuck = stuck_of(go(&fx, walking, &mut install, &mut session, &mut hooks));
+    stuck.held.take().unwrap().retire(&stuck.plan, &mut stuck.progress).unwrap();
+    assert_eq!(fx.world.lease.report(), "gated", "the lease has not looked again");
+    let at = Where::of(&fx.world.paths, &fx.backups);
+    let writers = fx.world.writers();
+    let finished = resume_stuck(stuck, &at, READY, &writers, &mut TestLook, &mut install, &mut session, &mut Hooks::default()).unwrap_or_else(|s| panic!("{s:?}"));
+    assert_eq!(fx.world.lease.report(), "shared", "the caches' lease looked at the gate again, with the record gone");
+    drop((finished.store_hold, writers, session));
+    fx.world.assert_everything_is_let_go("a failed retirement resumed");
+}
+
+/// Failure: an abandon takes away a record a step may have been done under (the purged history can then never be got back), or leaves the caches' lease gated
+/// for the process's life. A record cut short before its first slot goes, and a gated lease reads shared; one with slot 0 stays, with `RecoveryRequired`.
+#[test]
+fn abandon_takes_away_only_a_record_nothing_was_done_under() {
+    let world = World::new();
+    let root = world.paths.root.clone();
+    let rig = rig();
+    let mut progress = rig.progress();
+    let stop_at_read_back = |point: Point| if point == Point::ReadBack { Flow::Stop } else { Flow::Go };
+    let opts = Opts {
+        at: &stop_at_read_back,
+        ..Opts::standard()
+    };
+    assert!(rig.begin(&root, &mut progress, &opts).is_err());
+    let world = world.restarted();
+    assert_eq!(world.lease.report(), "gated");
+    let backups = root.join("backups.noindex");
+    let at = Where::of(&world.paths, &backups);
+    assert_eq!(abandon(&at, Some(&world.lease)), Ok(()));
+    assert_eq!(gate::at(&root), None);
+    assert_eq!(world.lease.report(), "shared", "the lease looked at the gate again");
+    assert_eq!(abandon(&at, Some(&world.lease)), Err(AbandonStop::Nothing));
+
+    let world = World::new();
+    pending_at(&world.paths.root, 0);
+    let world = world.restarted();
+    let at = Where::of(&world.paths, &backups);
+    assert_eq!(abandon(&at, Some(&world.lease)), Err(AbandonStop::RecoveryRequired));
+    assert_eq!(gate::at(&world.paths.root), Some(Withheld::Pending), "the record stays");
+}
+
+/// Failure: a resumed walk's `Quiesce(Journals)` is refused as `AlreadyHeld` (or takes a fresh hold the record refuses): a resume could never take the holds
+/// again. With a record there a fresh `Quieting` is refused `Withheld`; a resuming one acknowledges the hold it was given, then `SleepFiles`, and asked for
+/// `Journals` twice says `AlreadyHeld`.
+#[test]
+fn a_resuming_quieting_acknowledges_the_hold_it_was_given() {
+    use crate::record_store::{HoldRefused, RemovalHold};
+    use crate::removal_store::leftovers::leases::Leases;
+    use crate::removal_store::quiesce::{Quieting, Refused, Why};
+    use recto_core::removal::Writer;
+    let mut fx = fx();
+    let begun = begun(&mut fx);
+    let held = begun.held;
+    // Every hold and lease the walk had goes, as in a new process; the record stays.
+    drop(begun.quieting.into_history());
+    let writers = fx.world.writers();
+    let limit = Duration::from_secs(10);
+    let root = fx.root().to_path_buf();
+
+    let mut fresh = Quieting::new(Leases::take_resuming(&root, READY, &held).unwrap(), limit);
+    assert_eq!(
+        fresh.ack(Writer::Journals, &writers),
+        Err(Refused {
+            writer: Writer::Journals,
+            why: Why::Record(HoldRefused::Withheld)
+        })
+    );
+    drop(fresh);
+
+    let hold = RemovalHold::resuming(&fx.world.store, &held).unwrap();
+    let mut resuming = Quieting::resuming(Leases::take_resuming(&root, READY, &held).unwrap(), limit, hold);
+    assert_eq!(resuming.ack(Writer::Journals, &writers), Ok(()));
+    assert_eq!(resuming.ack(Writer::SleepFiles, &writers), Ok(()));
+    assert!(resuming.history().is_some(), "the hold is the proof the purges take");
+    assert_eq!(
+        resuming.ack(Writer::Journals, &writers),
+        Err(Refused {
+            writer: Writer::Journals,
+            why: Why::AlreadyHeld
+        })
+    );
+}
