@@ -127,6 +127,12 @@ fn hostile_document_keys_do_no_harm() {
     smoke("doc_keys", seed(), rounds(1500), 4 * 1024);
 }
 
+/// Failure: a hostile `seal.bin` opens for a key it doesn't name, or panics its reader, or a hostile key frame is believed and writes back as something else, or gives a key with a zero document id.
+#[test]
+fn hostile_seal_headers_and_key_frames_do_no_harm() {
+    smoke("seal_header", seed(), rounds(1500), 256);
+}
+
 /// Failure: a forged kept file or a hostile helper's answer panics, bombs, or gets believed with a page past the end, a title on two lines or with invisible characters, or a depth or count past its cap.
 #[test]
 fn generated_contents_are_read_as_hostile() {

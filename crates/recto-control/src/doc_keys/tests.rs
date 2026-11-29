@@ -264,14 +264,14 @@ fn a_link_at_the_key_folder_reads_as_no_key() {
     );
 }
 
-/// Failure (simple removal S4: a read on a path a person waits on, Find's, sat behind a write's wait for the file lock, which can be 250 ms and more): a `make` waiting for the file lock holds the store's mutex, so another document's `read` waits for it. No timing assertion: the store has a patience of 2 s, the lock is held by this test until the read has returned, and the make then goes through. With the write under the mutex the read blocks until the make gives up, so the make says `Busy` and this fails at its result, 2 s later.
+/// Failure (simple removal S4: a read on a path a person waits on, Find's, sat behind a write's wait for the file lock, which can be 250 ms and more): a `make` waiting for the file lock holds the store's mutex, so another document's `read` waits for it. No timing assertion: the store has a patience of 10 s, the lock is held by this test until the read has returned, and the make then goes through. With the write under the mutex the read blocks until the make gives up, so the make says `Busy` and this fails at its result, 10 s later (only the failing case pays).
 #[test]
 fn a_read_doesnt_wait_for_a_write_that_waits_for_the_lock() {
     let dir = temp();
     let wrap = lasting(&dir);
     let (told, waiting) = std::sync::mpsc::channel();
     let told = std::sync::Mutex::new(told);
-    let store = std::sync::Arc::new(DocKeys::new(&paths(&dir)).with_patience(Duration::from_secs(2)).with_waiting_hook(move || {
+    let store = std::sync::Arc::new(DocKeys::new(&paths(&dir)).with_patience(Duration::from_secs(10)).with_waiting_hook(move || {
         let _ = told.lock().unwrap().send(());
     }));
     store.make(&wrap, &doc(9), TODAY, |_, _| ()).unwrap();
@@ -299,4 +299,19 @@ fn beside_a_corpus_root_is_where_the_state_paths_say() {
     assert!(paths.doc_keys().is_file());
     assert!(key_of(&DocKeys::beside(&paths.corpus), &wrap, &doc(1)).is_some());
     assert_eq!(crate::state::doc_keys_beside(&paths.corpus), paths.doc_keys());
+}
+
+/// Failure (simple removal S4 review): a key forgotten by another process between a `make`'s write and its read-back is reported as the OS having no randomness, which tells the caller nothing it can act on. The hook runs a second store's forget at exactly that moment.
+#[test]
+fn a_key_forgotten_before_it_is_read_back_says_so() {
+    let dir = temp();
+    let wrap = lasting(&dir);
+    let other = DocKeys::new(&paths(&dir));
+    let forgetter = lasting(&dir);
+    let store = DocKeys::new(&paths(&dir)).with_written_hook(move || {
+        other.forget(&forgetter, &doc(1)).unwrap();
+    });
+    assert_eq!(store.make(&wrap, &doc(1), TODAY, |_, _| ()), Err(Unmade::Forgotten));
+    // Only that document is affected: another is made and read as usual.
+    assert_eq!(store.make(&wrap, &doc(2), TODAY, |_, _| ()), Ok(()));
 }

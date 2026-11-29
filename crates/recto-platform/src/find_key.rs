@@ -204,7 +204,8 @@ impl FindKey {
             bytes: Box::new([0u8; KEY_BYTES]),
             source,
             binding: Some(corpus),
-            document,
+            // An all-zero id is the frame's word for no document.
+            document: document.filter(|id| *id != [0; DOCUMENT_ID_BYTES]),
         };
         key.bytes.copy_from_slice(root);
         key
@@ -243,7 +244,7 @@ impl FindKey {
         pipe.write_all(&self.document.unwrap_or([0; DOCUMENT_ID_BYTES]))
     }
 
-    /// The helper's end: the frame's version, then 32 bytes read straight into the key's own memory, so no buffer holds a copy, then its source's byte and its corpus. `stdin` must be read unbuffered for that: [`read_from_stdin`]. What it gives is always bound to that corpus.
+    /// The helper's end: the frame's version, then 32 bytes read straight into the key's own memory, so no buffer holds a copy, then its source's byte, its corpus and its document's 16 id bytes (zero for none). `stdin` must be read unbuffered for that: [`read_from_stdin`]. What it gives is always bound to that corpus.
     ///
     /// # Errors
     ///
@@ -455,6 +456,17 @@ mod tests {
         assert!(FindKey::read_from(&mut old.as_slice()).is_err(), "a version 2 frame was read");
         old.truncate(old.len() - 16);
         assert!(FindKey::read_from(&mut old.as_slice()).is_err(), "a version 2 frame, as it was, was read");
+        // A frame of this version with its 16 id bytes missing is cut short, not a frame with no document.
+        assert_eq!(frame.len() - 16, 66);
+        assert!(FindKey::read_from(&mut &frame[..66]).is_err(), "a frame without its document id was read");
+    }
+
+    /// Failure (simple removal S4): a bound key says it has a document when the id is all zero, which the frame reads back as none, so what is written and what is read differ.
+    #[test]
+    fn a_zero_document_id_is_no_document() {
+        let bound = FindKey::bound(&[4; 32], Source::Memory, [5; 32], Some([0; DOCUMENT_ID_BYTES]));
+        assert_eq!(bound.document(), None);
+        assert_eq!(FindKey::bound(&[4; 32], Source::Memory, [5; 32], Some([1; 16])).document(), Some(&[1; 16]));
     }
 
     /// Failure (simple removal S4): a helper's bound key makes document keys, or an all-zero id (which the frame reads as no document) makes one that can't be told from the session's.

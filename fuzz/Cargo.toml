@@ -102,6 +102,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "seal_header"
+path = "fuzz_targets/seal_header.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "generated"
 path = "fuzz_targets/generated.rs"
 test = false

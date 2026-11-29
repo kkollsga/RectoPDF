@@ -12,6 +12,8 @@
 //!
 //! **A known property, accepted** (the security review of slices 2 and 3, 2026-11-15): a page's chunk is bound to its corpus and its page, not to its place in time, so within one corpus an older chunk of the same page, one a retry has since replaced, still opens if someone who can write here puts it back where the table points. It's that page's own text from before, of that same version of the file; nothing of another page or another file can be made to stand for it.
 //!
+//! The check's associated data in a second-shape header also holds the magic and the owner's id, so a header relabelled to another owner fails its check, not only the comparison before it. A first-shape header keeps its own.
+//!
 //! A chunk is `nonce (12) | ciphertext | tag (16)`. Its associated data says what it is: a page and its number, the summary, the title and outline, or the header's check.
 
 use crate::corpus::CorpusKey;
@@ -32,7 +34,7 @@ const OWNER_BYTES: usize = 16;
 /// The header: magic, the lasting byte, the owner's id, salt and a check chunk of nothing.
 pub const HEADER_BYTES: usize = MAGIC.len() + 1 + OWNER_BYTES + SALT_BYTES + OVERHEAD;
 /// The first shape's header, which is read and never written.
-pub const V1_HEADER_BYTES: usize = V1_MAGIC.len() + 1 + SALT_BYTES + OVERHEAD;
+const V1_HEADER_BYTES: usize = V1_MAGIC.len() + 1 + SALT_BYTES + OVERHEAD;
 const OWNER_AT: usize = MAGIC.len() + 1;
 const SALT_AT: usize = OWNER_AT + OWNER_BYTES;
 const V1_SALT_AT: usize = V1_MAGIC.len() + 1;
@@ -58,6 +60,8 @@ pub enum Purpose {
     Meta,
     /// The header's check, with whether its key lasts.
     Check(bool),
+    /// A second-shape header's check: whether its key lasts and whose key it is, with the magic, so a header relabelled to another owner fails here and not only at the comparison before it.
+    CheckV2(bool, [u8; OWNER_BYTES]),
     /// One page's stored identity, so a record can't answer for another page.
     Identity(u32),
     /// The header of a corpus's stored identities.
@@ -69,20 +73,43 @@ pub enum Purpose {
 }
 
 impl Purpose {
-    fn associated(self) -> [u8; 5] {
+    fn associated(self) -> Associated {
         let (kind, number) = match self {
             Self::Page(page) => (1, page),
             Self::Summary => (2, 0),
             Self::Meta => (3, 0),
             Self::Check(lasting) => (4, u32::from(lasting)),
+            Self::CheckV2(lasting, _) => (9, u32::from(lasting)),
             Self::Identity(page) => (5, page),
             Self::Identities => (6, 0),
             Self::Blocks(page) => (7, page),
             Self::BlocksHeader => (8, 0),
         };
-        let mut out = [kind, 0, 0, 0, 0];
-        out[1..].copy_from_slice(&number.to_le_bytes());
+        let mut out = Associated {
+            bytes: [0; 5 + 8 + OWNER_BYTES],
+            len: 5,
+        };
+        out.bytes[0] = kind;
+        out.bytes[1..5].copy_from_slice(&number.to_le_bytes());
+        if let Self::CheckV2(_, owner) = self {
+            out.bytes[5..13].copy_from_slice(MAGIC);
+            out.bytes[13..].copy_from_slice(&owner);
+            out.len = out.bytes.len();
+        }
         out
+    }
+}
+
+/// A chunk's associated data, on the stack: five bytes, and for a second-shape header's check the magic and the owner after them.
+struct Associated {
+    bytes: [u8; 5 + 8 + OWNER_BYTES],
+    len: usize,
+}
+
+impl std::ops::Deref for Associated {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        &self.bytes[..self.len]
     }
 }
 
@@ -181,10 +208,11 @@ impl CorpusSeal {
         let mut header = Vec::with_capacity(HEADER_BYTES);
         header.extend_from_slice(MAGIC);
         header.push(u8::from(lasting));
-        header.extend_from_slice(find_key.document().unwrap_or(&[0; OWNER_BYTES]));
+        let owner = find_key.document().copied().unwrap_or([0; OWNER_BYTES]);
+        header.extend_from_slice(&owner);
         header.extend_from_slice(&salt);
         let mut check = Vec::with_capacity(OVERHEAD);
-        seal.seal(Purpose::Check(lasting), &mut check, |_| {})?;
+        seal.seal(Purpose::CheckV2(lasting, owner), &mut check, |_| {})?;
         header.extend_from_slice(&check);
         Ok((seal, header))
     }
@@ -197,10 +225,10 @@ impl CorpusSeal {
     pub fn open(find_key: &FindKey, corpus: CorpusKey, header: &[u8]) -> Result<Self, Unopened> {
         let lasting = Self::lasting(header).ok_or(Unopened)?;
         // A first-shape header is a session's; one of the new shape opens only for the key it names. Nothing is derived before that is settled.
-        let (salt_at, mine) = match Self::owner(header).ok_or(Unopened)? {
-            Owner::Session if header.starts_with(V1_MAGIC) => (V1_SALT_AT, find_key.document().is_none()),
-            Owner::Session => (SALT_AT, find_key.document().is_none()),
-            Owner::Document(id) => (SALT_AT, find_key.document() == Some(&id)),
+        let (salt_at, mine, check_as) = match Self::owner(header).ok_or(Unopened)? {
+            Owner::Session if header.starts_with(V1_MAGIC) => (V1_SALT_AT, find_key.document().is_none(), Purpose::Check(lasting)),
+            Owner::Session => (SALT_AT, find_key.document().is_none(), Purpose::CheckV2(lasting, [0; OWNER_BYTES])),
+            Owner::Document(id) => (SALT_AT, find_key.document() == Some(&id), Purpose::CheckV2(lasting, id)),
         };
         if !mine {
             return Err(Unopened);
@@ -208,7 +236,7 @@ impl CorpusSeal {
         let seal = Self::derive(find_key, &header[salt_at..salt_at + SALT_BYTES], corpus).ok_or(Unopened)?;
         let mut check = [0u8; OVERHEAD];
         check.copy_from_slice(&header[salt_at + SALT_BYTES..]);
-        seal.open_in_place(Purpose::Check(lasting), &mut check)?;
+        seal.open_in_place(check_as, &mut check)?;
         Ok(seal)
     }
 
@@ -257,7 +285,7 @@ impl CorpusSeal {
         let nonce = Nonce::try_from(&*nonce).map_err(|_| std::io::Error::other("nonce"))?;
         let tag = self
             .cipher
-            .encrypt_inout_detached(&nonce, &purpose.associated(), plain.into())
+            .encrypt_inout_detached(&nonce, &*purpose.associated(), plain.into())
             .map_err(|_| std::io::Error::other("too large to seal"))?;
         out.extend_from_slice(&tag);
         Ok(())
@@ -278,7 +306,7 @@ impl CorpusSeal {
         let (nonce, sealed) = head.split_at_mut(NONCE_BYTES);
         let nonce = Nonce::try_from(&*nonce).map_err(|_| Unopened)?;
         self.cipher
-            .decrypt_inout_detached(&nonce, &purpose.associated(), sealed.into(), &tag)
+            .decrypt_inout_detached(&nonce, &*purpose.associated(), sealed.into(), &tag)
             .map_err(|_| Unopened)?;
         Ok(NONCE_BYTES..end)
     }
@@ -376,6 +404,23 @@ mod tests {
         );
         assert!(CorpusSeal::open(&d, c, &old).is_err(), "a document's key opened a first-shape header");
         assert_eq!(CorpusSeal::owner(&header[..HEADER_BYTES - 1]), None);
+    }
+
+    /// Failure (simple removal S4 review): a header's owner field isn't bound into its check, so one relabelled to another owner opens wherever the key's bytes are the same. Two keys with the same bytes and different ids make the comparison before the check pass, so only the check's associated data can refuse.
+    #[test]
+    fn a_header_relabelled_to_another_owner_fails_its_check() {
+        let session = FindKey::for_tests(1);
+        let (d, same_bytes_other_id) = (document_key(&session, 1, 5), document_key(&session, 2, 5));
+        let c = corpus(1);
+        let (_, mut header) = CorpusSeal::create(&d, c).unwrap();
+        assert!(CorpusSeal::open(&d, c, &header).is_ok());
+        assert!(CorpusSeal::open(&same_bytes_other_id, c, &header).is_err());
+        header[OWNER_AT..OWNER_AT + OWNER_BYTES].copy_from_slice(&[2; OWNER_BYTES]);
+        assert_eq!(CorpusSeal::owner(&header), Some(Owner::Document([2; 16])));
+        assert!(
+            CorpusSeal::open(&same_bytes_other_id, c, &header).is_err(),
+            "a header relabelled to another owner opened for it"
+        );
     }
 
     /// Failure (simple removal S4): the document's id doesn't cross the helper's pipe, so what the helper writes names no owner and the document's own key can't open its corpus; or the grant stops being bound to the one corpus.

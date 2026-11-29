@@ -228,7 +228,7 @@ impl Table {
         }
         let key = random::<32>()?;
         let mut id = KeyId(*random()?);
-        while self.holds(id) {
+        while id.0 == [0; 16] || self.holds(id) {
             id = KeyId(*random()?);
         }
         // Entries are sorted by path hash, so the first lowest `made` is the lowest path hash among its ties.

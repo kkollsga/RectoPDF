@@ -41,6 +41,9 @@ pub struct DocKeys {
     /// Told when a write starts to wait for the file lock: a test's, to know it is waiting.
     #[cfg(any(test, feature = "test-seams"))]
     waiting: Option<Box<dyn Fn() + Send + Sync>>,
+    /// Told when a `make` has written and not yet read back: a test's, to forget the key in between.
+    #[cfg(any(test, feature = "test-seams"))]
+    written: Option<Box<dyn Fn() + Send + Sync>>,
 }
 
 type Reader = fn(&Path, u64) -> std::io::Result<Option<Vec<u8>>>;
@@ -62,6 +65,8 @@ pub enum Unmade {
     /// Another process held the lock past the patience. Nothing was changed.
     Busy,
     NoRandomness,
+    /// The key was made and written, and another process forgot it before it could be read back. Nothing was lost but the key: ask again to get a new one.
+    Forgotten,
     Disk(std::io::ErrorKind),
 }
 
@@ -109,7 +114,17 @@ impl DocKeys {
             }),
             #[cfg(any(test, feature = "test-seams"))]
             waiting: None,
+            #[cfg(any(test, feature = "test-seams"))]
+            written: None,
         }
+    }
+
+    /// Calls `hook` when a `make` has written its key and not yet read it back.
+    #[cfg(any(test, feature = "test-seams"))]
+    #[must_use]
+    pub fn with_written_hook(mut self, hook: impl Fn() + Send + Sync + 'static) -> Self {
+        self.written = Some(Box::new(hook));
+        self
     }
 
     /// Calls `hook` when a write starts to wait for the file lock.
@@ -183,9 +198,14 @@ impl DocKeys {
                 Failed::Change(_) => Unmade::NoRandomness,
                 Failed::Disk(kind) => Unmade::Disk(kind),
             })?;
+        #[cfg(any(test, feature = "test-seams"))]
+        if let Some(hook) = &self.written {
+            hook();
+        }
         let mut cached = self.state();
         self.refresh(wrap, &mut cached);
-        cached.table.with_key(doc, use_it).ok_or(Unmade::NoRandomness)
+        // Gone again: another process forgot it between the write and this read.
+        cached.table.with_key(doc, use_it).ok_or(Unmade::Forgotten)
     }
 
     /// Forgets the document's key, by its path and by its file. Returns how many entries went, once the file is on the drive.
