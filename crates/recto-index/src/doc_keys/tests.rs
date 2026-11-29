@@ -30,7 +30,7 @@ fn lasting() -> FindKey {
 }
 
 fn bound() -> FindKey {
-    FindKey::bound(&[9; 32], recto_platform::find_key::Source::Keychain, [3; 32])
+    FindKey::bound(&[9; 32], recto_platform::find_key::Source::Keychain, [3; 32], None)
 }
 
 /// Failure: a table written and read back isn't the one written (a count too narrow for the table, an entry's field in the wrong place), or a rewrite of one table is the same bytes again, so a salt or nonce is reused under one wrap key.

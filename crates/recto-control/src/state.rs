@@ -72,7 +72,7 @@ impl StatePaths {
     /// Where each document's speed-copy key is kept, wrapped under the Find key: `keys.noindex/document-keys.v1` beside the corpus, so in the user's caches (a folder of its own, since `~/Library/Caches/RectoPDF` itself may have been made open to others and a private folder is refused there), and with the override inside its folder, moving with the corpus. A method, not a field, so the struct stays within its budget and the path is known only here.
     #[must_use]
     pub fn doc_keys(&self) -> PathBuf {
-        self.corpus.with_file_name("keys.noindex").join("document-keys.v1")
+        doc_keys_beside(&self.corpus)
     }
 
     fn at(root: PathBuf, overridden: bool) -> Self {
@@ -255,6 +255,12 @@ fn fingerprint(bytes: &[u8]) -> u64 {
     bytes
         .iter()
         .fold(0xcbf2_9ce4_8422_2325, |hash, byte| (hash ^ u64::from(*byte)).wrapping_mul(0x0100_0000_01b3))
+}
+
+/// Where the document-keys file is, for a corpus root: `keys.noindex/document-keys.v1` beside it. The one place this rule is written ([`StatePaths::doc_keys`] and `DocKeys::beside` both ask it).
+#[must_use]
+pub fn doc_keys_beside(corpus: &Path) -> PathBuf {
+    corpus.with_file_name("keys.noindex").join("document-keys.v1")
 }
 
 #[cfg(test)]

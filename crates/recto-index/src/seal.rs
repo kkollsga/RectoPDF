@@ -1,6 +1,6 @@
 //! **The Find text, sealed** (owner, 2026-11-15: "Find text is a indexed copy of the pdf text? Lets store it encrypted"). Every part of a corpus that came from the document is kept as independent chunks of AES-256-GCM, so a search still reads one page at a time into one buffer, a build can still be killed at any point, and a chunk that's been changed, cut short, moved to another page or copied from another corpus fails to open, which throws the corpus away as any damage does.
 //!
-//! **One key per corpus.** Each corpus has a header, `seal.bin`: 8 bytes of magic, a byte saying whether the key it was sealed with lasts past its run, 32 random bytes of salt, and a check chunk over nothing whose associated data holds that byte. Its key is HKDF-SHA256 of the corpus's own root key with that salt, and the corpus's key in the info, so a folder renamed or copied under another file's key can't be opened. A new header is made whenever a corpus is started from nothing, so a rebuilt corpus never shares a key with what it replaces.
+//! **One key per corpus.** Each corpus has a header, `seal.bin`: 8 bytes of magic, a byte saying whether the key it was sealed with lasts past its run, 16 bytes saying whose key it was sealed with (a document's key id, in the clear, zero for a session's key: [`Owner`]), 32 random bytes of salt, and a check chunk over nothing whose associated data holds the lasting byte. A header of the first shape (`RECTOSL1`, without the 16 bytes) is still read, as a session's. Its key is HKDF-SHA256 of the corpus's own root key with that salt, and the corpus's key in the info, so a folder renamed or copied under another file's key can't be opened. A new header is made whenever a corpus is started from nothing, so a rebuilt corpus never shares a key with what it replaces.
 //!
 //! **One root per corpus, and the helper gets only that** (the security read of 2026-11-15, S1). A corpus's root key is HKDF-SHA256 of the session's Find key ([`recto_platform::find_key`]), with no salt and the corpus's key in the info. The session hands the indexer, for the one file it builds, a key bound to that corpus ([`grant_for`]): its root, its source and its corpus. A bound key derives that corpus's seals and no other's, so a helper, the real one or one put in its place in the app's bundle after the app's check, can read the one corpus of the file it was asked to build, which it could read anyway as it reads the file, and nothing of any other corpus already built. **What a swapped helper can still do** (the second security read): write a validly sealed corpus for that file with any text, title or outline it likes, which Find and agents then take as that file's until the file changes; and it's handed a key for each file built after the swap. That's the trust a hostile PDF's own text already has: what the corpus says is never taken for more than the document's words.
 //!
@@ -24,11 +24,28 @@ pub const NONCE_BYTES: usize = 12;
 pub const TAG_BYTES: usize = 16;
 /// What sealing adds to a chunk.
 pub const OVERHEAD: usize = NONCE_BYTES + TAG_BYTES;
-const MAGIC: &[u8; 8] = b"RECTOSL1";
+const MAGIC: &[u8; 8] = b"RECTOSL2";
+/// The first shape, read only: no owner.
+const V1_MAGIC: &[u8; 8] = b"RECTOSL1";
 const SALT_BYTES: usize = 32;
-/// The header: magic, salt and a check chunk of nothing.
-pub const HEADER_BYTES: usize = MAGIC.len() + 1 + SALT_BYTES + OVERHEAD;
-const SALT_AT: usize = MAGIC.len() + 1;
+const OWNER_BYTES: usize = 16;
+/// The header: magic, the lasting byte, the owner's id, salt and a check chunk of nothing.
+pub const HEADER_BYTES: usize = MAGIC.len() + 1 + OWNER_BYTES + SALT_BYTES + OVERHEAD;
+/// The first shape's header, which is read and never written.
+pub const V1_HEADER_BYTES: usize = V1_MAGIC.len() + 1 + SALT_BYTES + OVERHEAD;
+const OWNER_AT: usize = MAGIC.len() + 1;
+const SALT_AT: usize = OWNER_AT + OWNER_BYTES;
+const V1_SALT_AT: usize = V1_MAGIC.len() + 1;
+const _: () = assert!(HEADER_BYTES == 85 && V1_HEADER_BYTES == 69);
+
+/// Whose key a header says it was sealed with, read without a key: a hint, as [`CorpusSeal::lasting`] is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Owner {
+    /// The session's key: a header of the first shape, or one with a zero id.
+    Session,
+    /// One document's key, by its id.
+    Document([u8; OWNER_BYTES]),
+}
 const INFO: &[u8] = b"recto find text v4\0";
 /// The info a corpus's root key is derived with, before its corpus key.
 const ROOT_INFO: &[u8] = b"recto find text v4 corpus root\0";
@@ -132,7 +149,7 @@ pub fn may_key(find_key: &FindKey, corpus: CorpusKey) -> bool {
 #[must_use]
 pub fn grant_for(find_key: &FindKey, corpus: CorpusKey) -> Option<FindKey> {
     let mut root = corpus_root(find_key, corpus)?;
-    let grant = FindKey::bound(&root, find_key.source(), *corpus.as_bytes());
+    let grant = FindKey::bound(&root, find_key.source(), *corpus.as_bytes(), find_key.document().copied());
     zeroize::Zeroize::zeroize(&mut root);
     Some(grant)
 }
@@ -164,6 +181,7 @@ impl CorpusSeal {
         let mut header = Vec::with_capacity(HEADER_BYTES);
         header.extend_from_slice(MAGIC);
         header.push(u8::from(lasting));
+        header.extend_from_slice(find_key.document().unwrap_or(&[0; OWNER_BYTES]));
         header.extend_from_slice(&salt);
         let mut check = Vec::with_capacity(OVERHEAD);
         seal.seal(Purpose::Check(lasting), &mut check, |_| {})?;
@@ -178,16 +196,36 @@ impl CorpusSeal {
     /// [`Unopened`] for anything else: the wrong key, another corpus's header, or bytes that aren't one.
     pub fn open(find_key: &FindKey, corpus: CorpusKey, header: &[u8]) -> Result<Self, Unopened> {
         let lasting = Self::lasting(header).ok_or(Unopened)?;
-        let seal = Self::derive(find_key, &header[SALT_AT..SALT_AT + SALT_BYTES], corpus).ok_or(Unopened)?;
+        // A first-shape header is a session's; one of the new shape opens only for the key it names. Nothing is derived before that is settled.
+        let (salt_at, mine) = match Self::owner(header).ok_or(Unopened)? {
+            Owner::Session if header.starts_with(V1_MAGIC) => (V1_SALT_AT, find_key.document().is_none()),
+            Owner::Session => (SALT_AT, find_key.document().is_none()),
+            Owner::Document(id) => (SALT_AT, find_key.document() == Some(&id)),
+        };
+        if !mine {
+            return Err(Unopened);
+        }
+        let seal = Self::derive(find_key, &header[salt_at..salt_at + SALT_BYTES], corpus).ok_or(Unopened)?;
         let mut check = [0u8; OVERHEAD];
-        check.copy_from_slice(&header[SALT_AT + SALT_BYTES..]);
+        check.copy_from_slice(&header[salt_at + SALT_BYTES..]);
         seal.open_in_place(Purpose::Check(lasting), &mut check)?;
         Ok(seal)
     }
 
+    /// Whose key a header says it was sealed with. Read without the key, so it's only a hint, for which corpora a sweep may remove: changing it can only get a corpus thrown away. `None` for bytes that aren't a header.
+    pub fn owner(header: &[u8]) -> Option<Owner> {
+        Self::lasting(header)?;
+        if header.starts_with(V1_MAGIC) {
+            return Some(Owner::Session);
+        }
+        let id: [u8; OWNER_BYTES] = header[OWNER_AT..OWNER_AT + OWNER_BYTES].try_into().ok()?;
+        Some(if id == [0; OWNER_BYTES] { Owner::Session } else { Owner::Document(id) })
+    }
+
     /// Whether a header says its corpus was sealed with a key that lasts past its run. Read without the key, so it's only a hint, for which corpora a run with a key in memory may sweep away: changing it can only get a corpus thrown away, which anyone who can write here could do anyway.
     pub fn lasting(header: &[u8]) -> Option<bool> {
-        if header.len() != HEADER_BYTES || !header.starts_with(MAGIC) {
+        let right_size = (header.len() == HEADER_BYTES && header.starts_with(MAGIC)) || (header.len() == V1_HEADER_BYTES && header.starts_with(V1_MAGIC));
+        if !right_size {
             return None;
         }
         match header[MAGIC.len()] {
@@ -289,6 +327,77 @@ mod tests {
             "a grant for X opened what Y's grant made"
         );
         assert!(CorpusSeal::open(&grant, x, &other_header).is_err(), "Y's header opened as X's");
+    }
+
+    fn document_key(session: &FindKey, id: u8, key: u8) -> FindKey {
+        FindKey::for_document(session, [id; 16], &[key; 32]).unwrap()
+    }
+
+    /// A header made the first way, by hand from a session's key: no owner bytes.
+    fn v1_header(session: &FindKey, corpus: CorpusKey) -> Vec<u8> {
+        let salt = [7u8; SALT_BYTES];
+        let seal = CorpusSeal::derive(session, &salt, corpus).unwrap();
+        let lasting = session.source().lasts();
+        let mut header = V1_MAGIC.to_vec();
+        header.push(u8::from(lasting));
+        header.extend_from_slice(&salt);
+        let mut check = Vec::new();
+        seal.seal(Purpose::Check(lasting), &mut check, |_| {}).unwrap();
+        header.extend_from_slice(&check);
+        assert_eq!(header.len(), V1_HEADER_BYTES);
+        header
+    }
+
+    /// Failure (simple removal S4): a header made under one document's key opens for a key that isn't that document's: the session's, a key with the same bytes and another id (a copy of the file's key under another name), or one bound to another corpus; or a header of the first shape opens for a document's key, or no longer for the session's; or a header doesn't name its owner, so a sweep can't tell whose it is.
+    #[test]
+    fn a_documents_key_seals_a_header_only_it_opens() {
+        let session = FindKey::for_tests(1);
+        let (d, same_bytes_other_id) = (document_key(&session, 1, 5), document_key(&session, 2, 5));
+        let c = corpus(1);
+        let (_, header) = CorpusSeal::create(&d, c).unwrap();
+        assert_eq!(header.len(), HEADER_BYTES);
+        assert_eq!(CorpusSeal::owner(&header), Some(Owner::Document([1; 16])));
+        assert!(CorpusSeal::open(&d, c, &header).is_ok(), "the document's key doesn't open its header");
+        assert!(CorpusSeal::open(&session, c, &header).is_err(), "the session's key opened a document's header");
+        assert!(
+            CorpusSeal::open(&same_bytes_other_id, c, &header).is_err(),
+            "a key with the document's bytes and another id opened it"
+        );
+        assert!(CorpusSeal::open(&grant_for(&session, corpus(2)).unwrap(), c, &header).is_err());
+        let (_, sessions) = CorpusSeal::create(&session, c).unwrap();
+        assert_eq!(CorpusSeal::owner(&sessions), Some(Owner::Session));
+        assert!(CorpusSeal::open(&d, c, &sessions).is_err(), "a document's key opened the session's header");
+        let old = v1_header(&session, c);
+        assert_eq!(CorpusSeal::owner(&old), Some(Owner::Session));
+        assert_eq!(CorpusSeal::lasting(&old), Some(false));
+        assert!(
+            CorpusSeal::open(&session, c, &old).is_ok(),
+            "the session's key doesn't open a first-shape header"
+        );
+        assert!(CorpusSeal::open(&d, c, &old).is_err(), "a document's key opened a first-shape header");
+        assert_eq!(CorpusSeal::owner(&header[..HEADER_BYTES - 1]), None);
+    }
+
+    /// Failure (simple removal S4): the document's id doesn't cross the helper's pipe, so what the helper writes names no owner and the document's own key can't open its corpus; or the grant stops being bound to the one corpus.
+    #[test]
+    fn a_grant_carries_its_documents_id_through_the_frame() {
+        let session = FindKey::for_tests(1);
+        let d = document_key(&session, 1, 5);
+        let c = corpus(1);
+        let grant = grant_for(&d, c).unwrap();
+        assert_eq!(grant.document(), Some(&[1; 16]));
+        let mut frame = Vec::new();
+        grant.write_to(&mut frame).unwrap();
+        let read = FindKey::read_from(&mut frame.as_slice()).unwrap();
+        assert_eq!(read.document(), Some(&[1; 16]));
+        assert_eq!(read.binding(), Some(c.as_bytes()));
+        let (_, header) = CorpusSeal::create(&read, c).unwrap();
+        assert_eq!(CorpusSeal::owner(&header), Some(Owner::Document([1; 16])));
+        assert!(CorpusSeal::open(&d, c, &header).is_ok(), "the document's key can't open what the helper made");
+        // A session's grant carries no document.
+        let mut frame = Vec::new();
+        grant_for(&session, c).unwrap().write_to(&mut frame).unwrap();
+        assert_eq!(FindKey::read_from(&mut frame.as_slice()).unwrap().document(), None);
     }
 
     /// Failure: a page's text is on disk as it is, or comes back other than it went in, or a sealed chunk is longer than its text and the 28 bytes said.

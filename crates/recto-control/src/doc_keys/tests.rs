@@ -49,12 +49,8 @@ fn a_forget_and_a_make_at_once_never_bring_a_forgotten_key_back() {
     a.make(&wrap, &doc(1), TODAY, |_, _| ()).unwrap();
     assert!(key_of(&a, &wrap, &doc(1)).is_some() && key_of(&b, &wrap, &doc(1)).is_some(), "both hold X");
     assert_eq!(a.forget(&wrap, &doc(1)), Ok(1));
-    let mut stale = b.state();
-    assert!(stale.table.with_key(&doc(1), |_, _| ()).is_some(), "B's cache still holds X");
-    b.write(&wrap, &mut stale, |table| table.make(&doc(2), TODAY, &LIMITS).map(|_| ()))
-        .ok()
-        .unwrap();
-    drop(stale);
+    assert!(b.state().table.with_key(&doc(1), |_, _| ()).is_some(), "B's cache still holds X");
+    b.write(&wrap, |table| table.make(&doc(2), TODAY, &LIMITS).map(|_| ())).ok().unwrap();
     let fresh = DocKeys::new(&paths(&dir));
     assert!(key_of(&fresh, &wrap, &doc(2)).is_some());
     assert!(key_of(&fresh, &wrap, &doc(1)).is_none(), "X stays forgotten");
@@ -131,7 +127,7 @@ fn a_bound_key_reaches_nothing_on_the_disk() {
     let dir = temp();
     let paths = paths(&dir);
     let session = lasting(&dir);
-    let wrap = FindKey::bound(&[9; 32], session.source(), [3; 32]);
+    let wrap = FindKey::bound(&[9; 32], session.source(), [3; 32], None);
     let store = DocKeys::new(&paths);
     assert!(key_of(&store, &wrap, &doc(1)).is_none());
     assert_eq!(store.make(&wrap, &doc(1), TODAY, |_, _| ()), Err(Unmade::NotASessionKey));
@@ -266,4 +262,41 @@ fn a_link_at_the_key_folder_reads_as_no_key() {
         matches!(store.make(&wrap, &doc(2), TODAY, |_, _| ()), Err(Unmade::Disk(_))),
         "and nothing is written through it"
     );
+}
+
+/// Failure (simple removal S4: a read on a path a person waits on, Find's, sat behind a write's wait for the file lock, which can be 250 ms and more): a `make` waiting for the file lock holds the store's mutex, so another document's `read` waits for it. No timing assertion: the store has a patience of 2 s, the lock is held by this test until the read has returned, and the make then goes through. With the write under the mutex the read blocks until the make gives up, so the make says `Busy` and this fails at its result, 2 s later.
+#[test]
+fn a_read_doesnt_wait_for_a_write_that_waits_for_the_lock() {
+    let dir = temp();
+    let wrap = lasting(&dir);
+    let (told, waiting) = std::sync::mpsc::channel();
+    let told = std::sync::Mutex::new(told);
+    let store = std::sync::Arc::new(DocKeys::new(&paths(&dir)).with_patience(Duration::from_secs(2)).with_waiting_hook(move || {
+        let _ = told.lock().unwrap().send(());
+    }));
+    store.make(&wrap, &doc(9), TODAY, |_, _| ()).unwrap();
+    waiting.try_recv().expect_err("a make that didn't wait told the hook");
+    let held = local::open_private_lock_file(&store.lock).unwrap();
+    held.try_lock().unwrap();
+    let maker = {
+        let (store, wrap) = (store.clone(), lasting(&dir));
+        std::thread::spawn(move || store.make(&wrap, &doc(1), TODAY, |_, _| ()))
+    };
+    waiting.recv_timeout(Duration::from_secs(10)).expect("the make never waited for the lock");
+    assert!(key_of(&store, &wrap, &doc(9)).is_some(), "a read of another document found nothing");
+    drop(held);
+    assert_eq!(maker.join().unwrap(), Ok(()), "the make didn't go through once the lock was free");
+    assert!(key_of(&store, &wrap, &doc(1)).is_some());
+}
+
+/// Failure: the store beside a corpus root isn't the store `StatePaths` names, so two parts of the app keep two files of keys.
+#[test]
+fn beside_a_corpus_root_is_where_the_state_paths_say() {
+    let dir = temp();
+    let paths = paths(&dir);
+    let wrap = lasting(&dir);
+    DocKeys::new(&paths).make(&wrap, &doc(1), TODAY, |_, _| ()).unwrap();
+    assert!(paths.doc_keys().is_file());
+    assert!(key_of(&DocKeys::beside(&paths.corpus), &wrap, &doc(1)).is_some());
+    assert_eq!(crate::state::doc_keys_beside(&paths.corpus), paths.doc_keys());
 }

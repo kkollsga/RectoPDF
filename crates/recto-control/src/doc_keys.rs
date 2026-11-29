@@ -1,6 +1,6 @@
 //! **The store for each document's speed-copy key** (the simpler removal, S3): reads and writes the one file `recto_index::doc_keys` describes, checks it is fresh, and takes the lock for a write.
 //!
-//! **Not wired yet** (the simpler removal, S3): S4 puts the page text under these keys and S5 the contents and sleep files. Nothing calls this in production.
+//! **Not wired yet** (the simpler removal, S4a): S4b puts the page text under these keys and S5 the contents and sleep files. Nothing calls this in production.
 //!
 //! **A call may wait on the disk and is never made on the UI thread.** A read costs one `stat` and, when the file has changed, a read of at most 86,086 bytes; a write waits for the lock for at most [`LOCK_PATIENCE`], then syncs the file to the drive.
 //!
@@ -11,13 +11,13 @@
 //! **What this holds** (rule 1): the table of the last read, at most 1,024 entries of 88 bytes (about 88 KiB) once a store has been used, rebuilt and wiped as the index module says; nothing for a tab, no thread, no timer, no descriptor between calls, and none of the Find key's bytes (it is passed in for each call). A reload holds the read buffer, the plain bytes and the new table together for a moment (measured: `tests/doc_keys_cost.rs`).
 //!
 //! **What this does not hold, said plainly.**
-//! - The store's `Mutex` is held through a write's lock wait (at most [`LOCK_PATIENCE`]), its two full syncs and the caller's closure, so a closure must not call back into the store, and a person's action must not wait on it. S4 waits for the file lock without holding the mutex, before any read sits on a path a person waits on (`docs/PLAN.md`).
+//! - The store's `Mutex` is held only for a read's `lstat`, `stat` and, when the file changed, its read and decode, and for a write's install: never through the file lock's wait or a sync. A closure given a key must not call back into the store.
 //! - "A forgotten key never comes back" holds against RectoPDF's own writers, which re-read under the lock. It does not hold against another program putting an old copy of the file back: that is a copy of a file the user's own account can write.
 //! - The freshness check assumes inode numbers aren't reused on the volume between two looks. Every write makes a new file while the old one is still there, so its inode differs.
 //! - An error that isn't a refusal (no descriptors left, a failing drive) is not an empty table: it isn't remembered, so the next use looks again, and a write that meets one writes nothing.
 //! - Reads look at the folder with one `lstat`, as writes do: a link or an open folder at `keys.noindex` reads as no key.
 
-use crate::state::StatePaths;
+use crate::state::{StatePaths, doc_keys_beside};
 use recto_index::doc_keys::{Doc, KeyId, LIMITS, MAX_FILE_BYTES, Table, Unread, decode, encode};
 use recto_platform::find_key::{FindKey, Source};
 use recto_platform::{FileStamp, file_stamp, local};
@@ -38,6 +38,9 @@ pub struct DocKeys {
     /// How the file is read: [`local::read_private_file`], and a test's own where it makes a read fail.
     reader: Reader,
     cached: Mutex<Cached>,
+    /// Told when a write starts to wait for the file lock: a test's, to know it is waiting.
+    #[cfg(any(test, feature = "test-seams"))]
+    waiting: Option<Box<dyn Fn() + Send + Sync>>,
 }
 
 type Reader = fn(&Path, u64) -> std::io::Result<Option<Vec<u8>>>;
@@ -83,9 +86,19 @@ impl DocKeys {
     /// Nothing is read or made.
     #[must_use]
     pub fn new(paths: &StatePaths) -> Self {
+        Self::at(paths.doc_keys())
+    }
+
+    /// The store beside a corpus root, as [`StatePaths::doc_keys`] says. Nothing is read or made.
+    #[must_use]
+    pub fn beside(corpus_root: &Path) -> Self {
+        Self::at(doc_keys_beside(corpus_root))
+    }
+
+    fn at(file: PathBuf) -> Self {
         Self {
-            lock: paths.doc_keys().with_file_name("document-keys.lock"),
-            file: paths.doc_keys(),
+            lock: file.with_file_name("document-keys.lock"),
+            file,
             patience: LOCK_PATIENCE,
             reader: local::read_private_file,
             cached: Mutex::new(Cached {
@@ -94,7 +107,17 @@ impl DocKeys {
                 unread: None,
                 memory: Table::empty(),
             }),
+            #[cfg(any(test, feature = "test-seams"))]
+            waiting: None,
         }
+    }
+
+    /// Calls `hook` when a write starts to wait for the file lock.
+    #[cfg(any(test, feature = "test-seams"))]
+    #[must_use]
+    pub fn with_waiting_hook(mut self, hook: impl Fn() + Send + Sync + 'static) -> Self {
+        self.waiting = Some(Box::new(hook));
+        self
     }
 
     #[cfg(any(test, feature = "test-seams"))]
@@ -149,14 +172,19 @@ impl DocKeys {
             return cached.memory.with_key(doc, use_it).ok_or(Unmade::NoRandomness);
         }
         self.refresh(wrap, &mut cached);
-        if !cached.table.is_current(doc) {
-            let written = self.write(wrap, &mut cached, |table| table.make(doc, today, &LIMITS).map(|_| ()));
-            written.map_err(|failed| match failed {
+        if cached.table.is_current(doc) {
+            return cached.table.with_key(doc, use_it).ok_or(Unmade::NoRandomness);
+        }
+        // The write waits for the file lock and syncs, so it isn't done under the mutex. Two makes racing give one key: the second's write re-reads under the lock and finds the entry.
+        drop(cached);
+        self.write(wrap, |table| table.make(doc, today, &LIMITS).map(|_| ()))
+            .map_err(|failed| match failed {
                 Failed::Busy => Unmade::Busy,
                 Failed::Change(_) => Unmade::NoRandomness,
                 Failed::Disk(kind) => Unmade::Disk(kind),
             })?;
-        }
+        let mut cached = self.state();
+        self.refresh(wrap, &mut cached);
         cached.table.with_key(doc, use_it).ok_or(Unmade::NoRandomness)
     }
 
@@ -178,7 +206,8 @@ impl DocKeys {
         if cached.table.with_key(doc, |_, _| ()).is_none() {
             return Ok(0);
         }
-        self.changed(wrap, &mut cached, |table| Ok(table.forget(doc)))
+        drop(cached);
+        self.changed(wrap, |table| Ok(table.forget(doc)))
     }
 
     /// Forgets every key older than the limit.
@@ -197,7 +226,8 @@ impl DocKeys {
         }
         self.refresh(wrap, &mut cached);
         if cached.table.any_expired(today, &LIMITS) {
-            self.changed(wrap, &mut cached, |table| Ok(table.expire(today, &LIMITS)))
+            drop(cached);
+            self.changed(wrap, |table| Ok(table.expire(today, &LIMITS)))
         } else {
             Ok(0)
         }
@@ -225,9 +255,9 @@ impl DocKeys {
         }
     }
 
-    fn changed(&self, wrap: &FindKey, cached: &mut Cached, change: impl FnOnce(&mut Table) -> std::io::Result<u32>) -> Result<u32, Unforgotten> {
+    fn changed(&self, wrap: &FindKey, change: impl FnOnce(&mut Table) -> std::io::Result<u32>) -> Result<u32, Unforgotten> {
         let mut count = 0;
-        self.write(wrap, cached, |table| {
+        self.write(wrap, |table| {
             count = change(table)?;
             Ok(())
         })
@@ -314,17 +344,34 @@ impl DocKeys {
         true
     }
 
-    /// A change to the file: under the lock, from the file as it is and not from the cache, written whole to the drive.
-    fn write(&self, wrap: &FindKey, cached: &mut Cached, change: impl FnOnce(&mut Table) -> std::io::Result<()>) -> Result<(), Failed> {
+    #[cfg(any(test, feature = "test-seams"))]
+    fn is_waiting(&self) {
+        if let Some(hook) = &self.waiting {
+            hook();
+        }
+    }
+
+    #[cfg(not(any(test, feature = "test-seams")))]
+    #[allow(clippy::unused_self)]
+    fn is_waiting(&self) {}
+
+    /// A change to the file: under the lock, from the file as it is and not from the cache, written whole to the drive. **The cache's mutex isn't held** through the lock's wait or the syncs: it is taken only at the end, to install the table written with the stamp the file had while the lock was still held (so a later write by another process shows as a newer stamp, and the next read looks again).
+    fn write(&self, wrap: &FindKey, change: impl FnOnce(&mut Table) -> std::io::Result<()>) -> Result<(), Failed> {
         if let Some(folder) = self.file.parent() {
             local::ensure_private_dir(folder).map_err(|error| Failed::Disk(error.kind()))?;
         }
         let lock = local::open_private_lock_file(&self.lock).map_err(|error| Failed::Disk(error.kind()))?;
         let started = Instant::now();
+        let mut told = false;
         loop {
             match lock.try_lock() {
                 Ok(()) => break,
-                Err(TryLockError::WouldBlock) if started.elapsed() < self.patience => std::thread::sleep(LOCK_POLL), // ratchet: poll
+                Err(TryLockError::WouldBlock) if started.elapsed() < self.patience => {
+                    if !std::mem::replace(&mut told, true) {
+                        self.is_waiting();
+                    }
+                    std::thread::sleep(LOCK_POLL); // ratchet: poll
+                }
                 Err(TryLockError::WouldBlock) => return Err(Failed::Busy),
                 Err(TryLockError::Error(error)) => return Err(Failed::Disk(error.kind())),
             }
@@ -336,12 +383,23 @@ impl DocKeys {
         local::write_private_file_durably(&self.file, &bytes).map_err(|error| Failed::Disk(error.kind()))?;
         // The folder is in the caches already, so a failure to say so changes nothing.
         let _ = local::exclude_from_backups(&self.file);
-        cached.seen = file_stamp(&self.file).ok();
+        let seen = file_stamp(&self.file).ok();
+        drop(lock);
+        let mut cached = self.state();
+        cached.seen = seen;
         cached.table = table;
         cached.unread = None;
-        drop(lock);
         Ok(())
     }
+}
+
+/// Today, as days since 1970 (UTC), which is what an entry's `made` says.
+#[must_use]
+pub fn today() -> u32 {
+    let seconds = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| since.as_secs());
+    u32::try_from(seconds / 86_400).unwrap_or(u32::MAX)
 }
 
 #[cfg(test)]
