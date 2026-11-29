@@ -285,7 +285,7 @@ impl CorpusSeal {
         let nonce = Nonce::try_from(&*nonce).map_err(|_| std::io::Error::other("nonce"))?;
         let tag = self
             .cipher
-            .encrypt_inout_detached(&nonce, &*purpose.associated(), plain.into())
+            .encrypt_inout_detached(&nonce, &purpose.associated(), plain.into())
             .map_err(|_| std::io::Error::other("too large to seal"))?;
         out.extend_from_slice(&tag);
         Ok(())
@@ -306,7 +306,7 @@ impl CorpusSeal {
         let (nonce, sealed) = head.split_at_mut(NONCE_BYTES);
         let nonce = Nonce::try_from(&*nonce).map_err(|_| Unopened)?;
         self.cipher
-            .decrypt_inout_detached(&nonce, &*purpose.associated(), sealed.into(), &tag)
+            .decrypt_inout_detached(&nonce, &purpose.associated(), sealed.into(), &tag)
             .map_err(|_| Unopened)?;
         Ok(NONCE_BYTES..end)
     }
