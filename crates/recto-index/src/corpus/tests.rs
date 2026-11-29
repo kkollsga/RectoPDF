@@ -1860,6 +1860,30 @@ fn the_first_build_sweeps_what_no_key_holds() {
     assert!(ReadyCorpus::open(&document(held_id), &root, keys[2]).unwrap().is_some());
 }
 
+/// Failure (review round 1, item 5): a run on a key in memory skips every corpus (so another run's memory-sealed text waits out its 90 days), or takes its own. It removes what another run's key in memory sealed and nothing holds, and keeps what its own key sealed.
+#[test]
+fn a_run_on_a_key_in_memory_sweeps_another_runs_text_and_keeps_its_own() {
+    let temp = Temp::new();
+    let root = temp.0.join("corpus");
+    let (old_run, this_run) = (FindKey::in_memory().unwrap(), FindKey::in_memory().unwrap());
+    let (old, own) = (key_of(&temp, b"an old run's"), key_of(&temp, b"this run's"));
+    let (old_id, own_id) = ([5u8; 16], [6u8; 16]);
+    for (key, session, id) in [(old, &old_run, old_id), (own, &this_run, own_id)] {
+        let document = FindKey::for_document(session, id, &[id[0]; 32]).unwrap();
+        build(
+            &document,
+            &root,
+            key,
+            &mut FakeFeed::new(&[PLAIN]),
+            &DocMeta::default(),
+            &BuildLimits::default(),
+        )
+        .unwrap();
+    }
+    assert_eq!(remove_unheld(&root, false, |id| *id == own_id), 1);
+    assert!(!root.join(old.hex()).exists() && root.join(own.hex()).exists());
+}
+
 /// A finished corpus with an agent's folder, for the tests of the folder's life.
 fn with_agent_folder(temp: &Temp, root: &Path, name: &str) -> CorpusKey {
     let key = key_of(temp, name.as_bytes());

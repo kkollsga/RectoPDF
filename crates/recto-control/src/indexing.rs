@@ -60,8 +60,8 @@ struct Inner {
     stopped: bool,
     /// Nobody's looked at what's past its time in this session yet.
     sweep_due: bool,
-    /// Corpora no key holds have been looked for, once the key was taken for a build.
-    unheld_swept: bool,
+    /// The day (days since 1970) keys past their time were expired and the corpora no key holds were looked for, once the key was taken for a build: again after a day, in a session that runs for days.
+    swept_on: Option<u32>,
     /// A removal holds the indexer: every starter refuses, and nothing is built. Cleared when the hold is dropped or refused.
     on_hold: bool,
     /// Uses handed out and not yet ended: of the Find key ([`KeyUse`]), each an open of a corpus, which writes `app/used`, or an export that writes pages, or of the caches by something that only deletes ([`CacheUse`]).
@@ -306,24 +306,30 @@ impl Shared {
                 let Some(wrap) = self.find_key() else {
                     return json!({ "state": "failed", "code": "no_find_key" });
                 };
+                let today = crate::doc_keys::today();
+                if self.lock().swept_on.replace(today) != Some(today) {
+                    // Before the document's key is made, so a key past its time goes with its text and this document gets a new one. A key out of reach or a lock busy leaves the keys as they are, and a file that couldn't be looked at holds everything (`holds` is `None`).
+                    let _ = self.doc_keys.expire(wrap, today);
+                    corpus::remove_unheld(&self.root, wrap.source().lasts(), |id| {
+                        self.doc_keys.holds(wrap, recto_index::doc_keys::KeyId(*id)).unwrap_or(true)
+                    });
+                }
                 // The document's key is made here and nowhere else: a failure to make it is the same code as no key, which the failure pause already holds back.
                 let Some(doc_key) = self.doc_keys.make_key_of(wrap, &job.path) else {
                     return json!({ "state": "failed", "code": "no_find_key" });
                 };
-                if !std::mem::replace(&mut self.lock().unheld_swept, true) {
-                    // Expiry first, so a key past its time and its text go together. A key out of reach or a lock busy leaves the keys as they are.
-                    let _ = self.doc_keys.expire(wrap, crate::doc_keys::today());
-                    corpus::remove_unheld(&self.root, wrap.source().lasts(), |id| {
-                        self.doc_keys.holds(wrap, recto_index::doc_keys::KeyId(*id))
-                    });
-                }
-                self.runner.run(&job, &self.root, &doc_key, &mut |stop| {
+                let report = self.runner.run(&job, &self.root, &doc_key, &mut |stop| {
                     let mut inner = self.lock();
                     // Stopped while this was starting: not keeping it stops it now.
                     if !inner.stopped && !inner.cancelled {
                         inner.stop_running = Some(stop);
                     }
-                })
+                });
+                // A refused document keeps no page text (a password, a size, a volume): a key for nothing is forgotten with it.
+                if report["state"] == "refused" {
+                    self.doc_keys.forget_key_of(wrap, &job.path);
+                }
+                report
             }))
             .unwrap_or_else(|_| json!({ "state": "failed", "code": "indexer_panicked" }));
             recto_platform::slow::pause(recto_platform::slow::Seam::Index);
@@ -507,6 +513,10 @@ pub struct HelperProcess {
 impl Runner for HelperProcess {
     fn run(&self, job: &IndexJob, root: &Path, find_key: &FindKey, started: &mut dyn FnMut(Box<dyn Any + Send>)) -> Value {
         let failed = |code: &str| json!({ "state": "failed", "code": code });
+        // What the helper seals with is one document's key, never the session's: refused before anything starts.
+        if find_key.document().is_none() {
+            return failed("no_find_key");
+        }
         let Some(exe) = helper_exe() else { return failed("indexer_missing") };
         let (Some(file), Some(root)) = (job.path.to_str(), root.to_str()) else {
             return failed("path_not_text");

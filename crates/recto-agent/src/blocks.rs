@@ -224,8 +224,11 @@ pub(crate) fn look<A: SessionAccess>(access: &A, tab: &TabRef) -> ConditionState
         Err(error) if error.code == Code::NO_SUCH_TAB && error.exit != exit::AMBIGUOUS => return ConditionState::Waiting,
         Err(error) => return ConditionState::Failed(error),
     };
-    let DocKeyUse::Key(find_key) = indexing.document_key(&keyed.path) else {
-        return ConditionState::Failed(no_blocking());
+    let find_key = match indexing.document_key(&keyed.path) {
+        DocKeyUse::Key(find_key) => find_key,
+        // The index was just seen ready, so its key was forgotten between the two looks: another look finds it as it is then.
+        DocKeyUse::NotYet(_) => return ConditionState::Waiting,
+        DocKeyUse::NoKey => return ConditionState::Failed(no_blocking()),
     };
     if let Some(found) = stored(&find_key, indexing.root(), keyed.key) {
         return ConditionState::Met(ready_json(file.id(), found.made()));

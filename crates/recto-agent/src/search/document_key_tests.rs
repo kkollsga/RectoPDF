@@ -136,3 +136,62 @@ fn recto_local_reads_what_the_app_built_and_keeps_it() {
     );
     assert!(matches!(without.document_key(&path), DocKeyUse::NotYet(_)));
 }
+
+/// Gives the document's key to its first ask (the look at where its index stands) and says it has none after (the read of it): a key forgotten between the two.
+struct Forgotten {
+    inner: ReadOnlyCorpus,
+    asked: AtomicU32,
+}
+
+impl Indexing for Forgotten {
+    fn root(&self) -> &std::path::Path {
+        self.inner.root()
+    }
+    fn find_key(&self) -> Option<crate::index::KeyUse<'_>> {
+        self.inner.find_key()
+    }
+    fn document_key(&self, path: &std::path::Path) -> DocKeyUse<'_> {
+        if self.asked.fetch_add(1, Ordering::SeqCst) == 0 {
+            self.inner.document_key(path)
+        } else {
+            DocKeyUse::NotYet(recto_platform::find_key::Source::StateFile)
+        }
+    }
+    fn caches_refused(&self) -> Option<crate::index::CachesRefused> {
+        None
+    }
+    fn cache_use(&self) -> Option<crate::index::CacheUse<'_>> {
+        self.inner.cache_use()
+    }
+    fn want(&self, _path: &std::path::Path, _key: CorpusKey) {}
+    fn job(&self, _key: CorpusKey) -> crate::index::JobState {
+        crate::index::JobState::Idle
+    }
+    fn load(&self) -> (u32, u32) {
+        (0, 0)
+    }
+}
+
+/// Failure (review round 1, item 9): a key forgotten between the look at the index and the read of it is told to an agent as `no_find_key` ("this program isn't the app"), which is not what happened and which an agent can't act on; it is a cause of the moment, `not_now`, and the page is read live with the corpus left.
+#[test]
+fn a_key_forgotten_between_two_reads_is_a_cause_of_the_moment() {
+    let fixture = fixture("forgotten", &pdf(), vec![Some((PAGE.to_string(), true))]);
+    let path = fixture.plan.files[0].path.clone();
+    let indexing = Forgotten {
+        inner: ReadOnlyCorpus::for_tests(fixture.indexing.root.clone(), 1),
+        asked: AtomicU32::new(0),
+    };
+    let settings = Settings {
+        indexing: Some(&indexing),
+        ..settings(&fixture)
+    };
+    let answer = run(&fixture.plan, &Query::Phrase("needleword".to_string()), "phrase", &settings).unwrap();
+    assert_eq!(answer["hits"][0]["page"], 1, "{answer}");
+    assert_eq!(answer["index"]["state"], "not_now", "{answer}");
+    assert!(!answer.to_string().contains("no_find_key"), "{answer}");
+    assert!(
+        recto_index::corpus::ReadyCorpus::open(&FindKey::for_tests(1), &indexing.inner.root, CorpusKey::of_file(&path).unwrap())
+            .is_ok_and(|opened| opened.is_some()),
+        "the corpus was thrown away"
+    );
+}

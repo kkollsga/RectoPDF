@@ -228,6 +228,8 @@ enum Unusable {
     Damaged,
     /// There's no key here to open it with, as on a thread that may not take one: read live, and nothing's thrown away (the security review of slices 2 and 3, F5).
     NoKey,
+    /// The document has no key (it was forgotten since the index was seen ready): the same, and said as the moment's cause, not as this program never keeping an index.
+    NotYet,
 }
 
 /// The corpus for this page, opened if it isn't the one that's open. One at a time, as with workers: a document of a thousand added files mustn't hold a thousand descriptors.
@@ -242,8 +244,10 @@ fn corpus_for<'a>(
         *open = None;
         let indexing = indexing.ok_or(Unusable::NoKey)?;
         // No key (or none yet for this document) is read page by page, and nothing is thrown away.
-        let DocKeyUse::Key(find_key) = indexing.document_key(path) else {
-            return Err(Unusable::NoKey);
+        let find_key = match indexing.document_key(path) {
+            DocKeyUse::Key(find_key) => find_key,
+            DocKeyUse::NotYet(_) => return Err(Unusable::NotYet),
+            DocKeyUse::NoKey => return Err(Unusable::NoKey),
         };
         let corpus = ReadyCorpus::open(&find_key, indexing.root(), key).map_err(|Damaged| Unusable::Damaged)?;
         *open = Some((file, corpus.ok_or(Unusable::Damaged)?));
@@ -770,6 +774,12 @@ impl<'a> Reader<'a> {
                     self.not_ready.push(FileIndex::Refused("no_find_key".to_string()));
                     self.routes[usize::from(file)] = FileRoute::Scan;
                 }
+                // The same, said as a cause of the moment: this document's key is gone, which an agent can't tell from a Mac that is busy.
+                Err(Unusable::NotYet) => {
+                    self.corpus_open = None;
+                    self.not_ready.push(FileIndex::NotNow);
+                    self.routes[usize::from(file)] = FileRoute::Scan;
+                }
             }
         }
         if !read_again_live {
@@ -914,7 +924,7 @@ impl<'a> Reader<'a> {
                 throw_away_corpus(self.indexing, source, key);
                 return None;
             }
-            Err(Unusable::NoKey) => return None,
+            Err(Unusable::NoKey | Unusable::NotYet) => return None,
         }
         Some(())
     }

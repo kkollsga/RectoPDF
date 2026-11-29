@@ -51,9 +51,13 @@ impl World {
 
     /// A session on the folder's lasting key, as a later session on the same folder is.
     fn indexer(&self) -> Indexer {
+        self.indexer_running(Box::new(BuildsHere))
+    }
+
+    fn indexer_running(&self, runner: Box<dyn Runner>) -> Indexer {
         Indexer::with_limits(
             &self.root,
-            Box::new(BuildsHere),
+            runner,
             BuildLimits::default(),
             Plan::StateFile(self.temp.join("find.key")),
             crate::caches_lease::CachesLease::assumed_for_tests(),
@@ -186,6 +190,99 @@ fn a_run_whose_lasting_key_is_out_of_reach_has_no_document_keys() {
     }
     let (other, other_key) = world.file("two", "b.pdf", "another");
     world.built(&for_now, &other, other_key);
-    assert!(world.root.join(key.hex()).is_dir(), "the first build of a run on a key in memory swept a lasting corpus");
+    assert!(
+        world.root.join(key.hex()).is_dir(),
+        "the first build of a run on a key in memory swept a lasting corpus"
+    );
     assert!(opens(&lasting, &world.root, &path, key), "the lasting corpus no longer opens");
+}
+
+/// A key made this many days ago, as an earlier session left it: written to the folder's key file with the lasting key.
+fn key_made_days_ago(world: &World, path: &Path, days: u32) -> FindKey {
+    let session = FindKey::from_state_file(&world.temp.join("find.key")).unwrap();
+    DocKeys::beside(&world.root)
+        .make(&session, &crate::doc_keys::doc_of(path).unwrap(), crate::doc_keys::today() - days, |id, key| {
+            FindKey::for_document(&session, id.0, key)
+        })
+        .unwrap()
+        .unwrap()
+}
+
+/// Failure (review round 1, item 2): the session's first build makes the document's key and only then expires keys past their 90 days, so a document whose key is past its time is built under it, and the key goes with its text a moment later: the new corpus is sealed under a key that is no longer held, and the next sweep removes it, for ever rebuilding. Expired first, the document gets a new key and its corpus reads.
+#[test]
+fn a_key_past_its_time_is_replaced_before_its_document_is_built() {
+    let world = World::new();
+    let (path, key) = world.file("one", "a.pdf", "an old document");
+    let old = key_made_days_ago(&world, &path, 100);
+    let old_id = *old.document().unwrap();
+    let indexer = world.indexer();
+    world.built(&indexer, &path, key);
+    let wrap = indexer.find_key().unwrap();
+    let new = DocKeys::beside(&world.root).key_of(&wrap, &path).expect("the document has a key");
+    assert_ne!(*new.document().unwrap(), old_id, "the key past its time was kept");
+    assert_eq!(world.owner(key), Some(Owner::Document(*new.document().unwrap())));
+    assert!(opens(&indexer, &world.root, &path, key), "the corpus built after the expiry doesn't read");
+}
+
+/// Failure (review round 1, item 4): a long session expires keys at its first build only, so a key that passes its 90 days on the second day of a session that runs for weeks stays, with its text.
+#[test]
+fn a_long_session_expires_again_the_next_day() {
+    let world = World::new();
+    let indexer = world.indexer();
+    let (first, first_key) = world.file("one", "a.pdf", "first");
+    world.built(&indexer, &first, first_key);
+    let (old, _) = world.file("two", "b.pdf", "an old document");
+    let old_id = recto_index::doc_keys::KeyId(*key_made_days_ago(&world, &old, 100).document().unwrap());
+    let (second, second_key) = world.file("three", "c.pdf", "second");
+    world.built(&indexer, &second, second_key);
+    let wrap = indexer.find_key().unwrap();
+    let docs = DocKeys::beside(&world.root);
+    assert_eq!(docs.holds(&wrap, old_id), Some(true), "expired on the same day it was last looked at");
+    // The next day.
+    indexer.0.lock().swept_on = Some(crate::doc_keys::today() - 1);
+    let (third, third_key) = world.file("four", "d.pdf", "third");
+    world.built(&indexer, &third, third_key);
+    assert_eq!(docs.holds(&wrap, old_id), Some(false), "a session that runs for days never expires a key again");
+}
+
+/// Failure (review round 1, item 4): a document the helper refuses (a password, a size, anything that keeps no page text) keeps a key for nothing, one more entry of the 1,024 for as long as a key lives.
+#[test]
+fn a_refused_build_leaves_no_key_behind() {
+    struct Refuses;
+    impl Runner for Refuses {
+        fn run(&self, _job: &IndexJob, _root: &Path, _find_key: &FindKey, _started: &mut dyn FnMut(Box<dyn Any + Send>)) -> Value {
+            json!({ "state": "refused", "code": "needs_password" })
+        }
+    }
+    let world = World::new();
+    let indexer = world.indexer_running(Box::new(Refuses));
+    let (path, key) = world.file("one", "locked.pdf", "a password protected document");
+    indexer.ask(IndexJob { path: path.clone(), key });
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while indexer.0.lock().working && Instant::now() < deadline {
+        std::thread::yield_now();
+    }
+    let wrap = indexer.find_key().unwrap();
+    assert!(DocKeys::beside(&world.root).key_of(&wrap, &path).is_none(), "a refused document kept its key");
+}
+
+/// Failure (review round 1, item 8): a key with no document (the session's) is written to the helper, so a helper put in the app's place gets every corpus. Refused before anything starts, which is before the helper is even looked for.
+#[test]
+fn the_helper_is_never_handed_a_key_with_no_document() {
+    let session = FindKey::for_tests(1);
+    let mut kept = None;
+    let report = HelperProcess {
+        priority: recto_platform::helper::Priority::Inherited,
+    }
+    .run(
+        &IndexJob {
+            path: PathBuf::from("/nowhere/a.pdf"),
+            key: CorpusKey::from_hex(&"01".repeat(32)).unwrap(),
+        },
+        Path::new("/nowhere"),
+        &session,
+        &mut |stop| kept = Some(stop),
+    );
+    assert_eq!(report["code"], "no_find_key", "{report}");
+    assert!(kept.is_none());
 }

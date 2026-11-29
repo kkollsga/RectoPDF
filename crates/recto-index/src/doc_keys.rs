@@ -217,6 +217,20 @@ impl Table {
         })
     }
 
+    /// The day the document's key was made or last used, when it has one.
+    #[must_use]
+    pub fn made_of(&self, doc: &Doc) -> Option<u32> {
+        self.find(doc).map(|at| self.entries[at].made)
+    }
+
+    /// Says the document's key was used `today`: `made` never goes back. Returns whether anything changed, which is when a write is due.
+    pub fn touch(&mut self, doc: &Doc, today: u32) -> bool {
+        let Some(at) = self.find(doc) else { return false };
+        let changed = self.entries[at].made < today;
+        self.entries[at].made = self.entries[at].made.max(today);
+        changed
+    }
+
     /// The entry [`Self::with_key`] finds, or a new one: a key and an id from the OS's randomness, `made = today`. At the cap, the entry with the lowest `made` goes first (ties: the lowest path hash).
     ///
     /// **A match re-points the other identity** (design §(b)2): found by file, the entry takes the document's path hash (a file moved or renamed); found by path, it takes the document's device and inode when it has one (a file saved over), so the next lookup by either finds it. Both are changes to be written.
@@ -227,6 +241,8 @@ impl Table {
     pub fn make(&mut self, doc: &Doc, today: u32, limits: &Limits) -> std::io::Result<KeyId> {
         if let Some(at) = self.find(doc) {
             let id = self.entries[at].id;
+            // A build that seals under the key is a use of it.
+            self.entries[at].made = self.entries[at].made.max(today);
             self.repoint(at, doc);
             return Ok(id);
         }

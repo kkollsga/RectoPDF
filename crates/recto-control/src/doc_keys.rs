@@ -56,7 +56,12 @@ struct Cached {
     unread: Option<Unread>,
     /// The table of a key that doesn't last.
     memory: Table,
+    /// The last look at the file failed for a reason that says nothing about what it holds (not "no file" and not a refusal), so `table` is no answer to "is this key held".
+    failed: bool,
 }
+
+/// A key older than this many days (since it was made or last used) is used again by a read that finds it so: one write for a document a month at most.
+pub const REFRESH_AFTER_DAYS: u32 = 30;
 
 /// Why a key wasn't made.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -111,6 +116,7 @@ impl DocKeys {
                 table: Table::empty(),
                 unread: None,
                 memory: Table::empty(),
+                failed: false,
             }),
             #[cfg(any(test, feature = "test-seams"))]
             waiting: None,
@@ -187,7 +193,8 @@ impl DocKeys {
             return cached.memory.with_key(doc, use_it).ok_or(Unmade::NoRandomness);
         }
         self.refresh(wrap, &mut cached);
-        if cached.table.is_current(doc) {
+        // Used today already, so nothing is written: a build that seals under the key is a use of it, once a day.
+        if cached.table.is_current(doc) && cached.table.made_of(doc).is_some_and(|made| made >= today) {
             return cached.table.with_key(doc, use_it).ok_or(Unmade::NoRandomness);
         }
         // The write waits for the file lock and syncs, so it isn't done under the mutex. Two makes racing give one key: the second's write re-reads under the lock and finds the entry.
@@ -253,17 +260,17 @@ impl DocKeys {
         }
     }
 
-    /// Whether a key of this id is held.
-    pub fn holds(&self, wrap: &FindKey, id: KeyId) -> bool {
+    /// Whether a key of this id is held. `None` when that can't be said: a key bound to one corpus is no session's, and a file that couldn't be looked at (a failing drive) is not an empty table, so a sweep that asks removes nothing on it.
+    pub fn holds(&self, wrap: &FindKey, id: KeyId) -> Option<bool> {
         if wrap.binding().is_some() {
-            return false;
+            return None;
         }
         let mut cached = self.state();
         if !wrap.source().lasts() {
-            return cached.memory.holds(id);
+            return Some(cached.memory.holds(id));
         }
         self.refresh(wrap, &mut cached);
-        cached.table.holds(id)
+        (!cached.failed).then(|| cached.table.holds(id))
     }
 
     /// What a forget or an expiry says when the key lives in memory only: done for [`Source::Memory`], and out of reach for [`Source::MemoryForNow`], whose file isn't ours to say anything about.
@@ -291,8 +298,17 @@ impl DocKeys {
 
     /// One `lstat` of the folder and one `stat` of the file, and a read only if the file isn't the one the cache was had from. A read that fails for a reason that isn't a refusal is not remembered, so the next use looks again.
     fn refresh(&self, wrap: &FindKey, cached: &mut Cached) {
-        let stamp = self.stamp();
-        if stamp == cached.seen {
+        let stamp = match self.stamp() {
+            Ok(stamp) => stamp,
+            Err(()) => {
+                cached.table = Table::empty();
+                cached.unread = None;
+                cached.seen = None;
+                cached.failed = true;
+                return;
+            }
+        };
+        if stamp == cached.seen && !cached.failed {
             return;
         }
         let read = match stamp {
@@ -304,19 +320,31 @@ impl DocKeys {
                 cached.table = table;
                 cached.unread = unread;
                 cached.seen = stamp;
+                cached.failed = false;
             }
             Err(_) => {
                 cached.table = Table::empty();
                 cached.unread = None;
                 cached.seen = None;
+                cached.failed = true;
             }
         }
     }
 
-    /// The file's stamp, if the folder is private to this user and the file is there: a link or an open folder at the folder's name is no file.
-    fn stamp(&self) -> Option<FileStamp> {
-        local::check_private_dir(self.file.parent()?).ok()?;
-        file_stamp(&self.file).ok()
+    /// The file's stamp, if the folder is private to this user and the file is there: a link or an open folder at the folder's name is no file, and nor is a file that isn't there. `Err` for a look that failed some other way (a failing drive), which says nothing of the file.
+    fn stamp(&self) -> Result<Option<FileStamp>, ()> {
+        let none = |error: &std::io::Error| matches!(error.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::PermissionDenied);
+        let Some(folder) = self.file.parent() else { return Ok(None) };
+        match local::check_private_dir(folder) {
+            Ok(()) => {}
+            Err(error) if none(&error) => return Ok(None),
+            Err(_) => return Err(()),
+        }
+        match file_stamp(&self.file) {
+            Ok(stamp) => Ok(Some(stamp)),
+            Err(error) if none(&error) => Ok(None),
+            Err(_) => Err(()),
+        }
     }
 
     /// The file as it is: its table, or an empty one and why it didn't read (a file that is damaged, another's, or refused is as good as none). `Err` for anything else, which says nothing about what the file holds.
@@ -401,8 +429,7 @@ impl DocKeys {
         change(&mut table).map_err(Failed::Change)?;
         let bytes = encode(&table, wrap).map_err(Failed::Change)?;
         local::write_private_file_durably(&self.file, &bytes).map_err(|error| Failed::Disk(error.kind()))?;
-        // The folder is in the caches already, so a failure to say so changes nothing.
-        // The folder is what a backup tool and `PRIVACY.md` name, so it is marked as well as the file.
+        // The folder is in the caches already, so a failure to say so changes nothing. It is what a backup tool and `PRIVACY.md` name, so it is marked as well as the file.
         if let Some(folder) = self.file.parent() {
             let _ = local::exclude_from_backups(folder);
         }
@@ -413,6 +440,7 @@ impl DocKeys {
         cached.seen = seen;
         cached.table = table;
         cached.unread = None;
+        cached.failed = false;
         Ok(())
     }
 }
@@ -426,10 +454,37 @@ pub fn doc_of(path: &Path) -> Option<Doc> {
 }
 
 impl DocKeys {
-    /// The key of the document at `path`, as a Find key that is that document's. **Never makes one:** `None` when it has none, or the file can't be looked at.
+    /// The key of the document at `path`, as a Find key that is that document's. **Never makes one:** `None` when it has none, or the file can't be looked at. A key found older than [`REFRESH_AFTER_DAYS`] is used again: one write a month for a document, never on the window's thread.
     pub fn key_of(&self, wrap: &FindKey, path: &Path) -> Option<FindKey> {
         let doc = doc_of(path)?;
-        self.read(wrap, &doc, |id, key| FindKey::for_document(wrap, id.0, key)).flatten()
+        let key = self.read(wrap, &doc, |id, key| FindKey::for_document(wrap, id.0, key)).flatten();
+        if key.is_some() && !recto_platform::thread::is_main_thread() {
+            self.use_again_if_old(wrap, &doc, today());
+        }
+        key
+    }
+
+    /// Says the document's key was used `today` when it was last used (or made) over [`REFRESH_AFTER_DAYS`] ago, so a key expires 90 days after its last use. A failed write changes nothing: the next read tries again.
+    pub fn use_again_if_old(&self, wrap: &FindKey, doc: &Doc, today: u32) {
+        if wrap.binding().is_some() || !wrap.source().lasts() {
+            return;
+        }
+        let old = {
+            let mut cached = self.state();
+            self.refresh(wrap, &mut cached);
+            cached.table.made_of(doc).is_some_and(|made| made.saturating_add(REFRESH_AFTER_DAYS) < today)
+        };
+        if old {
+            let _ = self.write(wrap, |table| {
+                table.touch(doc, today);
+                Ok(())
+            });
+        }
+    }
+
+    /// Forgets the key of the document at `path`, for a build that was refused and keeps no page text. `false` when it had none or couldn't be forgotten.
+    pub fn forget_key_of(&self, wrap: &FindKey, path: &Path) -> bool {
+        doc_of(path).is_some_and(|doc| self.forget(wrap, &doc).is_ok_and(|gone| gone > 0))
     }
 
     /// The key of the document at `path`: the one there is, or a new one, written before this returns when the Find key lasts. `None` for any reason it isn't had (no such file, the lock busy, the drive failing).

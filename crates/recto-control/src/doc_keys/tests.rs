@@ -133,7 +133,11 @@ fn a_bound_key_reaches_nothing_on_the_disk() {
     assert_eq!(store.make(&wrap, &doc(1), TODAY, |_, _| ()), Err(Unmade::NotASessionKey));
     assert_eq!(store.forget(&wrap, &doc(1)), Err(Unforgotten::NotASessionKey));
     assert_eq!(store.expire(&wrap, TODAY), Err(Unforgotten::NotASessionKey));
-    assert!(!store.holds(&wrap, KeyId([0; 16])));
+    assert_eq!(
+        store.holds(&wrap, KeyId([0; 16])),
+        None,
+        "a bound key was told a key is not held, which a sweep reads as delete"
+    );
     assert!(!paths.doc_keys().parent().unwrap().exists());
 }
 
@@ -152,10 +156,11 @@ fn a_made_key_is_the_one_read_and_expires_after_its_age() {
     );
     let fresh = DocKeys::new(&paths);
     assert_eq!(key_of(&fresh, &wrap, &doc(1)), Some(key));
-    assert!(fresh.holds(&wrap, id));
-    assert_eq!(fresh.expire(&wrap, TODAY + 90), Ok(0));
-    assert_eq!(fresh.expire(&wrap, TODAY + 91), Ok(1));
-    assert!(!DocKeys::new(&paths).holds(&wrap, id));
+    assert_eq!(fresh.holds(&wrap, id), Some(true));
+    // The second make, five days on, was a use of the key: it is 90 days from then.
+    assert_eq!(fresh.expire(&wrap, TODAY + 95), Ok(0));
+    assert_eq!(fresh.expire(&wrap, TODAY + 96), Ok(1));
+    assert_eq!(DocKeys::new(&paths).holds(&wrap, id), Some(false));
 }
 
 fn input_output_error(_: &std::path::Path, _: u64) -> std::io::Result<Option<Vec<u8>>> {
@@ -314,4 +319,71 @@ fn a_key_forgotten_before_it_is_read_back_says_so() {
     assert_eq!(store.make(&wrap, &doc(1), TODAY, |_, _| ()), Err(Unmade::Forgotten));
     // Only that document is affected: another is made and read as usual.
     assert_eq!(store.make(&wrap, &doc(2), TODAY, |_, _| ()), Ok(()));
+}
+
+/// Failure (review round 1, item 3): a key's age is when it was made and not when it was last used, so a document read every week loses its key, and its text, 90 days after the first build. A build that seals under it, and a read that finds it older than 30 days, say it was used today, so it expires 90 days after its last use; a read of a key used this month writes nothing.
+#[test]
+fn a_key_expires_ninety_days_after_its_last_use() {
+    let dir = temp();
+    let paths = paths(&dir);
+    let wrap = lasting(&dir);
+    let store = DocKeys::new(&paths);
+    let today = today();
+    let (id, _) = store.make(&wrap, &doc(1), today - 100, |id, key| (id, *key)).unwrap();
+    // A build, 60 days after it was made.
+    assert_eq!(store.make(&wrap, &doc(1), today - 40, |id, _| id), Ok(id));
+    assert_eq!(
+        DocKeys::new(&paths).expire(&wrap, today + 49),
+        Ok(0),
+        "a build that sealed under the key was not a use of it"
+    );
+    // A read 10 days on writes nothing, and one 31 days on does.
+    let before = std::fs::read(paths.doc_keys()).unwrap();
+    store.use_again_if_old(&wrap, &doc(1), today - 30);
+    assert_eq!(
+        std::fs::read(paths.doc_keys()).unwrap(),
+        before,
+        "a read of a key used this month wrote the file"
+    );
+    store.use_again_if_old(&wrap, &doc(1), today);
+    assert_eq!(
+        DocKeys::new(&paths).expire(&wrap, today + 90),
+        Ok(0),
+        "a read that found the key old didn't say it was used"
+    );
+    assert_eq!(DocKeys::new(&paths).expire(&wrap, today + 91), Ok(1));
+    assert_eq!(DocKeys::new(&paths).holds(&wrap, id), Some(false));
+}
+
+/// Failure (review round 1, item 3): the path that every search reads a key by never says it was used, so only builds keep a key alive.
+#[test]
+fn a_read_by_path_uses_an_old_key_again() {
+    let dir = temp();
+    let paths = paths(&dir);
+    let wrap = lasting(&dir);
+    let file = dir.join("doc.pdf");
+    std::fs::write(&file, b"a document").unwrap();
+    let store = DocKeys::new(&paths);
+    let today = today();
+    store.make(&wrap, &crate::doc_keys::doc_of(&file).unwrap(), today - 40, |_, _| ()).unwrap();
+    assert!(store.key_of(&wrap, &file).is_some());
+    assert_eq!(
+        DocKeys::new(&paths).expire(&wrap, today + 90),
+        Ok(0),
+        "a read of a key made 40 days ago left it as old"
+    );
+}
+
+/// Failure (review round 1, item 7): a look at the key file that failed (a failing drive) reads as an empty table, so `holds` says no key is held and the sweep removes every corpus there is. It says nothing then, and a bound key is told nothing either.
+#[test]
+fn a_failed_look_holds_everything() {
+    let dir = temp();
+    let paths = paths(&dir);
+    let wrap = lasting(&dir);
+    let maker = DocKeys::new(&paths);
+    let (id, _) = maker.make(&wrap, &doc(1), TODAY, |id, key| (id, *key)).unwrap();
+    assert_eq!(DocKeys::new(&paths).holds(&wrap, id), Some(true));
+    let failing = DocKeys::new(&paths).with_reader(input_output_error);
+    assert_eq!(failing.holds(&wrap, id), None, "a file that couldn't be read said its keys weren't held");
+    assert_eq!(failing.holds(&wrap, KeyId([9; 16])), None);
 }
