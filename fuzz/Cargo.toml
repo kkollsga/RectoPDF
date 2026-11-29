@@ -95,6 +95,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "doc_keys"
+path = "fuzz_targets/doc_keys.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "generated"
 path = "fuzz_targets/generated.rs"
 test = false

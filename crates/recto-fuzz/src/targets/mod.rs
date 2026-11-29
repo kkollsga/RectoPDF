@@ -6,6 +6,7 @@ pub mod chrome;
 pub mod control;
 pub mod corpus;
 pub mod distill_line;
+pub mod doc_keys;
 pub mod edits;
 pub mod generated;
 pub mod index;

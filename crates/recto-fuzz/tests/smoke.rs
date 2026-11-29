@@ -121,6 +121,12 @@ fn hostile_leftover_surveys_do_no_harm() {
     smoke("removal_leftovers", seed(), rounds(1500), 128);
 }
 
+/// Failure: a hostile document-key file panics its reader, breaks a cap, or is believed and then writes back as something else.
+#[test]
+fn hostile_document_keys_do_no_harm() {
+    smoke("doc_keys", seed(), rounds(1500), 4 * 1024);
+}
+
 /// Failure: a forged kept file or a hostile helper's answer panics, bombs, or gets believed with a page past the end, a title on two lines or with invisible characters, or a depth or count past its cap.
 #[test]
 fn generated_contents_are_read_as_hostile() {
