@@ -782,3 +782,12 @@ What went wrong, and what changes:
   - The compare test's `heap` gets its own deadline (PLAN).
   - The three general lessons are in the guide §8.1.
 - **Owner questions open:** A (the kept session after a finished removal), B (who may finish or abandon one), the clipboard after a redaction, the two Q1 sentences and Q2. Parts 5–6 don't wait on them; part 7 waits on B and A.
+
+## 2026-11-29 evening: the memory guard stopped jobs with memory to spare
+
+- **What happened.** `tools/sysguard/sysguard.sh` read swap above 8 GB as critical on its own. macOS keeps swap allocated long after pressure, so with 15–16 GB of swap the guard sat at "critical" all afternoon, at up to 68% free. It stopped every heavy job it counts as its own. That included two of simple-removal-1's full checks, killed with `Terminated: 15` in `app/build.sh`'s bindgen step (the worker couldn't explain them), and, from 12:36 to 15:05, processes of the Seedwell project, which the guard counts as its own through `seedwell-qa` and `local.env`'s `SYSGUARD_EXTRA`.
+- **Fix** (`ec23f1ff`). Swap counts toward critical only while free memory is also low; alone it is a warning. The level is one function, and `tools/sysguard/sysguard-test.sh` holds the rule. The test was seen failing on the old rule. The guard was restarted on the fix.
+- **Lessons.**
+  - A guard that stops processes is checked on its own log when a job dies of a signal, before the death is called unexplained.
+  - The guard's "ours" pattern reaches another project by design, through the owner's `local.env`. That is said here so that its reach is known.
+- **Also seen.** simple-removal-1's seeds were made on the working tree, not on temporary commits (a repeat slip; nothing was left behind).
