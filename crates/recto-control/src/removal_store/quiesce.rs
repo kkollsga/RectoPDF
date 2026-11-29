@@ -153,6 +153,11 @@ impl Quieting {
 
     /// Makes `writer` quiet, and keeps it so. On a refusal every hold is let go (the leases stay) and nothing was changed. On the walk's own thread, never the UI's.
     pub fn ack(&mut self, writer: Writer, writers: &Writers<'_>) -> Result<(), Refused> {
+        // Rule 3: this waits up to the deadline for a queue's thread, so the UI thread never calls it.
+        debug_assert!(
+            !recto_platform::thread::is_main_thread(),
+            "a removal's quiesce waits up to its deadline: never on the UI thread"
+        );
         let until = *self.until.get_or_insert_with(|| Instant::now() + self.limit);
         match self.hold(writer, writers, until) {
             Ok(()) => {

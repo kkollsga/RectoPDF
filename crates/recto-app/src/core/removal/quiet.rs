@@ -67,7 +67,7 @@ pub(crate) fn writers<'a>(host: &'a SessionHost<recto_agent::DrawableLoader>, st
     }
 }
 
-/// One quiesce step of a walk: acknowledges it, notes it for `qa removal-state`, and maps a refusal to the words a person and an agent are both told.
+/// One quiesce step of a walk. **Blocks up to the walk's one deadline** (3 s) for a queue's thread, so it runs on the removal command's own thread, **never the UI thread** (`Quieting::ack` asserts it), and holds no session lock. Acknowledges it, notes it for `qa removal-state`, and maps a refusal to the words a person and an agent are both told.
 // As `renders`: 4d's carrier calls it.
 #[allow(dead_code)]
 pub(crate) fn ack(removal: &Removal, quieting: &mut Quieting, writer: Writer, writers: &Writers<'_>) -> Result<(), AgentError> {
@@ -97,6 +97,9 @@ const WRITERS: [Writer; 7] = [
     Writer::Renders,
     Writer::ClipboardOffers,
 ];
+
+// The acknowledged set is one byte, a bit for each writer by `Writer as u8`.
+const _: () = assert!(WRITERS.len() <= 8);
 
 /// What `qa removal-state` says of a removal's quiesce: two bytes, no lock, no thread.
 #[derive(Default)]

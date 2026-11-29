@@ -376,46 +376,43 @@ fn another_process_shares(paths: &StatePaths) -> std::fs::File {
     file
 }
 
-/// Failure: each queue's hold gets its own `now + 3 s`, so a refusal comes seconds late, or a second wait is added after the first has run out. With the limit zero: idle queues are
-/// held at once (a quiet queue needs no wait), and a job that ignores its stop is refused at once, under a named hang guard.
+/// Failure: each ack sets the deadline again (`now + limit`), so a walk's later queues get a fresh 3 s each and a refusal that the owner's one deadline should make comes
+/// seconds late, or never. The deadline is set once, at the first ack, and every later hold waits only until it. The test has the deadline pass (it sets `until` to now, the
+/// way three seconds going by would) and then asks for a generator whose job ignores its stop: it must be refused at once, not after the limit, which is 60 s here; and `until`
+/// is the same value after the later acks as it was set to. No clock is read against a speed: the bound (30 s) is half the limit the seed would wait out.
 #[test]
 fn the_deadline_is_one_and_set_at_the_first_step() {
     let world = World::new();
-    let writers = world.writers();
-    let mut quieting = world.quieting(Duration::ZERO);
-    let started = Instant::now();
-    for writer in [
-        Writer::Journals,
-        Writer::SleepFiles,
-        Writer::IndexJobs,
-        Writer::HeadingJobs,
-        Writer::AgentExports,
-    ] {
-        quieting.ack(writer, &writers).unwrap_or_else(|r| panic!("{r:?}"));
-    }
-    drop(quieting);
-
     let gate = Arc::new(Gate::default());
-    let generator = Generator::with_runners(&world.paths.generated, Box::new(NoContents), Box::new(ParkedBlocks(Arc::clone(&gate))));
+    let busy = Generator::with_runners(&world.paths.generated, Box::new(NoContents), Box::new(ParkedBlocks(Arc::clone(&gate))));
     let ask = BlocksAsk {
         path: "/nowhere/3.pdf".into(),
         key: key(3),
         corpus_root: "/nowhere".into(),
         grant: recto_index::seal::grant_for(&recto_platform::find_key::FindKey::for_tests(1), key(3)).unwrap(),
     };
-    generator.want_job(crate::generating::By::Agent, crate::generating::Job::Blocks(ask));
+    busy.want_job(crate::generating::By::Agent, crate::generating::Job::Blocks(ask));
     wait_for(|| gate.entered.load(Ordering::SeqCst), "the blocks job never started");
     let writers = Writers {
-        generator: Some(&generator),
+        generator: Some(&busy),
         ..world.writers()
     };
-    let mut quieting = world.quieting(Duration::ZERO);
+    let mut quieting = world.quieting(Duration::from_secs(60));
+    assert!(quieting.until.is_none(), "set before the first ack");
     quieting.ack(Writer::Journals, &writers).unwrap();
+    assert!(quieting.until.is_some(), "the first ack sets the deadline");
+    // The deadline passes.
+    let passed = Instant::now();
+    quieting.until = Some(passed);
+    quieting.ack(Writer::SleepFiles, &writers).unwrap();
+    quieting.ack(Writer::IndexJobs, &writers).unwrap();
+    let began = Instant::now();
     let refused = quieting.ack(Writer::HeadingJobs, &writers).unwrap_err();
     assert!(matches!(refused.why, Why::StillRunning { building: true, .. }), "{refused:?}");
-    gate.let_through();
     assert!(
-        started.elapsed() < Duration::from_secs(2),
-        "a hold waited out a deadline of its own instead of the one deadline"
+        began.elapsed() < Duration::from_secs(30),
+        "a hold waited for a deadline of its own, not the walk's one"
     );
+    assert_eq!(quieting.until, Some(passed), "a later ack set the deadline again");
+    gate.let_through();
 }

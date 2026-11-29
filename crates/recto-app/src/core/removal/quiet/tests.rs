@@ -44,7 +44,9 @@ fn removal_state(inner: &crate::core::Inner) -> serde_json::Value {
 #[test]
 fn a_quiesce_in_the_app_is_seen_in_qa_state_and_let_go() {
     use recto_control::removal_store::leftovers::leases::{Leases, Outside};
-    use recto_control::removal_store::quiesce::{OTHER_PROGRAM, QUIESCE_LIMIT, Quieting};
+    use recto_control::removal_store::quiesce::{OTHER_PROGRAM, Quieting};
+    /// A limit no loaded machine reaches: a build that opening the document started is stopped and waited for, however slow the helper is.
+    const GENEROUS: std::time::Duration = std::time::Duration::from_secs(60);
     use recto_core::removal::Writer;
 
     let disk = Disk::new();
@@ -77,7 +79,7 @@ fn a_quiesce_in_the_app_is_seen_in_qa_state_and_let_go() {
     ];
     assert_eq!(removal_state(&inner)["quiet"], serde_json::json!({ "acked": [], "stopped": null }), "at rest");
 
-    let mut quieting = Quieting::new(Leases::take(&root, ready).expect("leases"), QUIESCE_LIMIT);
+    let mut quieting = Quieting::new(Leases::take(&root, ready).expect("leases"), GENEROUS);
     for writer in all {
         ack(removal, &mut quieting, writer, &writers).unwrap_or_else(|e| panic!("{writer:?}: {}", e.message));
     }
@@ -92,7 +94,7 @@ fn a_quiesce_in_the_app_is_seen_in_qa_state_and_let_go() {
     // Another program uses the caches: a second descriptor holds the lock shared.
     let other = recto_platform::local::open_private_for_writing(&root.join("run").join("caches.lock"), true).unwrap();
     other.try_lock_shared().unwrap();
-    let mut quieting = Quieting::new(Leases::take(&root, ready).expect("leases"), QUIESCE_LIMIT);
+    let mut quieting = Quieting::new(Leases::take(&root, ready).expect("leases"), GENEROUS);
     let mut stopped = None;
     for writer in all {
         if let Err(error) = ack(removal, &mut quieting, writer, &writers) {
@@ -110,4 +112,22 @@ fn a_quiesce_in_the_app_is_seen_in_qa_state_and_let_go() {
     assert_eq!(lease(), "shared");
     release(removal, quieting);
     other.unlock().unwrap();
+}
+
+/// Failure: a writer the plan asks for has no name here (or a bit past the byte), so `qa removal-state` can't show that a removal holds it, and `acked` silently drops
+/// it. `Writer::ALL` is `recto-core`'s and private, so the plan's own quiesce steps are the list: they are `WRITERS`, in order.
+#[test]
+fn every_writer_the_plan_asks_for_is_named_in_plan_order() {
+    use recto_control::removal_store::barrier::fixture::rig;
+    use recto_core::removal::Effect;
+    let planned: Vec<Writer> = rig()
+        .plan
+        .steps()
+        .iter()
+        .filter_map(|step| match step.effect() {
+            Effect::Quiesce(writer) => Some(writer),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(planned, WRITERS.to_vec());
 }
