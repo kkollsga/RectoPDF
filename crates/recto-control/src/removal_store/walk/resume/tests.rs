@@ -79,13 +79,29 @@ fn standing_decides_by_identity_and_never_by_path_or_size() {
     });
     for mode in [TargetMode::Save, TargetMode::SaveAs] {
         // The install is acknowledged: the target must be the candidate.
-        assert_eq!(stand(mode, true, candidate(), Seen::Missing), installed, "{mode:?}: acknowledged, and the candidate is the target");
-        assert_eq!(stand(mode, true, source(), Seen::Missing), Standing::Uncertain(Uncertain::TargetNotCandidate), "{mode:?}: acknowledged, the source is there");
-        assert_eq!(stand(mode, true, Seen::Missing, Seen::Missing), Standing::Uncertain(Uncertain::TargetNotCandidate), "{mode:?}: acknowledged, nothing is there");
+        assert_eq!(
+            stand(mode, true, candidate(), Seen::Missing),
+            installed,
+            "{mode:?}: acknowledged, and the candidate is the target"
+        );
+        assert_eq!(
+            stand(mode, true, source(), Seen::Missing),
+            Standing::Uncertain(Uncertain::TargetNotCandidate),
+            "{mode:?}: acknowledged, the source is there"
+        );
+        assert_eq!(
+            stand(mode, true, Seen::Missing, Seen::Missing),
+            Standing::Uncertain(Uncertain::TargetNotCandidate),
+            "{mode:?}: acknowledged, nothing is there"
+        );
         // Not acknowledged, and the rename landed before its slot: the same as installed.
         assert_eq!(stand(mode, false, candidate(), Seen::Missing), installed, "{mode:?}: the rename landed");
         // Not acknowledged and the candidate is gone, or is another file.
-        assert_eq!(stand(mode, false, source(), Seen::Missing), Standing::Uncertain(Uncertain::CandidateGone), "{mode:?}");
+        assert_eq!(
+            stand(mode, false, source(), Seen::Missing),
+            Standing::Uncertain(Uncertain::CandidateGone),
+            "{mode:?}"
+        );
         assert_eq!(
             stand(mode, false, source(), file(version(8), SHA)),
             Standing::Uncertain(Uncertain::CandidateGone),
@@ -93,18 +109,37 @@ fn standing_decides_by_identity_and_never_by_path_or_size() {
         );
         // The candidate's version with another SHA is not the candidate, wherever it is.
         let other_sha = file(version(6), [9; 32]);
-        assert_eq!(stand(mode, false, source(), other_sha), Standing::Uncertain(Uncertain::CandidateGone), "{mode:?}: the SHA decides");
-        assert_ne!(stand(mode, false, other_sha, candidate()), installed, "{mode:?}: a target with the candidate's version and another SHA is not the candidate");
+        assert_eq!(
+            stand(mode, false, source(), other_sha),
+            Standing::Uncertain(Uncertain::CandidateGone),
+            "{mode:?}: the SHA decides"
+        );
+        assert_ne!(
+            stand(mode, false, other_sha, candidate()),
+            installed,
+            "{mode:?}: a target with the candidate's version and another SHA is not the candidate"
+        );
         // Anything unreadable is uncertain, at either path.
-        for (target, candidate_at) in [(Seen::Unreadable, candidate()), (source(), Seen::Unreadable), (Seen::Unreadable, Seen::Unreadable)] {
+        for (target, candidate_at) in [
+            (Seen::Unreadable, candidate()),
+            (source(), Seen::Unreadable),
+            (Seen::Unreadable, Seen::Unreadable),
+        ] {
             for acked in [false, true] {
-                assert_eq!(stand(mode, acked, target, candidate_at), Standing::Uncertain(Uncertain::Unreadable), "{mode:?} {acked}");
+                assert_eq!(
+                    stand(mode, acked, target, candidate_at),
+                    Standing::Uncertain(Uncertain::Unreadable),
+                    "{mode:?} {acked}"
+                );
             }
         }
     }
     // A Save goes on only when the target is the source.
     assert_eq!(stand(TargetMode::Save, false, source(), candidate()), Standing::GoOn);
-    assert_eq!(stand(TargetMode::Save, false, Seen::Missing, candidate()), Standing::Uncertain(Uncertain::SourceChanged));
+    assert_eq!(
+        stand(TargetMode::Save, false, Seen::Missing, candidate()),
+        Standing::Uncertain(Uncertain::SourceChanged)
+    );
     // The same size, time and path with another inode is another file.
     let same_size_other_inode = file(FileVersion { inode: 55, ..version(5) }, [1; 32]);
     assert_eq!(
@@ -114,7 +149,10 @@ fn standing_decides_by_identity_and_never_by_path_or_size() {
     );
     // The same inode on another volume is another file.
     let other_volume = file(FileVersion { volume: Some(B), ..version(5) }, [1; 32]);
-    assert_eq!(stand(TargetMode::Save, false, other_volume, candidate()), Standing::Uncertain(Uncertain::SourceChanged));
+    assert_eq!(
+        stand(TargetMode::Save, false, other_volume, candidate()),
+        Standing::Uncertain(Uncertain::SourceChanged)
+    );
     // A Save As onto a file that is there, or onto nothing, goes on: the install port checks what it replaces.
     assert_eq!(stand(TargetMode::SaveAs, false, Seen::Missing, candidate()), Standing::GoOn);
     assert_eq!(stand(TargetMode::SaveAs, false, source(), candidate()), Standing::GoOn);
@@ -126,14 +164,16 @@ fn standing_decides_by_identity_and_never_by_path_or_size() {
 #[test]
 fn volumes_are_found_by_uuid_once() {
     let vol = |dev, uuid| Volume { dev, uuid: Some(uuid) };
-    assert_eq!(volumes_by_uuid(&[A, B], Some(&[(20, B), (10, A), (30, [0xC; 16])])), Some(vec![vol(10, A), vol(20, B)]), "in roots' order");
+    assert_eq!(
+        volumes_by_uuid(&[A, B], Some(&[(20, B), (10, A), (30, [0xC; 16])])),
+        Some(vec![vol(10, A), vol(20, B)]),
+        "in roots' order"
+    );
     assert_eq!(volumes_by_uuid(&[], Some(&[])), Some(vec![]));
     assert_eq!(volumes_by_uuid(&[A], Some(&[(10, A), (20, A)])), None, "a UUID on two devices");
     assert_eq!(volumes_by_uuid(&[A, B], Some(&[(10, A)])), None, "a root that isn't mounted");
     assert_eq!(volumes_by_uuid(&[A], None), None, "a table that couldn't be read");
 }
-
-
 
 /// Reads what is at a path by `stat`, with the fake SHA `TestCandidate` gives its file (the SHA's logic is held by the pure `standing`).
 struct TestLook;
@@ -212,14 +252,20 @@ fn leg(pick: &dyn Fn(&Plan) -> u32, moment: Moment, expected: &BTreeSet<PathBuf>
                 Moment::Before,
                 Box::new(|| {
                     // `ReleaseLeases` is acknowledged in the record, so the resume holds what a walk that got there holds: the store's hold only, and no slot written.
-                    let Looked::Pending(recorded) = barrier::look(&root) else { panic!("no record") };
+                    let Looked::Pending(recorded) = barrier::look(&root) else {
+                        panic!("no record")
+                    };
                     assert_eq!(recorded.acked(), retire, "{what}: the early release wrote a slot");
                     assert_eq!(
                         Leases::take(&root, READY).map(drop),
                         Err(Busy::RemovalPending),
                         "{what}: the leases are free (only the record stops them)"
                     );
-                    assert_eq!(store.write_record(&record(3), &Default::default(), false).unwrap_err().code, "removal_pending", "{what}: the store stays held");
+                    assert_eq!(
+                        store.write_record(&record(3), &Default::default(), false).unwrap_err().code,
+                        "removal_pending",
+                        "{what}: the store stays held"
+                    );
                     released_at_retire.set(true);
                 }),
             )
@@ -239,7 +285,10 @@ fn leg(pick: &dyn Fn(&Plan) -> u32, moment: Moment, expected: &BTreeSet<PathBuf>
     fx.world.assert_everything_is_let_go(&what);
     let writers = fx.world.writers();
     let again = resume(&at, READY, &writers, &mut TestLook, &mut install, &mut session, &mut Hooks::default());
-    assert!(matches!(again.as_ref().map_err(|stop| &**stop), Err(ResumeStop::Nothing)), "{what}: a second resume");
+    assert!(
+        matches!(again.as_ref().map_err(|stop| &**stop), Err(ResumeStop::Nothing)),
+        "{what}: a second resume"
+    );
 }
 
 /// Failure: a resume after a kill ends differently from a whole walk: holds not taken again (a purge refused, or `publish` past its assert), an install done
@@ -316,11 +365,29 @@ fn assert_nothing_done(fx: &Fx, acked: u32, before: &[std::collections::BTreeMap
     assert_eq!(acked_on_disk(fx), acked, "{what}: the record's slots");
     assert_eq!(&fx.tree(), before, "{what}: the state changed");
     assert_eq!(fx.world.lease.report(), "gated", "{what}: the lease");
-    assert_eq!(Leases::take(fx.root(), READY).map(drop), Err(Busy::RemovalPending), "{what}: a lease is still held");
+    assert_eq!(
+        Leases::take(fx.root(), READY).map(drop),
+        Err(Busy::RemovalPending),
+        "{what}: a lease is still held"
+    );
     let soon = Instant::now() + Duration::from_secs(10);
-    drop(fx.world.indexer.hold_for_removal(soon).unwrap_or_else(|e| panic!("{what}: the indexer stayed held: {e:?}")));
-    drop(fx.world.generator.hold_for_removal(soon).unwrap_or_else(|e| panic!("{what}: the generator stayed held: {e:?}")));
-    assert_eq!(fx.world.store.write_record(&record(3), &Default::default(), false).unwrap_err().code, "removal_pending", "{what}");
+    drop(
+        fx.world
+            .indexer
+            .hold_for_removal(soon)
+            .unwrap_or_else(|e| panic!("{what}: the indexer stayed held: {e:?}")),
+    );
+    drop(
+        fx.world
+            .generator
+            .hold_for_removal(soon)
+            .unwrap_or_else(|e| panic!("{what}: the generator stayed held: {e:?}")),
+    );
+    assert_eq!(
+        fx.world.store.write_record(&record(3), &Default::default(), false).unwrap_err().code,
+        "removal_pending",
+        "{what}"
+    );
     drop(reopened(fx.root()));
 }
 
@@ -359,7 +426,17 @@ fn a_save_as_resume_before_verify_retired_refuses_for_want_of_the_source() {
         let looked = look(&ask).unwrap_or_else(|e| panic!("{e:?}"));
         let id = offer(&fx.confirmations, &ask, &looked, &mut || 9, Instant::now()).unwrap();
         let writers = fx.world.writers();
-        let begun = begin(&fx.confirmations, &ask, id, READY, &writers, &mut fx.candidate, Instant::now(), &mut Hooks::default()).unwrap_or_else(|e| panic!("{e:?}"));
+        let begun = begin(
+            &fx.confirmations,
+            &ask,
+            id,
+            READY,
+            &writers,
+            &mut fx.candidate,
+            Instant::now(),
+            &mut Hooks::default(),
+        )
+        .unwrap_or_else(|e| panic!("{e:?}"));
         let index = index_of(&begun.plan, Effect::VerifyRetired);
         let mut session = FakeSession::new(&fx.world.bumps);
         let mut hooks = Hooks {
@@ -407,9 +484,14 @@ fn a_kept_stuck_walk_is_resumed_in_its_own_process() {
     let stuck = stuck_of(go(&fx, walking, &mut install, &mut session, &mut hooks));
     let at = Where::of(&fx.world.paths, &fx.backups);
     let writers = fx.world.writers();
-    let finished = resume_stuck(stuck, &at, READY, &writers, &mut TestLook, &mut install, &mut session, &mut Hooks::default()).unwrap_or_else(|s| panic!("{s:?}"));
+    let finished =
+        resume_stuck(stuck, &at, READY, &writers, &mut TestLook, &mut install, &mut session, &mut Hooks::default()).unwrap_or_else(|s| panic!("{s:?}"));
     assert!(
-        !fx.backups.read_dir().unwrap().flatten().any(|e| e.file_name().to_string_lossy().ends_with(".pdf")),
+        !fx.backups
+            .read_dir()
+            .unwrap()
+            .flatten()
+            .any(|e| e.file_name().to_string_lossy().ends_with(".pdf")),
         "the backup is gone"
     );
     assert_eq!(fx.world.lease.report(), "shared");
@@ -431,8 +513,13 @@ fn a_kept_stuck_walk_is_resumed_in_its_own_process() {
     assert_eq!(fx.world.lease.report(), "gated", "the lease has not looked again");
     let at = Where::of(&fx.world.paths, &fx.backups);
     let writers = fx.world.writers();
-    let finished = resume_stuck(stuck, &at, READY, &writers, &mut TestLook, &mut install, &mut session, &mut Hooks::default()).unwrap_or_else(|s| panic!("{s:?}"));
-    assert_eq!(fx.world.lease.report(), "shared", "the caches' lease looked at the gate again, with the record gone");
+    let finished =
+        resume_stuck(stuck, &at, READY, &writers, &mut TestLook, &mut install, &mut session, &mut Hooks::default()).unwrap_or_else(|s| panic!("{s:?}"));
+    assert_eq!(
+        fx.world.lease.report(),
+        "shared",
+        "the caches' lease looked at the gate again, with the record gone"
+    );
     drop((finished.store_hold, writers, session));
     fx.world.assert_everything_is_let_go("a failed retirement resumed");
 }

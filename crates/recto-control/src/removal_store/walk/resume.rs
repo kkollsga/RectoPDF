@@ -37,7 +37,11 @@ use std::sync::Arc;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Seen {
     Missing,
-    File { stamp: FileStamp, volume: Option<[u8; 16]>, sha: [u8; 32] },
+    File {
+        stamp: FileStamp,
+        volume: Option<[u8; 16]>,
+        sha: [u8; 32],
+    },
     Unreadable,
 }
 
@@ -89,7 +93,9 @@ pub fn standing(mode: TargetMode, installed: bool, target: Seen, candidate: Seen
         return Standing::Uncertain(Uncertain::Unreadable);
     }
     if is_candidate(&target, facts) {
-        let Seen::File { stamp, .. } = target else { unreachable!("a candidate is a file") };
+        let Seen::File { stamp, .. } = target else {
+            unreachable!("a candidate is a file")
+        };
         return Standing::Installed(Installed { stamp, replaced: None });
     }
     if installed {
@@ -198,7 +204,16 @@ pub fn resume(
         Err(withheld) => return Err(Box::new(ResumeStop::NotOurs(withheld))),
     };
     let held = reopen(at.state_root, &recorded)?;
-    Resuming { at, outside, writers, look, install, session, watch }.go_on(&recorded, held, None)
+    Resuming {
+        at,
+        outside,
+        writers,
+        look,
+        install,
+        session,
+        watch,
+    }
+    .go_on(&recorded, held, None)
 }
 
 /// The same, for a [`Stuck`] this process kept: its holds are let go first and taken again; its `Held` is the record (or, after a failed `Held::retire`, the record
@@ -234,7 +249,15 @@ pub fn resume_stuck(
         // The queues' holds, the caches' lock and the leases: let go first, so they are taken again below (the store's gate and the lease's still read the record).
         (_, other) => drop(other),
     }
-    let mut resuming = Resuming { at, outside, writers, look, install, session, watch };
+    let mut resuming = Resuming {
+        at,
+        outside,
+        writers,
+        look,
+        install,
+        session,
+        watch,
+    };
     let found = gate::pending_of(at.state_root, digest);
     match (held, found) {
         (_, Err(withheld)) => Err(Box::new(ResumeStop::NotOurs(withheld))),
@@ -307,7 +330,12 @@ impl Resuming<'_> {
         };
         // By UUID and without snapshots, before the leases and the holds: a stalled disk must not hold every writer.
         let volumes = volumes_by_uuid(&facts.roots, mounts(&*self.watch).as_deref()).ok_or_else(|| stop(ResumeStop::Volumes))?;
-        let installed = self.classify(&facts, mode, position(Effect::InstallTarget).is_some_and(|at| at < acked), kept.and_then(|kept| kept.installed))?;
+        let installed = self.classify(
+            &facts,
+            mode,
+            position(Effect::InstallTarget).is_some_and(|at| at < acked),
+            kept.and_then(|kept| kept.installed),
+        )?;
 
         let leases = Leases::take_resuming(self.at.state_root, self.outside, &held).map_err(|busy| stop(ResumeStop::Busy(busy)))?;
         // The record store's hold, beside the record: the walk's own, then acknowledged by the `Quiesce(Journals)` step below.
