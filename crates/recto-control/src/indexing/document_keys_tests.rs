@@ -76,15 +76,22 @@ impl World {
 
     fn built(&self, indexer: &Indexer, path: &Path, key: CorpusKey) {
         indexer.ask(IndexJob { path: path.to_path_buf(), key });
-        let deadline = Instant::now() + Duration::from_secs(20);
-        while indexer.0.lock().working && Instant::now() < deadline {
-            std::thread::yield_now();
-        }
+        idle(indexer);
         assert_eq!(indexer.job(key), JobState::Idle, "the build didn't end");
     }
 
     fn owner(&self, key: CorpusKey) -> Option<Owner> {
         CorpusSeal::owner(&std::fs::read(corpus::CorpusPaths::new(&self.root, key).app.join("seal.bin")).ok()?)
+    }
+}
+
+/// Waits for the indexer's thread to have ended, on the condition it is told on: no spin, and a hang is a failure in 20 s.
+fn idle(indexer: &Indexer) {
+    let mut inner = indexer.0.lock();
+    while inner.working {
+        let (woken, timed_out) = indexer.0.ended.wait_timeout(inner, Duration::from_secs(20)).unwrap();
+        inner = woken;
+        assert!(!timed_out.timed_out(), "the indexer's thread never ended");
     }
 }
 
@@ -258,10 +265,7 @@ fn a_refused_build_leaves_no_key_behind() {
     let indexer = world.indexer_running(Box::new(Refuses));
     let (path, key) = world.file("one", "locked.pdf", "a password protected document");
     indexer.ask(IndexJob { path: path.clone(), key });
-    let deadline = Instant::now() + Duration::from_secs(20);
-    while indexer.0.lock().working && Instant::now() < deadline {
-        std::thread::yield_now();
-    }
+    idle(&indexer);
     let wrap = indexer.find_key().unwrap();
     assert!(DocKeys::beside(&world.root).key_of(&wrap, &path).is_none(), "a refused document kept its key");
 }
@@ -285,4 +289,57 @@ fn the_helper_is_never_handed_a_key_with_no_document() {
     );
     assert_eq!(report["code"], "no_find_key", "{report}");
     assert!(kept.is_none());
+}
+
+fn input_output_error(_: &Path, _: u64) -> std::io::Result<Option<Vec<u8>>> {
+    Err(std::io::Error::other("a drive that failed to read"))
+}
+
+/// Failure (review round 2, F1): the first build's sweep, with a key file it couldn't look at (a failing drive), reads that as no keys held and removes every corpus there is, though each is still sealed under a key the file holds. A look that failed holds everything, and what the sweep removes is only what a look that worked says no key holds.
+#[test]
+fn a_sweep_that_cant_look_at_the_keys_removes_nothing() {
+    let world = World::new();
+    let first = world.indexer();
+    let (one, one_key) = world.file("one", "a.pdf", "kept");
+    world.built(&first, &one, one_key);
+    let failing = Indexer::with_keys(
+        &world.root,
+        Box::new(BuildsHere),
+        BuildLimits::default(),
+        Plan::StateFile(world.temp.join("find.key")),
+        crate::caches_lease::CachesLease::assumed_for_tests(),
+        DocKeys::beside(&world.root).with_reader(input_output_error),
+    );
+    let (two, two_key) = world.file("two", "b.pdf", "a new one");
+    // Its key can't be made either, so this build fails: what matters is that the sweep before it took nothing.
+    failing.ask(IndexJob { path: two, key: two_key });
+    idle(&failing);
+    assert!(
+        world.root.join(one_key.hex()).is_dir(),
+        "a sweep that couldn't read the key file removed a corpus"
+    );
+}
+
+/// Failure (review round 2, S2): a read of an old key (Find's, on its own thread) writes the file, or the key is never said used again so it expires 90 days after it was made. The read answers at once with the key and leaves a note; the indexer's thread, at its next turn, says it used today.
+#[test]
+fn an_old_key_a_search_reads_is_said_used_again_by_the_indexer() {
+    let world = World::new();
+    let indexer = world.indexer();
+    let (path, key) = world.file("one", "a.pdf", "a document read every month");
+    world.built(&indexer, &path, key);
+    let wrap = indexer.find_key().unwrap();
+    let doc = crate::doc_keys::doc_of(&path).unwrap();
+    let today = crate::doc_keys::today();
+    // The key file as an older session left it.
+    let old = DocKeys::beside(&world.root);
+    old.forget(&wrap, &doc).unwrap();
+    old.make(&wrap, &doc, today - 40, |_, _| ()).unwrap();
+    assert_eq!(old.key_and_age_of(&wrap, &path).map(|(_, made)| made), Some(today - 40));
+    assert!(matches!(Indexing::document_key(&indexer, &path), DocKeyUse::Key(_)), "the key is read at once");
+    idle(&indexer);
+    assert_eq!(
+        DocKeys::beside(&world.root).key_and_age_of(&wrap, &path).map(|(_, made)| made),
+        Some(today),
+        "the indexer never said the key used again"
+    );
 }

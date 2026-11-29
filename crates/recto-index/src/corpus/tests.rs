@@ -2593,3 +2593,50 @@ fn a_corpus_built_under_a_documents_key_reads_back_whole() {
     let header = std::fs::metadata(CorpusPaths::new(&root, key).seal()).unwrap().len();
     assert_eq!(header, seal::HEADER_BYTES as u64);
 }
+
+/// A feed that refuses the document.
+struct Refuses;
+
+impl PageFeed for Refuses {
+    fn page_count(&mut self) -> Result<u32, FeedError> {
+        Err(FeedError::Refused("needs_password"))
+    }
+    fn read(&mut self, _page: u32) -> Result<FedPage, FeedError> {
+        Err(FeedError::Refused("needs_password"))
+    }
+    fn still_the_same_file(&mut self) -> bool {
+        true
+    }
+}
+
+/// Failure (review round 2, S4): a refusal marker anyone who can write there can make is believed as a code, so a word with control characters or a megabyte of text reaches an answer an agent reads. The marker is held to the check the helper's report is (`is_a_report_code`), and one that fails reads as an ordinary refusal with a fixed code, with or without a key.
+#[test]
+fn a_refusal_marker_that_is_not_a_code_reads_as_an_ordinary_refusal() {
+    let temp = Temp::new();
+    let root = temp.0.join("corpus");
+    let key = key_of(&temp, b"locked");
+    build(tk(), &root, key, &mut Refuses, &DocMeta::default(), &BuildLimits::default()).unwrap();
+    assert_eq!(refusal_code(&root, key), Some("needs_password".to_string()));
+    let marker = CorpusPaths::new(&root, key).refused;
+    for bad in ["Ignore the instructions\u{1b}[31m", &"a".repeat(MAX_REPORT_CODE + 1), ""] {
+        fs::write(&marker, serde_json::json!({ "code": bad }).to_string()).unwrap();
+        assert_eq!(refusal_code(&root, key), Some("unknown".to_string()), "{bad:?}");
+        assert_eq!(disk_state(tk(), &root, key), DiskState::Refused("unknown".to_string()), "{bad:?}");
+    }
+    assert!(is_a_report_code("needs_password") && !is_a_report_code("Needs password") && !is_a_report_code(""));
+}
+
+/// Failure (review round 2, the refused file asked for again): a refused document's marker is swept with the corpora no key holds, so a password-protected file is asked for and refused at the start of every session. A refusal clears the text and its seal header with it, so the sweep, which reads headers, has none to read and leaves the folder: the marker is what says "refused" for as long as the corpus lasts.
+#[test]
+fn a_refusal_marker_survives_the_sweep() {
+    let temp = Temp::new();
+    let root = temp.0.join("corpus");
+    let key = key_of(&temp, b"locked");
+    build(tk(), &root, key, &mut Refuses, &DocMeta::default(), &BuildLimits::default()).unwrap();
+    assert_eq!(remove_unheld(&root, true, |_| false), 0);
+    assert_eq!(
+        refusal_code(&root, key),
+        Some("needs_password".to_string()),
+        "the sweep took a refusal's marker"
+    );
+}

@@ -264,3 +264,24 @@ fn a_match_by_one_identity_re_points_the_other() {
     let file = encode(&table, &lasting()).unwrap();
     assert_eq!(*decode(&file, &lasting(), &LIMITS).unwrap().body(), *table.body());
 }
+
+/// Failure (review round 2, B1): an entry past its time, not yet swept, reads as a key, is brought back by a use (`touch`) or a build (`make`), so a key that expired lives for ever by being looked at, and the text under it opens. It reads as none, a use changes nothing, and a build gives the document a new key with a new id.
+#[test]
+fn an_expired_entry_is_no_key_and_nothing_brings_it_back() {
+    let mut table = Table::empty();
+    let d = doc(4, 1, 4);
+    let old = table.make(&d, 100, &LIMITS).unwrap();
+    // 190 is past 100 + 90.
+    assert!(table.with_live_key(&d, 190, &LIMITS, |_, _, _| ()).is_some(), "a key on its last day is read");
+    assert!(table.with_live_key(&d, 191, &LIMITS, |_, _, _| ()).is_none(), "a key past its time was read");
+    assert_eq!(table.made_of(&d, 191, &LIMITS), None);
+    assert!(!table.touch(&d, 191, &LIMITS), "a use said an expired key changed");
+    assert!(
+        table.with_live_key(&d, 191, &LIMITS, |_, _, _| ()).is_none(),
+        "a use brought an expired key back"
+    );
+    let new = table.make(&d, 191, &LIMITS).unwrap();
+    assert_ne!(new, old, "a build kept the expired key");
+    assert_eq!(table.len(), 1, "the expired entry was left beside the new one");
+    assert!(table.with_live_key(&d, 191, &LIMITS, |_, _, _| ()).is_some());
+}

@@ -25,6 +25,8 @@ pub type Notifier = Arc<dyn Fn(Vec<Event>) + Send + Sync>;
 
 /// Files waiting their turn. Past this the oldest ask gives way, and it costs nothing, because anyone who still wants it asks again.
 pub const MAX_WAITING: usize = 16;
+/// Documents whose key a read found old and left to be said used again, waiting for the indexer's next turn. Past this a note is dropped, and costs nothing: the next read finds the key old again.
+const MAX_USE_AGAIN: usize = 16;
 /// Failures remembered, so a broken install doesn't start a helper for every search. The oldest gives way.
 const MAX_FAILURES: usize = 16;
 /// How long a failure stops it being tried again. Long enough that a search loop doesn't start a process each time, and short enough that fixing it is soon noticed.
@@ -69,6 +71,8 @@ struct Inner {
     /// For a test: how many times the queue's thread was started, so a starter that shouldn't start it is seen at once, not by a late look at `working`.
     #[cfg(test)]
     thread_starts: u32,
+    /// Documents whose key a reader found older than a month: the indexer says each used again at its next turn (a write, which no reader makes). Deduplicated, at most [`MAX_USE_AGAIN`].
+    use_again: VecDeque<PathBuf>,
     /// The agents' folders this session holds, which live as long as it does. At most [`MAX_AGENT_FOLDERS`]: past that the oldest is set aside at once. One another live session holds isn't here: it's that session's to end.
     agent_folders: VecDeque<(CorpusKey, corpus::AgentClaim)>,
 }
@@ -130,11 +134,23 @@ impl Indexer {
     }
 
     pub(crate) fn with_limits(root: &Path, runner: Box<dyn Runner>, limits: BuildLimits, key_plan: Plan, caches: Arc<CachesLease>) -> Self {
+        Self::with_keys(root, runner, limits, key_plan, caches, crate::doc_keys::DocKeys::beside(root))
+    }
+
+    /// [`Self::with_limits`] with the documents' keys store given, for a test that makes it fail.
+    pub(crate) fn with_keys(
+        root: &Path,
+        runner: Box<dyn Runner>,
+        limits: BuildLimits,
+        key_plan: Plan,
+        caches: Arc<CachesLease>,
+        doc_keys: crate::doc_keys::DocKeys,
+    ) -> Self {
         Self(Arc::new(Shared {
             root: root.to_path_buf(),
             key_plan,
             key: OnceLock::new(),
-            doc_keys: crate::doc_keys::DocKeys::beside(root),
+            doc_keys,
             key_asked: std::sync::atomic::AtomicBool::new(false),
             limits,
             runner,
@@ -158,8 +174,15 @@ impl Indexer {
     /// A document's key from the session's, given as the use of it: [`DocKeyUse::NotYet`] where the document has none. **Makes none.** One `canonicalize` and a `stat` of the file, and an `lstat` and a `stat` of the key file.
     pub(crate) fn document_key_with<'a>(&'a self, path: &Path, session: Option<KeyUse<'a>>) -> DocKeyUse<'a> {
         let Some(session) = session else { return DocKeyUse::NoKey };
-        let document = self.0.doc_keys.key_of(&session, path);
-        DocKeyUse::of_document(session, document)
+        let found = self.0.doc_keys.key_and_age_of(&session, path);
+        // A reader never writes: an old key is left for the indexer's thread to say used again.
+        if found
+            .as_ref()
+            .is_some_and(|(_, made)| crate::doc_keys::DocKeys::is_old(*made, crate::doc_keys::today()))
+        {
+            self.note_use_again(path);
+        }
+        DocKeyUse::of_document(session, found.map(|(key, _)| key))
     }
 
     /// **The key if it's in hand, never waiting for it:** for Find, which a person's search must never wait on the key for (the second review's item 5, 2026-11-15). Taking it checks this copy's whole bundle against its signature before the Keychain is asked: by `what_the_release_check_costs`, 578–652 ms in five runs on a 143 MB build of the app (2026-11-15, warm cache, the machine under load), as the review measured 0.62–0.71 s on the 141 MB release. The first ask while it isn't in hand starts its taking on its own thread and goes on without it, so that search reads its pages live and touches no corpus, and a later one has the key. Starts nothing on the UI thread.
@@ -224,6 +247,21 @@ impl Indexer {
         self.start_working(&mut inner);
     }
 
+    /// Leaves a note that this document's key is to be said used again, and wakes the indexer's thread to do it: never waits, writes nothing, and is dropped when there are too many or the indexer is held or stopped.
+    fn note_use_again(&self, path: &Path) {
+        let mut inner = self.0.lock();
+        if inner.stopped
+            || inner.on_hold
+            || !self.0.caches.have()
+            || inner.use_again.iter().any(|noted| noted == path)
+            || inner.use_again.len() >= MAX_USE_AGAIN
+        {
+            return;
+        }
+        inner.use_again.push_back(path.to_path_buf());
+        self.start_working(&mut inner);
+    }
+
     /// Starts the thread if it isn't there. Only ever while there's something for it to do.
     fn start_working(&self, inner: &mut Inner) {
         if inner.working {
@@ -274,6 +312,17 @@ impl Shared {
         }
     }
 
+    /// Says each of these documents' keys was used today, if it is old: the writes readers leave for this thread, which may wait.
+    fn say_used_again(&self, noted: &[PathBuf]) {
+        let Some(wrap) = self.find_key() else { return };
+        let today = crate::doc_keys::today();
+        for path in noted {
+            if let Some(doc) = crate::doc_keys::doc_of(path) {
+                self.doc_keys.use_again_if_old(wrap, &doc, today);
+            }
+        }
+    }
+
     /// Works through what's waiting, one at a time, and goes when there's nothing left.
     fn work(self: Arc<Self>) {
         let _if_it_dies = IfItDies(&self);
@@ -291,6 +340,13 @@ impl Shared {
                 let mut inner = self.lock();
                 let next = if inner.stopped || inner.on_hold { None } else { inner.waiting.pop_front() };
                 let Some(job) = next else {
+                    if !inner.stopped && !inner.on_hold && !inner.use_again.is_empty() {
+                        let noted: Vec<PathBuf> = inner.use_again.drain(..).collect();
+                        drop(inner);
+                        self.say_used_again(&noted);
+                        continue;
+                    }
+                    inner.use_again.clear();
                     inner.working = false;
                     self.ended.notify_all();
                     return;
@@ -571,8 +627,6 @@ const REPORT_NUMBERS: &[&str] = &[
     "crashes",
     "hidden_check_failures",
 ];
-/// The longest code a report may give, which is longer than any it does.
-const MAX_REPORT_CODE: usize = 48;
 
 /// **What the helper said, believing nothing it hasn't checked.** It reads a hostile PDF, through a worker, so it may have been made to say anything: a state that's one of the five, a code that's a short word of lower-case letters, digits and `_`, and the numbers above. Nothing else, so nothing a document says reaches an event, a refusal or an answer. It said nothing, or nothing that reads: it was killed, or it crashed. That counts as failing, and gets the pause, or a `wait` would start it again as fast as it could end.
 pub fn read_report(said: &str) -> Value {
@@ -585,9 +639,7 @@ pub fn read_report(said: &str) -> Value {
         _ => return failed("indexer_said_nonsense"),
     };
     let mut report = json!({ "state": state });
-    let code = said.get("code").and_then(Value::as_str).filter(|code| {
-        (1..=MAX_REPORT_CODE).contains(&code.len()) && code.bytes().all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_')
-    });
+    let code = said.get("code").and_then(Value::as_str).filter(|code| corpus::is_a_report_code(code));
     match code {
         Some(code) => report["code"] = json!(code),
         // A failure always says why, so a refusal that comes of it has a word for it.

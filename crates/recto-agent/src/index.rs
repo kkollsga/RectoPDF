@@ -289,15 +289,18 @@ pub(crate) fn file_index(indexing: &dyn Indexing, path: &Path, want: bool) -> (O
     }
     let (find_key, disk) = match indexing.document_key(path) {
         DocKeyUse::NoKey => return (Some(key), FileIndex::Refused("no_find_key".to_string())),
-        // A refusal is no text and needs no key: a document refused (a password, a size) keeps no key, and is still said to be refused, and not asked for again.
-        DocKeyUse::NotYet(_) if corpus::refusal_code(indexing.root(), key).is_some() => {
-            return (Some(key), FileIndex::Refused(corpus::refusal_code(indexing.root(), key).unwrap_or_default()));
+        DocKeyUse::NotYet(source) => {
+            // A refusal is no text and needs no key: a document refused (a password, a size) keeps no key, and is still said to be refused, and not asked for again.
+            if let Some(code) = corpus::refusal_code(indexing.root(), key) {
+                return (Some(key), FileIndex::Refused(code));
+            }
+            // What a lasting key sealed while this run's is out of reach for now is left, as it is when it can't be opened: no build is asked for over it.
+            if !source.may_replace_lasting() && corpus::sealed_by_a_lasting_key(indexing.root(), key) {
+                return (Some(key), FileIndex::NotNow);
+            }
+            // No key yet means no corpus to read: it is asked for below, as a missing one is.
+            (None, DiskState::Nothing)
         }
-        // No key yet means no corpus to read: it is asked for below, as a missing one is. But what a lasting key sealed while this run's is out of reach for now is left, as it is when it can't be opened: no build is asked for over it.
-        DocKeyUse::NotYet(source) if !source.may_replace_lasting() && corpus::sealed_by_a_lasting_key(indexing.root(), key) => {
-            return (Some(key), FileIndex::NotNow);
-        }
-        DocKeyUse::NotYet(_) => (None, DiskState::Nothing),
         DocKeyUse::Key(find_key) => {
             let disk = corpus::disk_state(&find_key, indexing.root(), key);
             (Some(find_key), disk)

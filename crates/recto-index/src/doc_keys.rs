@@ -217,15 +217,26 @@ impl Table {
         })
     }
 
-    /// The day the document's key was made or last used, when it has one.
-    #[must_use]
-    pub fn made_of(&self, doc: &Doc) -> Option<u32> {
-        self.find(doc).map(|at| self.entries[at].made)
+    /// Where the document's entry is, **unless it is past its time** (`expired`): an entry that is waits for the sweep, and is no key until then. Nothing brings one back.
+    fn live(&self, doc: &Doc, today: u32, limits: &Limits) -> Option<usize> {
+        self.find(doc).filter(|at| !expired(&self.entries[*at], today, limits))
     }
 
-    /// Says the document's key was used `today`: `made` never goes back. Returns whether anything changed, which is when a write is due.
-    pub fn touch(&mut self, doc: &Doc, today: u32) -> bool {
-        let Some(at) = self.find(doc) else { return false };
+    /// [`Self::with_key`] for an entry that isn't past its time, with the day it was made or last used. An expired entry reads as none.
+    pub fn with_live_key<R>(&self, doc: &Doc, today: u32, limits: &Limits, use_it: impl FnOnce(KeyId, &[u8; 32], u32) -> R) -> Option<R> {
+        let entry = &self.entries[self.live(doc, today, limits)?];
+        Some(use_it(entry.id, &entry.key, entry.made))
+    }
+
+    /// The day the document's key was made or last used, when it has one that isn't past its time.
+    #[must_use]
+    pub fn made_of(&self, doc: &Doc, today: u32, limits: &Limits) -> Option<u32> {
+        self.live(doc, today, limits).map(|at| self.entries[at].made)
+    }
+
+    /// Says the document's key was used `today`: `made` never goes back, and a key past its time isn't brought back. Returns whether anything changed, which is when a write is due.
+    pub fn touch(&mut self, doc: &Doc, today: u32, limits: &Limits) -> bool {
+        let Some(at) = self.live(doc, today, limits) else { return false };
         let changed = self.entries[at].made < today;
         self.entries[at].made = self.entries[at].made.max(today);
         changed
@@ -239,6 +250,12 @@ impl Table {
     ///
     /// Only when the OS gives no randomness, or the limits allow no entry.
     pub fn make(&mut self, doc: &Doc, today: u32, limits: &Limits) -> std::io::Result<KeyId> {
+        if let Some(at) = self.find(doc)
+            && expired(&self.entries[at], today, limits)
+        {
+            // Past its time: it is not brought back, and its place goes to a new key.
+            self.rebuild(0, |index, _| index != at);
+        }
         if let Some(at) = self.find(doc) {
             let id = self.entries[at].id;
             // A build that seals under the key is a use of it.
