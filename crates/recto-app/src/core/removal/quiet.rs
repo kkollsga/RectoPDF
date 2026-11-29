@@ -6,6 +6,9 @@
 //! Neither waits on a worker, holds a lock past its call or starts a thread (`renders` makes one small list of the panes' page views, one `Vec`), so the plan's walk thread calls them holding no session lock
 //! (rule 3). Each is called again after the new version is installed (`PublishInvalidation`): a job or copy started between the two reads the old file
 //! and lands under the new order, and only a second bump refuses it. Both are idempotent and change nothing a person sees.
+//!
+//! **The carrier's `PublishInvalidation` is [`InTheApp::published`]** (`Step 4d-2 as built`): those same two bumps, and **it does change what a person sees**: every page view
+//! of the version that was written over, in every pane, drops its tiles, selection text and links and redraws from the new file in place. It waits on no worker either.
 
 use super::Removal;
 use crate::core::Tools;
@@ -15,6 +18,7 @@ use recto_control::host::SessionHost;
 use recto_control::record_store::RecordStore;
 use recto_control::removal_store::quiesce::{InApp, Quieting, Refused, Writers, name, words};
 use recto_core::removal::Writer;
+use recto_platform::FileStamp;
 use recto_reader::Engine;
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -51,6 +55,14 @@ impl InApp for InTheApp<'_> {
 
     fn offers(&self) -> bool {
         offers(self.tools)
+    }
+
+    /// The same two bumps again (one implementation: [`offers`] is the same ticket bump), and the views of `old` dropped in every pane (`Removal::publish`). The sum of
+    /// the views dropped. Each engine takes its own lock alone and `panes.engines` has let go of its own.
+    fn published(&self, old: Option<FileStamp>) -> u32 {
+        let dropped = self.panes.engines(self.engine).iter().map(|engine| engine.removal().publish(old)).sum();
+        offers(self.tools);
+        dropped
     }
 }
 

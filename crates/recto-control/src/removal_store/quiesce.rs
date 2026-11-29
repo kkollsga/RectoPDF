@@ -17,6 +17,10 @@
 //! the same one `recto index clear` uses: the indexer's helper by its stdin closing, and the generator's by its stop flag, which ends a walled helper that writes nothing. Past
 //! `until` nothing more is done: the hold lets go and the walk stops. There is no escalation and nothing here kills harder.
 //!
+//! **`PublishInvalidation`** is the carrier's third call on the app, [`Quieting::publish`], made after the new version is installed (`InstallTarget`, `CleanSession`,
+//! `VerifyFinal` and `MarkComplete` come first): the two bumps again, and the page views of the version that was written over dropped so they redraw from the new file
+//! (`Step 4d-2 as built`). It acknowledges nothing new and leaves the acknowledged set as it is.
+//!
 //! **Off the UI thread, holding no session lock.** [`Writers`] borrows no `Session`, and `ack` takes nothing of the session: the removal command's own thread calls it, as the clear's
 //! does. A hold taken under the session lock would stall to its deadline behind the session's blocking calls.
 //!
@@ -31,6 +35,7 @@ use crate::removal_store::CachesQuiet;
 use crate::removal_store::HistoryQuiet;
 use crate::removal_store::leftovers::leases::Leases;
 use recto_core::removal::Writer;
+use recto_platform::FileStamp;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -56,6 +61,13 @@ pub trait InApp {
     fn renders(&self) -> u32;
     /// Raises the snapshot tool's and the text copy's ticket, so an earlier offer is never put after it. Whether anything was in flight.
     fn offers(&self) -> bool;
+    /// **A removal's `PublishInvalidation`:** both bumps again, then every page view of the version `old` that was written over drops what the floor can't reach, so it
+    /// redraws from the new file in place. Returns how many views were dropped. Called holding no session lock, after the install.
+    ///
+    /// What `old` is, for the command slice: a Save: the source's stamp before the install (the plan's `Binding.version.source`); a Save As onto an existing file: that
+    /// file's stamp before the install; a Save As to a new file: `None`, since nothing was written over, so only the bumps run and a source kept on purpose keeps its pictures.
+    /// It is the whole `stat` (the device is not compared).
+    fn published(&self, old: Option<FileStamp>) -> u32;
 }
 
 /// What the walk's steps act on, borrowed for one call. It holds no `Session`: nothing here may be taken under the session's lock.
@@ -208,6 +220,16 @@ impl Quieting {
             }
         }
         Ok(())
+    }
+
+    /// The walk's `PublishInvalidation`: the app's second bumps and the drop of the old version's views ([`InApp::published`]). Acknowledges nothing and changes no hold.
+    /// Only after the `Renders` and `ClipboardOffers` steps (the walk's order, since a refusal clears the acknowledged set).
+    pub fn publish(&self, writers: &Writers<'_>, old: Option<FileStamp>) -> u32 {
+        debug_assert!(
+            self.acked & (1 << Writer::Renders as u8) != 0 && self.acked & (1 << Writer::ClipboardOffers as u8) != 0,
+            "PublishInvalidation comes after the quiesce's two bumps"
+        );
+        writers.app.published(old)
     }
 
     /// Lets every hold go but the leases, in the drop order.
