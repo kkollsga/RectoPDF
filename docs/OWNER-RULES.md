@@ -7,12 +7,17 @@ The owner's product rules and one-off decisions, in their words, with the date. 
 - **The rule for copies.** Owner: "Safety copies should be handled like ms office do. Speed copies: here it's sufficient to mark a pdf for deletion and they are deleted whenever the app has time (after a crash if it crashes). The speed copies have encryption right, so they cannot be reas outside the app? Is this possible without loosing performance?"
   - Safety copies (the edit history, pages a save took out, the backup before the first save, the update's copy of the session) are kept as Office keeps them: only while a document has unsaved changes or is open, offered once after a crash, with no standing backup unless the person turns one on.
   - Speed copies (the page text for Find, generated contents, an idle tab's facts, page identities) are marked for deletion and deleted when the app has time, and after a crash at the next start.
-- **The coordinator's recommendation, put the same day and not yet confirmed:**
+- **The coordinator's recommendation, put the same day:**
   - Every speed copy is encrypted under a random key of the document's own, kept in one small key file under the Keychain key, so marking for deletion is forgetting that key: unreadable at once, and nothing to finish after a crash.
   - Agents' plain folders are made on request and deleted at the session's end.
   - Removal is then: stop the writers, forget the key, delete the agent folder and the open edit history, rename the cleaned PDF in.
   - 0.1.4 is released first. This work comes in the next round, before removal is finished.
-  - Open for the owner: that a reopened closed tab no longer brings back its undo steps, and that there's no automatic backup (recommended yes, as in Office).
+  - That a reopened closed tab no longer brings back its undo steps, and that there's no automatic backup unless the person turns one on (recommended yes, as in Office).
+- **Decided, the same day.** Owner: "Lets clean up our messy code and implement the simpler removal system". The coordinator's reading, not the owner's word:
+  - The recommendation above is taken whole, the Office-like losses included (the owner had asked for safety copies "like ms office do").
+  - The work starts now, ahead of 0.1.4, which can be cut at any point.
+  - The removal machinery built for the old design is taken out where the simpler system doesn't need it. The holds that stop the writers stay.
+  - `build/removal-command6a` (built for the old design) is not merged.
 
 ## Decisions of 2026-11-28 (put with recommendations; owner: "I agree with your recommendations")
 - **A removal that meets work that won't stop** (removal step 4): if a search index or contents being made doesn't stop within 3 seconds when a removal starts, the removal changes nothing, stops, and says: "RectoPDF couldn't finish the removal just now because it is still working on a document. Nothing was changed. Try again in a moment." It never force-kills the work.
