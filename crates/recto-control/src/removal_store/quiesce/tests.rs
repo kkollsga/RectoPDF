@@ -19,18 +19,18 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Condvar, Mutex};
 
-const READY: Outside = Outside {
+pub(crate) const READY: Outside = Outside {
     keeps_record: true,
     beside_newer: false,
     sleep_pass_done: true,
 };
 
-fn key(number: u8) -> CorpusKey {
+pub(crate) fn key(number: u8) -> CorpusKey {
     CorpusKey::from_hex(&format!("{number:02x}").repeat(32)).unwrap()
 }
 
 /// Waits, up to 10 s, for `what`, and fails with `saw`.
-fn wait_for(what: impl Fn() -> bool, saw: &str) {
+pub(crate) fn wait_for(what: impl Fn() -> bool, saw: &str) {
     let deadline = Instant::now() + Duration::from_secs(10);
     while !what() {
         assert!(Instant::now() < deadline, "{saw}");
@@ -40,14 +40,14 @@ fn wait_for(what: impl Fn() -> bool, saw: &str) {
 
 /// Opens once, for whichever thread is parked on it.
 #[derive(Default)]
-struct Gate {
+pub(crate) struct Gate {
     open: Mutex<bool>,
     moved: Condvar,
-    entered: AtomicBool,
+    pub(crate) entered: AtomicBool,
 }
 
 impl Gate {
-    fn wait(&self) {
+    pub(crate) fn wait(&self) {
         self.entered.store(true, Ordering::SeqCst);
         let mut open = self.open.lock().unwrap();
         while !*open {
@@ -55,14 +55,14 @@ impl Gate {
         }
     }
 
-    fn let_through(&self) {
+    pub(crate) fn let_through(&self) {
         *self.open.lock().unwrap() = true;
         self.moved.notify_all();
     }
 }
 
 /// A build that ignores its stop and parks until the gate opens.
-struct ParkedIndex(Arc<Gate>);
+pub(crate) struct ParkedIndex(pub(crate) Arc<Gate>);
 
 impl crate::indexing::Runner for ParkedIndex {
     fn run(
@@ -98,10 +98,10 @@ impl crate::generating::Runner for NoContents {
 
 /// The app's two bumps, counted.
 #[derive(Default)]
-struct Bumps {
-    renders: AtomicU32,
-    offers: AtomicU32,
-    published: std::sync::Mutex<Vec<Option<recto_platform::FileStamp>>>,
+pub(crate) struct Bumps {
+    pub(crate) renders: AtomicU32,
+    pub(crate) offers: AtomicU32,
+    pub(crate) published: std::sync::Mutex<Vec<Option<recto_platform::FileStamp>>>,
 }
 
 impl InApp for Bumps {
@@ -121,7 +121,7 @@ impl InApp for Bumps {
     }
 }
 
-fn record(next_id: u32) -> SessionRecord {
+pub(crate) fn record(next_id: u32) -> SessionRecord {
     SessionRecord {
         app: AppRecord::default(),
         view: ViewRecord::default(),
@@ -137,18 +137,18 @@ fn record(next_id: u32) -> SessionRecord {
 }
 
 /// A state folder with its record store, and the two queues on one lease, as a host builds them.
-struct World {
+pub(crate) struct World {
     _dir: recto_testpdf::TempDir,
-    paths: StatePaths,
-    store: Arc<RecordStore>,
-    lease: Arc<CachesLease>,
-    indexer: Indexer,
-    generator: Generator,
-    bumps: Bumps,
+    pub(crate) paths: StatePaths,
+    pub(crate) store: Arc<RecordStore>,
+    pub(crate) lease: Arc<CachesLease>,
+    pub(crate) indexer: Indexer,
+    pub(crate) generator: Generator,
+    pub(crate) bumps: Bumps,
 }
 
 impl World {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         let (dir, paths) = state();
         let store = Arc::new(RecordStore::open(&paths, Flavor::App));
         let lease = Arc::new(CachesLease::take(&paths));
@@ -165,7 +165,7 @@ impl World {
         }
     }
 
-    fn writers(&self) -> Writers<'_> {
+    pub(crate) fn writers(&self) -> Writers<'_> {
         Writers {
             store: &self.store,
             indexer: Some(&self.indexer),
@@ -175,12 +175,12 @@ impl World {
         }
     }
 
-    fn quieting(&self, limit: Duration) -> Quieting {
+    pub(crate) fn quieting(&self, limit: Duration) -> Quieting {
         Quieting::new(Leases::take(&self.paths.root, READY).expect("leases"), limit)
     }
 
     /// Every hold can be taken again, the store writes, and the lease reads shared.
-    fn assert_everything_is_let_go(&self, what: &str) {
+    pub(crate) fn assert_everything_is_let_go(&self, what: &str) {
         assert_eq!(self.lease.report(), "shared", "{what}: the lease");
         let soon = Instant::now() + Duration::from_secs(10);
         drop(
