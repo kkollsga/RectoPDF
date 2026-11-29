@@ -5,7 +5,7 @@
 use crate::caches_lease::CachesLease;
 use crate::find_keys::{self, Loaded, Plan};
 use recto_agent::Event;
-use recto_agent::index::{CacheUse, Indexing, JobState, KeyUse};
+use recto_agent::index::{CacheUse, CachesRefused, Indexing, JobState, KeyUse};
 use recto_index::corpus::{self, BuildLimits, CorpusKey};
 use recto_platform::find_key::FindKey;
 use recto_platform::helper::{Priority, Spawned};
@@ -381,10 +381,17 @@ impl Indexing for Indexer {
         Indexer::find_key_report(self)
     }
 
+    fn caches_refused(&self) -> Option<CachesRefused> {
+        if self.0.caches.unopened() {
+            return Some(CachesRefused::Unopened);
+        }
+        self.0.refused(&self.0.lock()).then_some(CachesRefused::Removal)
+    }
+
     fn made_agent_folder(&self, key: CorpusKey) -> bool {
         let mut inner = self.0.lock();
         // Held: no mark and no claim, so nothing of this session's is written for a removal to find, and the folder isn't written either. Both are under the lock the hold takes.
-        if inner.on_hold || !self.0.caches.have() {
+        if self.0.refused(&inner) {
             return false;
         }
         corpus::note_agent_folder(&self.0.root);

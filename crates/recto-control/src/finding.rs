@@ -170,6 +170,9 @@ impl Indexing for KeyInHand<'_> {
     fn cache_use(&self) -> Option<recto_agent::index::CacheUse<'_>> {
         Indexing::cache_use(self.0)
     }
+    fn caches_refused(&self) -> Option<recto_agent::index::CachesRefused> {
+        self.0.caches_refused()
+    }
     fn made_agent_folder(&self, key: recto_index::corpus::CorpusKey) -> bool {
         self.0.made_agent_folder(key)
     }

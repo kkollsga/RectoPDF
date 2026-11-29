@@ -53,6 +53,10 @@ struct Indexer {
     /// What `made_agent_folder` answers.
     claim: bool,
     cancels: AtomicU32,
+    /// Whether `find_key` always gives the key. If not it gives it once (to the check that the corpus is ready) and is refused after, as when a removal takes the caches between the two, and `caches_refused` says why.
+    keyed: bool,
+    asked: AtomicU32,
+    refused: Option<CachesRefused>,
 }
 
 impl Indexing for Indexer {
@@ -60,7 +64,10 @@ impl Indexing for Indexer {
         &self.root
     }
     fn find_key(&self) -> Option<KeyUse<'_>> {
-        Some(KeyUse::plain(&self.key))
+        (self.keyed || self.asked.fetch_add(1, Ordering::SeqCst) == 0).then(|| KeyUse::plain(&self.key))
+    }
+    fn caches_refused(&self) -> Option<CachesRefused> {
+        self.refused
     }
     fn cache_use(&self) -> Option<CacheUse<'_>> {
         match self.uses {
@@ -139,6 +146,10 @@ impl SessionAccess for World {
 }
 
 fn a_world(uses: Uses, claim: bool) -> World {
+    a_world_keyed(uses, claim, true, None)
+}
+
+fn a_world_keyed(uses: Uses, claim: bool, keyed: bool, refused: Option<CachesRefused>) -> World {
     let file = recto_testpdf::TempPdf::new("doc.pdf", b"%PDF-1.7");
     let key = CorpusKey::of_file(&file.0).unwrap();
     let temp = std::env::temp_dir().canonicalize().unwrap();
@@ -158,6 +169,9 @@ fn a_world(uses: Uses, claim: bool) -> World {
         out: Out::default(),
         claim,
         cancels: AtomicU32::new(0),
+        keyed,
+        asked: AtomicU32::new(0),
+        refused,
     });
     let contents = Contents {
         root: contents_root.to_path_buf(),
@@ -230,4 +244,36 @@ fn an_agent_folder_whose_claim_is_refused_is_not_written() {
         corpus::agent_folder_bytes(&free.root, free.key).is_some(),
         "the rig can't make the folder, so the test above proved nothing"
     );
+}
+
+/// Failure (W1): `index clear` names a removal for a lock that couldn't be opened, so an agent waits for a removal that isn't there. Unopened is `WRITE_FAILED`, a removal `REMOVAL_BUSY`, and nothing is deleted either way.
+#[test]
+fn a_clear_says_why_the_caches_were_refused() {
+    for (refused, want) in [
+        (CachesRefused::Unopened, (Code::WRITE_FAILED, exit::FAILED)),
+        (CachesRefused::Removal, (Code::REMOVAL_BUSY, exit::BUSY)),
+    ] {
+        let world = a_world_keyed(Uses::Refused, true, true, Some(refused));
+        let error = clear(&world, &TabRef::Active, false).unwrap_err();
+        assert_eq!((error.code, error.exit), want, "{refused:?}");
+        assert!(world.corpus_folder().exists(), "{refused:?}: the corpus was deleted");
+    }
+}
+
+/// Failure (W2): an agent's folder, with the key refused after the corpus was seen ready, says "this program keeps no index" whatever the reason, so a removal under way or a lock that couldn't be opened is told the wrong thing. Removal is `REMOVAL_BUSY`, unopened `WRITE_FAILED`, and no reason is `INDEX_FAILED`; nothing is written.
+#[test]
+fn an_agent_folder_says_why_the_key_was_refused() {
+    for (refused, want) in [
+        (Some(CachesRefused::Removal), (Code::REMOVAL_BUSY, exit::BUSY)),
+        (Some(CachesRefused::Unopened), (Code::WRITE_FAILED, exit::FAILED)),
+        (None, (Code::INDEX_FAILED, exit::FAILED)),
+    ] {
+        let world = a_world_keyed(Uses::Counted, true, false, refused);
+        let error = index(&world, &TabRef::Active, false, true).unwrap_err();
+        assert_eq!((error.code, error.exit), want, "{refused:?}");
+        assert!(
+            corpus::agent_folder_bytes(&world.root, world.key).is_none(),
+            "{refused:?}: the folder was written"
+        );
+    }
 }

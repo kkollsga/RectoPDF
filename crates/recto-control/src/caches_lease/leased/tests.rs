@@ -51,3 +51,41 @@ fn the_leased_corpus_without_the_lease_refuses_what_uses_the_caches_and_answers_
     assert_eq!(leased.starts_builds(), plain.starts_builds());
     assert_eq!(leased.find_key_report(), plain.find_key_report());
 }
+
+/// Failure: `LeasedCorpus` says "a removal" for a lease that was never opened (a `recto local` command on a state folder whose lock file was refused), or "unopened"
+/// for a lease a removal's record or another process holds, or `None` for either, so `index clear` and an agent's folder name the wrong cause. A had lease says `None`.
+#[test]
+fn the_leased_corpus_says_why_the_caches_are_refused() {
+    use recto_agent::index::CachesRefused;
+    let (_dir, paths) = state();
+    assert_eq!(LeasedCorpus::new(&paths).caches_refused(), None, "a lease that is had refuses nothing");
+
+    let (_dir, paths) = state();
+    let _other = another_process_holds(&paths);
+    assert_eq!(
+        LeasedCorpus::new(&paths).caches_refused(),
+        Some(CachesRefused::Removal),
+        "another process holds the lock"
+    );
+
+    let (_dir, paths) = state();
+    crate::removal_store::barrier::fixture::seed(&paths.root, crate::removal_store::barrier::fixture::Kind::Pending(1));
+    assert_eq!(
+        LeasedCorpus::new(&paths).caches_refused(),
+        Some(CachesRefused::Removal),
+        "a removal's record is there (gated)"
+    );
+
+    // A pipe at the lock's name: the take is refused at once and the lease is never opened.
+    let (_dir, paths) = state();
+    let made = std::process::Command::new("mkfifo")
+        .arg(crate::caches_lease::lock_path(&paths))
+        .status()
+        .expect("mkfifo");
+    assert!(made.success(), "a pipe at the lock's name");
+    assert_eq!(
+        LeasedCorpus::new(&paths).caches_refused(),
+        Some(CachesRefused::Unopened),
+        "the lock couldn't be opened"
+    );
+}

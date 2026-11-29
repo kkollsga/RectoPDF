@@ -141,6 +141,12 @@ impl CachesLease {
         }
     }
 
+    /// Whether the lock couldn't be opened or locked, so the lease is never had. Looks, and tries nothing.
+    #[must_use]
+    pub fn unopened(&self) -> bool {
+        matches!(&*self.state.lock().unwrap_or_else(PoisonError::into_inner), State::Unopened)
+    }
+
     /// A lease that is had, with no file, for a test of what's around it.
     #[cfg(any(test, feature = "test-seams"))]
     #[must_use]
