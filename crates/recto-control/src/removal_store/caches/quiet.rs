@@ -5,6 +5,8 @@
 //! held ([`GenHold`]), and **the caches lock held exclusively**, which no other process that uses the caches survives (each holds it shared). The lock is tried once and never
 //! waited for. Holds no thread, timer or buffer; one descriptor, which the lease already had.
 //!
+//! **The claims go here.** Once the lock is held exclusively, this session's agent claims are let go ([`IndexHold::let_go_of_claims`]); a refusal before that, at the generator or at another process, leaves them held.
+//!
 //! **Dropping it** lets the exclusive lock go and takes the shared one back, then drops the holds, so a queue never starts before the lease is had again, and nothing is started by
 //! the drop: whoever wants a build asks again.
 
@@ -41,6 +43,8 @@ impl CachesQuiet {
             return Err(NotQuiet::NoLease);
         }
         lease.take_exclusive()?;
+        // Only now, with nothing able to be refused after it: this session's agent claims go (a walk refused earlier keeps them).
+        index.let_go_of_claims();
         Ok(CachesQuiet {
             held: Some(Held {
                 lease: Arc::clone(lease),

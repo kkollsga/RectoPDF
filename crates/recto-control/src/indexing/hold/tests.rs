@@ -279,32 +279,6 @@ fn a_held_indexer_gives_no_cache_use() {
     assert!(Indexing::cache_use(&indexer).is_some(), "released, a use is had again");
 }
 
-/// Failure: the hold keeps this session's own agent folders locked, so the purge's probe reads them as another session's and stops the removal as busy; or it sets them aside by a rename the plan had pinned a different folder for. The claims are let go and nothing is moved.
-#[test]
-fn the_hold_lets_go_of_this_sessions_claims_and_moves_nothing() {
-    let temp = recto_testpdf::TempDir::new_in(&std::env::temp_dir().canonicalize().unwrap(), "recto-claims-");
-    let root = temp.join("corpus.noindex");
-    let paths = corpus::CorpusPaths::new(&root, key(1));
-    for dir in [root.as_path(), paths.dir.parent().unwrap(), &paths.dir, &paths.app] {
-        recto_platform::local::ensure_private_dir(dir).unwrap();
-    }
-    let indexer = Indexer::with_runner(&root, Box::new(Counts(Arc::new(AtomicU32::new(0)))));
-    Indexing::made_agent_folder(&indexer, key(1));
-    let session = paths.agent.join(".session");
-    let free = || recto_platform::local::open_private_file(&session).unwrap().try_lock().is_ok();
-    assert!(!free(), "the session's claim was never made, so this proves nothing");
-
-    let hold = indexer.hold_for_removal(must_succeed()).expect("quiet");
-    assert!(free(), "the purge's probe would find this session's own claim held");
-    assert!(paths.agent.is_dir(), "the agent's folder was moved");
-    let aside = std::fs::read_dir(&paths.dir)
-        .unwrap()
-        .flatten()
-        .any(|entry| entry.file_name().to_string_lossy().starts_with("agent.gone"));
-    assert!(!aside, "a folder was set aside");
-    drop(hold);
-}
-
 /// Failure: a hold that can be taken twice lets two walks each think it's the one that's quiet, or a dropped hold stays on, so the indexer builds nothing again until the app restarts. A second hold is refused, dropping lets asks run again, and the drop restarts nothing by itself.
 #[test]
 fn dropping_the_hold_lets_asks_run_again_and_a_second_hold_is_refused() {
