@@ -242,7 +242,7 @@ pub(super) fn tree_of(folder: &Folder, depth: usize, budget: &mut usize, device:
 }
 
 /// [`tree_of`] that also stops (`None`) at the first entry `accept` refuses, before it is counted against `budget`: the caches' pin takes only plain files
-/// of this user's with one link and this user's folders (`removal_store::caches`), and the leftovers' takes everything.
+/// of this user's with one link and this user's folders (the caches survey, taken out in simple removal S1), and the leftovers' takes everything.
 pub(in crate::removal_store) fn tree_accepting(
     folder: &Folder,
     depth: usize,

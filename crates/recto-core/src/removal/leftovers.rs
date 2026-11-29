@@ -14,7 +14,7 @@
 //!
 //! Step order: leases, the Trash first (a move can be put back), then the update copy (`update/before`, whose restore must never find half a
 //! copy), then the legacy session copies, then `VerifyRetired` and `ReleaseLeases`. There is no barrier and no candidate: no step can be
-//! resumed, because the next run looks again and the person confirms what remains (`Progress::resume` is `NotResumable` here).
+//! resumed, because the next run looks again and the person confirms what remains (there is no record to resume from).
 
 use super::plan::{Builder, check_unique, finish};
 use super::*;

@@ -146,8 +146,6 @@ pub struct Quieting {
     limit: Duration,
     until: Option<Instant>,
     acked: u8,
-    /// Made by [`Quieting::resuming`]: its `Journals` step acknowledges the hold it was given (a record is there, which a fresh hold refuses).
-    resumed: bool,
 }
 
 impl Quieting {
@@ -162,18 +160,6 @@ impl Quieting {
             limit,
             until: None,
             acked: 0,
-            resumed: false,
-        }
-    }
-
-    /// A resumed walk's: the same as [`Quieting::new`], but with the record store's hold already taken beside the walk's own record (`RemovalHold::resuming`), which
-    /// `Quiesce(Journals)` then acknowledges instead of taking another (a fresh hold refuses a record). Every other step is as in `new`.
-    #[cfg_attr(not(target_os = "macos"), allow(dead_code))] // The walk that resumes is the Mac's, as the record's store is.
-    pub fn resuming(leases: Leases, limit: Duration, hold: RemovalHold) -> Self {
-        Self {
-            history: Some(hold),
-            resumed: true,
-            ..Self::new(leases, limit)
         }
     }
 
@@ -200,14 +186,10 @@ impl Quieting {
     fn hold(&mut self, writer: Writer, writers: &Writers<'_>, until: Instant) -> Result<(), Why> {
         match writer {
             Writer::Journals => {
-                // A resumed walk's hold was given with it: acknowledged once, and a second ask is `AlreadyHeld` as in any other.
-                let given = self.resumed && self.history.is_some() && self.acked & (1 << Writer::Journals as u8) == 0;
-                if self.history.is_some() && !given {
+                if self.history.is_some() {
                     return Err(Why::AlreadyHeld);
                 }
-                if !given {
-                    self.history = Some(writers.store.hold_for_removal().map_err(Why::Record)?);
-                }
+                self.history = Some(writers.store.hold_for_removal().map_err(Why::Record)?);
             }
             // The store's one hold acknowledges both; out of order, there is nothing to acknowledge.
             Writer::SleepFiles => {
@@ -272,31 +254,6 @@ impl Quieting {
     /// The proof the caches' purge takes, once `AgentExports` is acknowledged.
     pub fn caches(&self) -> Option<&CachesQuiet> {
         self.caches.as_ref()
-    }
-
-    /// The record store's hold, once `Journals` is acknowledged: what the walk's session steps write through.
-    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-    pub fn store_hold(&self) -> Option<&RemovalHold> {
-        self.history.as_ref()
-    }
-
-    /// Lets everything go but the record store's hold, which is returned (the walk's `ReleaseLeases`): the caches' exclusive lock, the queues and the leases, in
-    /// the declared drop order with `history` taken out. The hold stays until the record is gone, since its drop lets the store read the disk again.
-    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-    pub fn into_history(self) -> Option<RemovalHold> {
-        let Self {
-            caches,
-            generating,
-            index,
-            history,
-            leases,
-            ..
-        } = self;
-        drop(caches);
-        drop(generating);
-        drop(index);
-        drop(leases);
-        history
     }
 }
 

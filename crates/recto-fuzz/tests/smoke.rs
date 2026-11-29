@@ -107,25 +107,11 @@ fn hostile_state_records_do_no_harm() {
     smoke("record", seed(), rounds(400), 8 * 1024);
 }
 
-/// Failure: a damaged or hostile transaction record panics its decoder, is read as another plan than it recorded, or holds a count or layout that does
-/// not fit its file.
-#[test]
-fn hostile_removal_barriers_do_no_harm() {
-    smoke("removal_barrier", seed(), rounds(300), 16 * 1024);
-}
-
 /// Failure: a damaged or hostile removal ledger panics its reader, breaks a cap, reads back differently from how it was written, or lets a
 /// lineage over it call a ledger with a gap complete.
 #[test]
 fn hostile_removal_ledgers_do_no_harm() {
     smoke("removal_ledger", seed(), rounds(1500), 4 * 1024);
-}
-
-/// Failure: a hostile cache folder (a note of any bytes, a name that isn't text, a link or a hard link in its place) panics the survey, is read as the app's own
-/// format when it isn't one, or has something placed as another document's.
-#[test]
-fn hostile_cache_folders_do_no_harm() {
-    smoke("removal_caches", seed(), rounds(300), 256);
 }
 
 /// Failure: a hostile survey makes the leftovers plan name a store outside its three or an artifact nobody could place, change with the order it

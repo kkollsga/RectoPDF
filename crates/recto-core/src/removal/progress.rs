@@ -87,39 +87,6 @@ impl Progress {
         })
     }
 
-    /// Continue from a decoded transaction record, only once the barrier is in its acknowledged prefix.
-    ///
-    /// Trust boundary: resume is not a confirmation. A `Checkpoint` is made only by decoding a record the app itself wrote after a confirmed walk
-    /// passed the barrier (`barrier::decode_barrier`), never from a request, an agent or a file the app didn't write. This function only
-    /// checks that it fits the plan; it cannot tell where it came from.
-    pub fn resume(plan: &Plan, checkpoint: &Checkpoint) -> Result<Self, OrderError> {
-        if checkpoint.digest() != plan.digest {
-            return Err(OrderError::WrongPlan);
-        }
-        // Nothing in a leftovers plan is a point of no return that a record could hold: the next run looks again and the person confirms what remains.
-        if plan.request.scope() == Scope::Leftovers {
-            return Err(OrderError::NotResumable);
-        }
-        if checkpoint.acked() as usize > plan.steps.len() || checkpoint.acked() <= index_of(plan, Effect::PersistBarrier) {
-            return Err(OrderError::NotResumable);
-        }
-        Ok(Self::at(checkpoint))
-    }
-
-    /// The progress a checkpoint stands at, without the resume checks: for reading an outcome from a record that is not yet resumable.
-    pub(super) fn at(checkpoint: &Checkpoint) -> Self {
-        Self {
-            digest: checkpoint.digest(),
-            acked: checkpoint.acked(),
-            stopped: false,
-            acted: false,
-        }
-    }
-
-    pub(super) fn digest(&self) -> PlanDigest {
-        self.digest
-    }
-
     /// The step to do next, or none when finished, stopped or made for another plan.
     pub fn next(&self, plan: &Plan) -> Option<Step> {
         if self.stopped || self.digest != plan.digest {

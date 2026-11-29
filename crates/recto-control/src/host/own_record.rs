@@ -183,11 +183,11 @@ mod tests {
             run(&host, Level::Full, r#"{"cmd":"open","path":"/d/a.pdf"}"#).expect("opened");
             run(&host, Level::Control, r#"{"cmd":"session_save"}"#).expect("saved");
         }
-        crate::removal_store::barrier::fixture::pending_at(&paths.root, 1);
+        crate::removal_store::pending_fixture::pending_at(&paths.root);
         let host = SessionHost::new(Fake).with_own_record(&paths);
         // Not `run/`: opening the record writes its pid into its lock, which is the lock's, not the session's.
         let tree = || {
-            let mut found = crate::removal_store::barrier::fixture::tree(&paths.root);
+            let mut found = crate::removal_store::pending_fixture::tree(&paths.root);
             found.retain(|path, _| !path.starts_with("run"));
             found
         };

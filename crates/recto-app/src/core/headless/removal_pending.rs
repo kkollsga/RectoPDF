@@ -4,7 +4,7 @@
 
 use super::late_lock::a_saved_session;
 use recto_agent::Level;
-use recto_control::removal_store::barrier::fixture::{pending_at, tree};
+use recto_control::removal_store::pending_fixture::{pending_at, tree};
 use recto_session::record::notices;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -24,7 +24,7 @@ fn state_folder(root: &Path) -> BTreeMap<PathBuf, String> {
 #[test]
 fn a_launch_with_an_unfinished_removal_starts_empty_and_leaves_the_session_as_it_is() {
     let disk = a_saved_session();
-    pending_at(&disk.paths().root, 1);
+    pending_at(&disk.paths().root);
     let app = disk.start();
     app.settle();
     let words = notices::words(notices::REMOVAL_PENDING);
@@ -122,7 +122,7 @@ fn a_save_while_a_record_is_there_keeps_no_backup() {
         "with no record: {saved:?}, changed {changed}, backup files {kept}"
     );
     let disk = crate::testkit::headless::Disk::new();
-    pending_at(&disk.paths().root, 1);
+    pending_at(&disk.paths().root);
     let (saved, changed, kept) = turn_and_save_counting(disk);
     assert!(saved.is_ok() && changed, "{saved:?}, file changed: {changed}");
     assert_eq!(kept, 0, "a backup was made while a record was there");
@@ -134,7 +134,7 @@ fn a_save_while_a_record_is_there_keeps_no_backup() {
 #[test]
 fn a_pdf_edited_in_a_withheld_window_can_be_saved() {
     let disk = crate::testkit::headless::Disk::new();
-    pending_at(&disk.paths().root, 1);
+    pending_at(&disk.paths().root);
     let (saved, changed) = turn_and_save(disk);
     assert!(saved.is_ok() && changed, "{saved:?}, file changed: {changed}");
 }
@@ -156,7 +156,7 @@ fn a_pdf_edited_in_an_unreadable_record_window_can_be_saved() {
 #[test]
 fn a_removal_check_while_a_removal_is_pending_is_refused_as_busy() {
     let bed = super::removal_clear::bed();
-    pending_at(&bed.root(), 1);
+    pending_at(&bed.root());
     for level in [Level::ReadOnly, Level::Full] {
         let refused = bed
             .app
@@ -175,7 +175,7 @@ fn a_launch_with_a_record_keeps_old_backups() {
         let disk = crate::testkit::headless::Disk::new();
         let root = disk.paths().root.clone();
         if pending {
-            pending_at(&root, 1);
+            pending_at(&root);
         }
         let folder = root.join("backups.noindex");
         std::fs::create_dir_all(&folder).unwrap();
@@ -192,5 +192,5 @@ fn a_launch_with_a_record_keeps_old_backups() {
 
 /// Seeds an unfinished removal's record in `disk`'s state folder, for a test in another file.
 pub(super) fn pending_at_root(disk: &crate::testkit::headless::Disk) {
-    pending_at(&disk.paths().root, 1);
+    pending_at(&disk.paths().root);
 }

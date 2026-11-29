@@ -1,5 +1,4 @@
-//! **The proof that the caches' writers are quiet** (`docs/design/removal.md` §10, "Step 4 (quiescence) design" and "Step 4b-2b as built"): [`CachesQuiet`], which
-//! [`purge_caches`](super::purge::purge_caches) can't be called without, as `purge_history` can't be called without a `HistoryQuiet`.
+//! **The proof that the caches' writers are quiet** (`docs/design/removal.md` §10, "Step 4 (quiescence) design" and "Step 4b-2b as built"): [`CachesQuiet`], which the quiesce hands on.
 //!
 //! It is made from three things, and only [`CachesQuiet::quiesce`] makes one: the indexer held ([`IndexHold`]: no build, sweep or key use, no agent folder claimed), the generator
 //! held ([`GenHold`]), and **the caches lock held exclusively**, which no other process that uses the caches survives (each holds it shared). The lock is tried once and never
@@ -15,7 +14,7 @@ use crate::generating::GenHold;
 use crate::indexing::{IndexHold, NotQuiet};
 use std::sync::Arc;
 
-/// What the caches' writers being stopped looks like to the purge: it can't be called without one. No `Clone` and no `Default`.
+/// What the caches' writers being stopped looks like to what is done in its name: it can only be had from the holds and the lock. No `Clone` and no `Default`.
 #[derive(Debug)]
 pub struct CachesQuiet {
     /// `None` only for a test's assumed one.

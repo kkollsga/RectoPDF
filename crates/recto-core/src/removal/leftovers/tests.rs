@@ -276,19 +276,6 @@ fn a_failed_purge_counts_as_an_act_and_a_failed_move_does_not() {
     assert_eq!(unsynced.acknowledge(&p, 1, Ack::DoneNotDurable), Ok(Outcome::PartlyCleared));
 }
 
-/// Catches a leftovers walk being picked up from a stored count. Nothing here has a barrier a record could hold; the next run looks again.
-#[test]
-fn it_is_never_resumable() {
-    let p = plan_of(&SOME);
-    for acked in 0..=p.steps().len() as u32 {
-        assert_eq!(
-            Progress::resume(&p, &Checkpoint::new(p.digest(), acked)),
-            Err(OrderError::NotResumable),
-            "acked {acked}"
-        );
-    }
-}
-
 const GOLDEN_LEFTOVERS_DIGEST: &str = "7b1269718f37fd2fcc6de9fe3992e27a5f41558711df04af930cc81c51100e40";
 
 /// Pins the bytes of a plan that carries keys, which the removal's golden (made without keys, as core's pure tests are) cannot: the tag, the scope,

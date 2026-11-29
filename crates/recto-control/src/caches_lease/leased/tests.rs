@@ -66,7 +66,7 @@ fn the_leased_corpus_says_why_the_caches_are_refused() {
     assert_eq!(refused_after_a_use(&paths), Some(CachesRefused::Removal), "another process holds the lock");
 
     let (_dir, paths) = state();
-    crate::removal_store::barrier::fixture::seed(&paths.root, crate::removal_store::barrier::fixture::Kind::Pending(1));
+    crate::removal_store::pending_fixture::seed(&paths.root, crate::removal_store::pending_fixture::Kind::Pending);
     assert_eq!(refused_after_a_use(&paths), Some(CachesRefused::Removal), "a removal's record is there (gated)");
 
     // A pipe at the lock's name: the take is refused at once and the lease is never opened.

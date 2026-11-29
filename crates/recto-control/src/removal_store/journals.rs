@@ -16,8 +16,8 @@
 mod names;
 
 use super::backups::{self, Finder};
+use super::history_pins::Pins;
 use super::placing::{self, Maps};
-use super::purge::Pins;
 use names::Kind;
 use recto_core::removal::{ArtifactKey, Format, Found, Lineage, Owner, Refusal, Sides, Store, Survey, TargetMode};
 use recto_platform::folder::{Entry, Folder, Opened};
@@ -119,11 +119,6 @@ pub(super) fn list_capped(folder: &Folder, cap: usize) -> Result<Vec<Entry>, Lis
         listed.push(entry);
     }
     Ok(listed)
-}
-
-/// The store a name in a `journals` folder is in, as the survey says.
-pub(super) fn entry_store(name: &OsStr) -> Store {
-    store_of(names::kind_of(name))
 }
 
 /// The key of a name in a `journals` folder: the folder's place and the name, in `store`. The survey's key, and the purge's.

@@ -44,20 +44,9 @@ pub enum HoldRefused {
 }
 
 impl RemovalHold {
-    /// The state folder this hold is on, for a proof that pairs it with the leases of the same folder (`removal_store::purge::HistoryQuiet`).
+    /// The state folder this hold is on, for a proof that pairs it with the leases of the same folder (`removal_store::HistoryQuiet`).
     pub fn state_root(&self) -> &Path {
         self.store.state_root()
-    }
-}
-
-impl RemovalHold {
-    /// The hold for a resumed walk, beside its own record (`removal_store::barrier::reopen`): the acknowledgment of `Quiesce(Journals)` and
-    /// `Quiesce(SleepFiles)` once more, since holds are per process. It holds exactly as [`RecordStore::hold_for_removal`] does, but where that refuses
-    /// any record, this **requires** one, and only this walk's: opened under this store's own state root, still at its name, and the gate reading
-    /// `Pending`. Anything else at the name, another root's record, or one no longer there is `Withheld`.
-    #[cfg(target_os = "macos")]
-    pub fn resuming(store: &Arc<RecordStore>, record: &crate::removal_store::barrier::Held) -> Result<Self, HoldRefused> {
-        hold(store, Some(&|| record.is_at(store.state_root())))
     }
 }
 
@@ -65,7 +54,7 @@ impl RecordStore {
     /// Holds the store for a removal's walk. The return is the acknowledgment that no write is under way and none will start until the hold is dropped.
     /// On whatever thread the walk is on: it may look at the disk once, outside the lock.
     pub fn hold_for_removal(self: &Arc<Self>) -> Result<RemovalHold, HoldRefused> {
-        hold(self, None)
+        hold(self)
     }
 
     /// `load`'s frame: the record taken, a hold's refusal (`Withheld(Pending)`: the reset of the store's state below would forget the hold), the state reset and
@@ -98,14 +87,8 @@ impl RecordStore {
     }
 }
 
-/// The checks of both holds, written once. `ours` is `None` for a fresh walk, which wants no record at the name, and for a resume a look at whether the
-/// record held is this store's and still there (a look at the disk, so never under the progress lock), which then wants the gate to say `Pending`.
-fn hold(store: &Arc<RecordStore>, ours: Option<&dyn Fn() -> bool>) -> Result<RemovalHold, HoldRefused> {
-    // What the gate may say for the hold to be taken: nothing, or for a resume this walk's own record.
-    let allowed = |gate: Option<Withheld>| match ours {
-        None => gate.is_none(),
-        Some(_) => gate == Some(Withheld::Pending),
-    };
+/// The checks of a hold: it wants no record at the name.
+fn hold(store: &Arc<RecordStore>) -> Result<RemovalHold, HoldRefused> {
     if !store.holds_the_record() {
         return Err(HoldRefused::OtherInstance);
     }
@@ -113,7 +96,7 @@ fn hold(store: &Arc<RecordStore>, ours: Option<&dyn Fn() -> bool>) -> Result<Rem
     if store.progress().held {
         return Err(HoldRefused::AlreadyHeld);
     }
-    if !allowed(store.gate()) || ours.is_some_and(|ours| !ours()) {
+    if store.gate().is_some() {
         return Err(HoldRefused::Withheld);
     }
     let mut progress = store.progress();
@@ -127,7 +110,7 @@ fn hold(store: &Arc<RecordStore>, ours: Option<&dyn Fn() -> bool>) -> Result<Rem
     if progress.held {
         return Err(HoldRefused::AlreadyHeld);
     }
-    if !allowed(progress.gate.flatten()) {
+    if progress.gate.flatten().is_some() {
         return Err(HoldRefused::Withheld);
     }
     progress.held = true;

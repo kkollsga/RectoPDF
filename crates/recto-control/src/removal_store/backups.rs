@@ -1,6 +1,6 @@
 //! The original-backup folder (`Store::Backup`): which of its files are the target's, by name only. A backup is never opened or read.
 
-use super::purge::Pins;
+use super::history_pins::Pins;
 use recto_core::removal::{ArtifactKey, Format, Found, Lineage, Owner, Refusal, Sides, Store, Survey, TargetMode};
 use recto_core::save::backup_name;
 use recto_platform::folder::{Folder, Opened};

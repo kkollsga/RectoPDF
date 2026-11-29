@@ -123,7 +123,7 @@ fn a_quiesce_in_the_app_is_seen_in_qa_state_and_let_go() {
 /// it. `Writer::ALL` is `recto-core`'s and private, so the plan's own quiesce steps are the list: they are `WRITERS`, in order.
 #[test]
 fn every_writer_the_plan_asks_for_is_named_in_plan_order() {
-    use recto_control::removal_store::barrier::fixture::rig;
+    use recto_control::removal_store::pending_fixture::rig;
     use recto_core::removal::Effect;
     let planned: Vec<Writer> = rig()
         .plan
