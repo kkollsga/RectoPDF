@@ -2,6 +2,18 @@
 
 The owner's product rules and one-off decisions, in their words, with the date. Moved here from `AGENTS.md` on 2026-11-13 so that file stays short: it is loaded into every session and read by every worker. Read the section that touches your task; behaviour as built is in `SPEC.md`. A newer rule that replaces an older one says so.
 
+## Copies of a document, and removal (2026-11-29)
+- **Removal was overthought.** Told what removal involves, the owner: "I thought removal was a simple task. Why is it so difficult?", then "I really think we are overthinking this. We constantly want to look for efficient solutions. For instance if the system crashes while deleting, what would the os typically do on next boot?", and, told that the copies are spread over about ten stores: "This seems like the true issue. Isn't there a way to reduce number of copies? Seems inefficient to constantly copy the data".
+- **The rule for copies.** Owner: "Safety copies should be handled like ms office do. Speed copies: here it's sufficient to mark a pdf for deletion and they are deleted whenever the app has time (after a crash if it crashes). The speed copies have encryption right, so they cannot be reas outside the app? Is this possible without loosing performance?"
+  - Safety copies (the edit history, pages a save took out, the backup before the first save, the update's copy of the session) are kept as Office keeps them: only while a document has unsaved changes or is open, offered once after a crash, with no standing backup unless the person turns one on.
+  - Speed copies (the page text for Find, generated contents, an idle tab's facts, page identities) are marked for deletion and deleted when the app has time, and after a crash at the next start.
+- **The coordinator's recommendation, put the same day and not yet confirmed:**
+  - Every speed copy is encrypted under a random key of the document's own, kept in one small key file under the Keychain key, so marking for deletion is forgetting that key: unreadable at once, and nothing to finish after a crash.
+  - Agents' plain folders are made on request and deleted at the session's end.
+  - Removal is then: stop the writers, forget the key, delete the agent folder and the open edit history, rename the cleaned PDF in.
+  - 0.1.4 is released first. This work comes in the next round, before removal is finished.
+  - Open for the owner: that a reopened closed tab no longer brings back its undo steps, and that there's no automatic backup (recommended yes, as in Office).
+
 ## Decisions of 2026-11-28 (put with recommendations; owner: "I agree with your recommendations")
 - **A removal that meets work that won't stop** (removal step 4): if a search index or contents being made doesn't stop within 3 seconds when a removal starts, the removal changes nothing, stops, and says: "RectoPDF couldn't finish the removal just now because it is still working on a document. Nothing was changed. Try again in a moment." It never force-kills the work.
 - **While a removal runs** (a few seconds): Find reads the pages directly (the same results, a little slower) and the person isn't told; a request for a document's contents or an agent's folder is turned away, and the contents offer is left as it is, so it works again once the removal ends.
