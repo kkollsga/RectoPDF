@@ -18,6 +18,7 @@ The owner's product rules and one-off decisions, in their words, with the date. 
   - The work starts now, ahead of 0.1.4, which can be cut at any point.
   - The removal machinery built for the old design is taken out where the simpler system doesn't need it. The holds that stop the writers stay.
   - `build/removal-command6a` (built for the old design) is not merged.
+- **The clipboard is not cleared.** Asked whether a redaction should clear the clipboard when the last thing on it is a copy RectoPDF made, the owner: "Clipboard clearing is not something we do". So no removal or redaction touches the clipboard. What is already on it is the person's (as `PRIVACY.md` lists a consumed clipboard among the copies RectoPDF doesn't erase). Item P of step 4c is closed without being built.
 
 ## Decisions of 2026-11-28 (put with recommendations; owner: "I agree with your recommendations")
 - **A removal that meets work that won't stop** (removal step 4): if a search index or contents being made doesn't stop within 3 seconds when a removal starts, the removal changes nothing, stops, and says: "RectoPDF couldn't finish the removal just now because it is still working on a document. Nothing was changed. Try again in a moment." It never force-kills the work.
