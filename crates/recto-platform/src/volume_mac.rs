@@ -30,6 +30,7 @@
 //! block copy being a copy of it, which is why the lineage has a fork rule (`docs/design/removal.md` §10, D2b).
 
 use std::ffi::CString;
+use std::os::fd::{AsRawFd, BorrowedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 
@@ -49,13 +50,25 @@ const REPLY_BYTES: usize = 256;
 
 pub(crate) fn volume_of(path: &Path) -> Option<Volume> {
     let path = CString::new(path.as_os_str().as_bytes()).ok()?;
+    // SAFETY: `path` is NUL-terminated, `list` is filled in by `read_volume`, and the kernel writes at most `size` bytes into `reply`.
+    read_volume(|list, reply, size| unsafe { libc::getattrlist(path.as_ptr(), list, reply, size, 0) })
+}
+
+/// `volume_of` for the volume an open descriptor is on: the same call by `fgetattrlist`, so what is asked about is the file held, whatever its path now
+/// leads to.
+pub(crate) fn volume_of_fd(fd: BorrowedFd<'_>) -> Option<Volume> {
+    // SAFETY: `fd` is open for the call, `list` is filled in by `read_volume`, and the kernel writes at most `size` bytes into `reply`.
+    read_volume(|list, reply, size| unsafe { libc::fgetattrlist(fd.as_raw_fd(), list, reply, size, 0) })
+}
+
+/// The one request and the one reading of its reply, for a call that is made by path or by descriptor (`call(list, reply, size)` returns 0 on success).
+fn read_volume(call: impl FnOnce(*mut libc::c_void, *mut libc::c_void, usize) -> libc::c_int) -> Option<Volume> {
     // SAFETY: an all-zero `attrlist` is a valid request for nothing; the fields that matter are set next.
     let mut list: libc::attrlist = unsafe { std::mem::zeroed() };
     list.bitmapcount = libc::ATTR_BIT_MAP_COUNT;
     list.volattr = libc::ATTR_VOL_INFO | libc::ATTR_VOL_UUID | ATTR_VOL_FSTYPENAME;
     let mut reply = [0u8; REPLY_BYTES];
-    // SAFETY: `path` is NUL-terminated, `list` is filled in, and the kernel writes at most `REPLY_BYTES` bytes into `reply`.
-    let rc = unsafe { libc::getattrlist(path.as_ptr(), (&raw mut list).cast(), reply.as_mut_ptr().cast(), REPLY_BYTES, 0) };
+    let rc = call((&raw mut list).cast(), reply.as_mut_ptr().cast(), REPLY_BYTES);
     if rc != 0 {
         return None;
     }
@@ -109,7 +122,16 @@ pub(crate) fn mount_of(path: &Path) -> Option<Mount> {
 /// The identity of the volume `path` is on, or `None` when it has no real one: a filesystem type that makes no UUID of its own, an
 /// all-zero answer, or a path that can't be looked at. One `getattrlist`; no file is opened.
 pub fn volume_identity(path: &Path) -> Option<[u8; 16]> {
-    let seen = volume_of(path)?;
+    real(volume_of(path)?)
+}
+
+/// `volume_identity` for the volume an open descriptor is on (`fgetattrlist`): the answer for the file held, not for a path that may lead elsewhere now.
+pub fn volume_identity_of(fd: BorrowedFd<'_>) -> Option<[u8; 16]> {
+    real(volume_of_fd(fd)?)
+}
+
+/// The UUID, if the filesystem makes a real one of its own and it isn't all zero.
+fn real(seen: Volume) -> Option<[u8; 16]> {
     (TYPES_WITH_A_REAL_UUID.contains(&seen.fs_type.as_slice()) && seen.uuid != [0; 16]).then_some(seen.uuid)
 }
 

@@ -46,6 +46,8 @@ pub struct Inventoried {
     /// The document's real path.
     pub canonical: PathBuf,
     pub version: FileVersion,
+    /// The volumes of the roots, taken before the adapters ran and again after, and the same both times: what `barrier_pins` is given, never a fresh look.
+    pub volumes: Vec<Volume>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -53,19 +55,38 @@ pub enum SurveyError {
     /// The file is no longer what it was when it was asked about.
     Changed,
     Refused(Refusal),
+    /// The roots' volumes were not the same before the adapters ran as after (a disk came or went, or a root was swapped): the pins can't be trusted to
+    /// name one volume each.
+    VolumesChanged,
 }
 
 /// Every store a removal acts on, for the document at `document` as it was when asked (`stamp`). Reads only; off the UI thread.
 pub fn survey_for_removal(at: &Where<'_>, document: &Path, stamp: FileStamp, mode: TargetMode) -> Result<Inventoried, SurveyError> {
+    survey_taking(at, document, stamp, mode, &|| volumes_of(at))
+}
+
+/// `survey_for_removal`, with how the volumes are taken given: it is taken before the adapters run and again after, and the two must be the same.
+pub(super) fn survey_taking(
+    at: &Where<'_>,
+    document: &Path,
+    stamp: FileStamp,
+    mode: TargetMode,
+    take: &dyn Fn() -> Vec<Volume>,
+) -> Result<Inventoried, SurveyError> {
     let (canonical, version) = ledger::canonical_version(document, stamp).ok_or(SurveyError::Changed)?;
     let ledger = ledger::read(at.state_root);
     let lineage = lineage(&ledger, version, &canonical, &LEDGER_LIMITS).map_err(SurveyError::Refused)?;
+    let before = take();
     let (surveyed, pins) = survey_lineage(at, &lineage, mode).map_err(SurveyError::Refused)?;
+    if take() != before {
+        return Err(SurveyError::VolumesChanged);
+    }
     Ok(Inventoried {
         surveyed,
         pins,
         canonical,
         version,
+        volumes: before,
     })
 }
 
@@ -95,18 +116,25 @@ pub struct Volume {
     pub uuid: Option<[u8; 16]>,
 }
 
-/// The volumes of `at`'s four roots, in the order state root, backups, corpus, contents, each device once. A root that isn't a folder of ours (missing, or
-/// another's, or a link) is left out: nothing a pin could be on is there, and its survey already left its store unmarked.
+/// The volumes of `at`'s four roots, in the order state root, backups, corpus, contents, each device once, with the UUID read from the folder held (not
+/// by its path, which a swapped link could lead to another disk). A root that isn't a folder of ours (missing, another's, or a link) is left out, and a
+/// pin on it is then `NoVolume`. A device seen twice with two UUIDs has none.
 pub fn volumes_of(at: &Where<'_>) -> Vec<Volume> {
+    volumes_from([at.state_root, at.backups, at.corpus, at.contents].into_iter().filter_map(|root| {
+        let Opened::Folder(folder) = Folder::open(root) else { return None };
+        Some((folder.identity().ok()?.dev, folder.volume_identity()))
+    }))
+}
+
+/// `volumes_of` from what each root held: its device and UUID. The first of a device is kept; a later one with another UUID takes the UUID away, so the
+/// volume can't be told from another and its pins are refused.
+pub(super) fn volumes_from(roots: impl Iterator<Item = (u64, Option<[u8; 16]>)>) -> Vec<Volume> {
     let mut volumes: Vec<Volume> = Vec::with_capacity(4);
-    for root in [at.state_root, at.backups, at.corpus, at.contents] {
-        let Opened::Folder(folder) = Folder::open(root) else { continue };
-        let Ok(identity) = folder.identity() else { continue };
-        if volumes.iter().all(|v| v.dev != identity.dev) {
-            volumes.push(Volume {
-                dev: identity.dev,
-                uuid: recto_platform::volume::volume_identity(root),
-            });
+    for (dev, uuid) in roots {
+        match volumes.iter_mut().find(|v| v.dev == dev) {
+            Some(seen) if seen.uuid != uuid => seen.uuid = None,
+            Some(_) => {}
+            None => volumes.push(Volume { dev, uuid }),
         }
     }
     volumes

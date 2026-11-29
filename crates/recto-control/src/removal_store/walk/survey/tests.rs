@@ -57,6 +57,9 @@ fn a_real_state_of_the_targets_history_plans_and_its_record_encodes() {
     leave_stores(&root, &mine);
     put(&root.join("session"), "record.a.json", &slot_of_a_tab_at(&mine, stamp));
     let (backups, corpus, contents) = (root.join("backups.noindex"), root.join("corpus.noindex"), root.join("contents.noindex"));
+    // A contents file of another document: a removal clears every document's caches (owner, 2026-11-27), so it is the target's and pinned.
+    std::fs::create_dir_all(&contents).unwrap();
+    let cached = put(&contents, &format!("0123456789abcdef.{}.json", "11".repeat(32)), b"{}");
     let at = Where {
         state_root: &root,
         backups: &backups,
@@ -66,6 +69,18 @@ fn a_real_state_of_the_targets_history_plans_and_its_record_encodes() {
     let inventoried = survey_for_removal(&at, &mine, stamp, TargetMode::Save).unwrap();
     let request = Request::new(Kinds::from_bits(Kinds::METADATA).unwrap(), TargetMode::Save, false);
     let removal: Plan = plan(&request, &inventoried.surveyed.inventory(), &DESIGN_LIMITS).unwrap();
+    let (_, cached_key) = inventoried
+        .surveyed
+        .inventory()
+        .artifacts()
+        .iter()
+        .find_map(|a| inventoried.surveyed.key(a.id).filter(|(store, _)| *store == Store::GeneratedContents))
+        .expect("the cache file is in the inventory");
+    assert_eq!(
+        inventoried.pins.get(&cached_key),
+        recto_platform::folder::identity_at(&cached),
+        "and pinned by what it is"
+    );
     let acted_on: Vec<Store> = removal
         .steps()
         .iter()
@@ -76,13 +91,12 @@ fn a_real_state_of_the_targets_history_plans_and_its_record_encodes() {
         assert!(acted_on.contains(&store), "the plan doesn't act on {store:?}");
     }
 
-    let volumes = volumes_of(&at);
     assert_eq!(
-        volumes.len(),
+        inventoried.volumes.len(),
         1,
         "the state folder and the backups folder are on one device, which is listed once"
     );
-    let (pins, roots) = barrier_pins(&inventoried.surveyed, &inventoried.pins, &volumes).unwrap();
+    let (pins, roots) = barrier_pins(&inventoried.surveyed, &inventoried.pins, &inventoried.volumes).unwrap();
     assert_eq!(roots.len(), 1, "one state folder, one volume");
     let facts = BarrierFacts {
         target: inventoried.canonical.clone(),
@@ -116,6 +130,51 @@ fn a_real_state_of_the_targets_history_plans_and_its_record_encodes() {
     // The file is written after the question was asked: the survey is of another version.
     std::fs::write(&mine, b"%PDF-1.4 mine, edited since").unwrap();
     assert_eq!(survey_for_removal(&at, &mine, stamp, TargetMode::Save).unwrap_err(), SurveyError::Changed);
+}
+
+/// Failure: the volumes are looked at once and a disk that came or went while the adapters ran is not noticed, so a pin's root names a volume that
+/// isn't the one it was made on. The second look differs here, and the survey says so.
+#[test]
+fn volumes_that_changed_while_the_adapters_ran_refuse() {
+    let w = World::new();
+    let backups = w.dir.join("backups.noindex");
+    let at = Where {
+        state_root: &w.dir,
+        backups: &backups,
+        corpus: &w.corpus,
+        contents: &w.contents,
+    };
+    let stamp = recto_platform::file_stamp(&w.mine).unwrap();
+    let looks = std::cell::Cell::new(0);
+    let take = || {
+        looks.set(looks.get() + 1);
+        vec![Volume {
+            dev: looks.get(),
+            uuid: Some([1; 16]),
+        }]
+    };
+    assert_eq!(
+        survey_taking(&at, &w.mine, stamp, TargetMode::Save, &take).unwrap_err(),
+        SurveyError::VolumesChanged
+    );
+    let same = || vec![Volume { dev: 1, uuid: Some([1; 16]) }];
+    assert!(survey_taking(&at, &w.mine, stamp, TargetMode::Save, &same).is_ok_and(|i| i.volumes == same()));
+}
+
+/// Failure: two roots on one device with two UUIDs (one swapped for a link to another disk between the looks) are listed as one volume with the first's
+/// UUID, so a pin is made against a UUID that may be the other disk's.
+#[test]
+fn one_device_seen_with_two_uuids_has_none() {
+    let mut seen = volumes_from([(10, Some(A)), (20, Some(B)), (10, Some(B)), (20, Some(B)), (30, None), (30, None)].into_iter());
+    seen.sort_by_key(|v| v.dev);
+    assert_eq!(
+        seen,
+        vec![
+            Volume { dev: 10, uuid: None },
+            Volume { dev: 20, uuid: Some(B) },
+            Volume { dev: 30, uuid: None }
+        ]
+    );
 }
 
 const A: [u8; 16] = [0xA; 16];

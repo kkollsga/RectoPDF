@@ -6,3 +6,9 @@ use std::path::Path;
 pub fn volume_identity(_path: &Path) -> Option<[u8; 16]> {
     None
 }
+
+/// Always `None` here.
+#[cfg(unix)]
+pub fn volume_identity_of(_fd: std::os::fd::BorrowedFd<'_>) -> Option<[u8; 16]> {
+    None
+}

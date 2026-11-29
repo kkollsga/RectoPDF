@@ -74,6 +74,10 @@ impl Folder {
     pub fn entries(&self) -> io::Result<Entries<'_>> {
         Err(io::ErrorKind::Unsupported.into())
     }
+    /// Never a volume here.
+    pub fn volume_identity(&self) -> Option<[u8; 16]> {
+        None
+    }
     pub fn identity(&self) -> io::Result<Identity> {
         Err(io::ErrorKind::Unsupported.into())
     }

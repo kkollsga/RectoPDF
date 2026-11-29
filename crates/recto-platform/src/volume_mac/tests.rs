@@ -23,6 +23,17 @@ fn the_same_folder_gives_the_same_answer_twice() {
     }
 }
 
+/// Failure: the descriptor's call is made wrongly (a wrong attribute list or a wrong reading of the reply) and the volume of a folder held reads as
+/// another from the volume of its path, so a pin's volume and its UUID disagree.
+#[test]
+fn the_descriptors_answer_is_the_paths() {
+    let here = std::env::temp_dir();
+    let held = std::fs::File::open(&here).unwrap();
+    assert_eq!(volume_identity_of(std::os::fd::AsFd::as_fd(&held)), volume_identity(&here));
+    let (path, fd) = (volume_of(&here).unwrap(), volume_of_fd(std::os::fd::AsFd::as_fd(&held)).unwrap());
+    assert_eq!((path.fs_type, path.uuid), (fd.fs_type, fd.uuid));
+}
+
 /// Failure: the type name is read from the wrong place in the one `getattrlist` reply (an offset taken from the wrong end), so APFS reads as
 /// no type and every file on it joins nothing, or a name is read past the reply.
 #[test]

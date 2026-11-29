@@ -15,7 +15,7 @@ use std::ffi::{CStr, CString, OsStr, OsString};
 use std::fs::{File, OpenOptions};
 use std::io;
 use std::marker::PhantomData;
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
@@ -186,6 +186,11 @@ impl Folder {
             folder: self.fd.as_raw_fd(),
             _folder: PhantomData,
         })
+    }
+
+    /// The identity of the volume this folder is on, read from its descriptor (`volume::volume_identity_of`): the folder held, not whatever its path leads to now.
+    pub fn volume_identity(&self) -> Option<[u8; 16]> {
+        crate::volume::volume_identity_of(self.fd.as_fd())
     }
 
     /// What this folder is, by `fstat` on its descriptor: the same thing whatever its path now leads to.
