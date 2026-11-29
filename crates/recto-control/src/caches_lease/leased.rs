@@ -11,7 +11,7 @@
 
 use super::CachesLease;
 use crate::state::StatePaths;
-use recto_agent::index::{CacheUse, CachesRefused, Indexing, JobState, KeyUse, ReadOnlyCorpus};
+use recto_agent::index::{CacheUse, CachesRefused, DocKeyUse, Indexing, JobState, KeyUse, ReadOnlyCorpus};
 use recto_index::corpus::CorpusKey;
 use std::path::Path;
 use std::sync::OnceLock;
@@ -44,11 +44,10 @@ impl<'a> LeasedCorpus<'a> {
 
     /// The corpus with its key, loaded now: it can read or make `find.key` or call the Keychain, so only a command that asks for the key gets here.
     fn corpus(&self) -> &ReadOnlyCorpus {
-        self.corpus.get_or_init(|| {
-            ReadOnlyCorpus(
-                self.paths.corpus.clone(),
-                crate::find_keys::load(&crate::find_keys::plan(self.paths, crate::find_keys::Host::Cli)).key,
-            )
+        self.corpus.get_or_init(|| ReadOnlyCorpus {
+            root: self.paths.corpus.clone(),
+            key: crate::find_keys::load(&crate::find_keys::plan(self.paths, crate::find_keys::Host::Cli)).key,
+            documents: Some(std::sync::Arc::new(crate::doc_keys::DocKeys::new(self.paths))),
         })
     }
 }
@@ -59,6 +58,9 @@ impl Indexing for LeasedCorpus<'_> {
     }
     fn find_key(&self) -> Option<KeyUse<'_>> {
         if self.had() { self.corpus().find_key() } else { None }
+    }
+    fn document_key(&self, path: &Path) -> DocKeyUse<'_> {
+        if self.had() { self.corpus().document_key(path) } else { DocKeyUse::NoKey }
     }
     fn cache_use(&self) -> Option<CacheUse<'_>> {
         // `ReadOnlyCorpus`'s own answer, which needs no key.

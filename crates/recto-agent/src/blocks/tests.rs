@@ -104,7 +104,7 @@ fn a_world(indexed: bool) -> World {
     session.with(|session| session.open(&file.0).unwrap());
     World {
         session,
-        indexing: ReadOnlyCorpus(root.to_path_buf(), Some(FindKey::for_tests(5))),
+        indexing: ReadOnlyCorpus::for_tests(root.to_path_buf(), 5),
         host: Host {
             state: Mutex::new(GenState::Idle),
             wants: AtomicU32::new(0),
@@ -290,6 +290,9 @@ impl crate::index::Indexing for HeldIndexer<'_> {
     fn find_key(&self) -> Option<crate::index::KeyUse<'_>> {
         None
     }
+    fn document_key(&self, _path: &Path) -> crate::index::DocKeyUse<'_> {
+        crate::index::DocKeyUse::NoKey
+    }
     fn caches_refused(&self) -> Option<crate::index::CachesRefused> {
         Some(crate::index::CachesRefused::Removal)
     }
@@ -332,4 +335,62 @@ fn stale_blocks_found_during_a_removal_are_left() {
     assert_eq!(throw_away_and_ask(&held, world.file.0.as_path()), (NOT_MADE, None));
     assert!(header.exists(), "the blocks were thrown away during a removal");
     assert_eq!(world.host.wants.load(Ordering::SeqCst), 0, "blocks were asked for");
+}
+
+/// The indexer as it is when a key is forgotten between two looks: the document's key to its first ask, none yet after.
+struct KeyGone<'a>(&'a ReadOnlyCorpus, AtomicU32);
+
+impl crate::index::Indexing for KeyGone<'_> {
+    fn root(&self) -> &Path {
+        self.0.root()
+    }
+    fn find_key(&self) -> Option<crate::index::KeyUse<'_>> {
+        self.0.find_key()
+    }
+    fn document_key(&self, path: &Path) -> crate::index::DocKeyUse<'_> {
+        if self.1.fetch_add(1, Ordering::SeqCst) == 0 {
+            self.0.document_key(path)
+        } else {
+            crate::index::DocKeyUse::NotYet(recto_platform::find_key::Source::StateFile)
+        }
+    }
+    fn caches_refused(&self) -> Option<crate::index::CachesRefused> {
+        None
+    }
+    fn cache_use(&self) -> Option<crate::index::CacheUse<'_>> {
+        self.0.cache_use()
+    }
+    fn want(&self, _path: &Path, _key: CorpusKey) {}
+    fn job(&self, _key: CorpusKey) -> crate::index::JobState {
+        crate::index::JobState::Idle
+    }
+    fn load(&self) -> (u32, u32) {
+        (0, 0)
+    }
+}
+
+struct GoneWorld<'a>(&'a World, KeyGone<'a>);
+
+impl SessionAccess for GoneWorld<'_> {
+    type Loader = Pdf;
+    fn with<R>(&self, step: impl FnOnce(&mut Session<Pdf>) -> R) -> R {
+        self.0.with(step)
+    }
+    fn indexing(&self) -> Option<&dyn crate::index::Indexing> {
+        Some(&self.1)
+    }
+    fn blocking(&self) -> Option<&dyn Blocking> {
+        self.0.blocking()
+    }
+}
+
+/// Failure (review round 1, item 9): `wait blocks-ready` on an index whose document key was forgotten between the look that found it ready and the one that asks for blocks answers `needs_server` ("Blocks aren't made in this session"), which is false and ends the wait. It waits, and the next look finds things as they are.
+#[test]
+fn a_key_forgotten_between_two_looks_is_waited_for_not_refused() {
+    let world = a_world(true);
+    let gone = GoneWorld(&world, KeyGone(&world.indexing, AtomicU32::new(0)));
+    assert!(matches!(
+        check_condition(&gone, Condition::BlocksReady, &TabRef::Active, None),
+        ConditionState::Waiting
+    ));
 }

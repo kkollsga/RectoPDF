@@ -5,7 +5,7 @@
 
 use crate::Code;
 use crate::TabRef;
-use crate::index::{FileIndex, Indexing};
+use crate::index::{DocKeyUse, FileIndex, Indexing};
 use crate::{AgentError, SessionAccess, exit, parse_pages, select};
 use grep_matcher::Matcher;
 use grep_regex::{RegexMatcher, RegexMatcherBuilder};
@@ -16,7 +16,7 @@ use recto_platform::FileStamp;
 use recto_render_service::{DocRenderer, Policy, RenderFailure, ServiceConfig};
 use serde_json::{Value, json};
 use std::ops::Range;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 const DEFAULT_LIMIT: u32 = 20;
@@ -228,14 +228,27 @@ enum Unusable {
     Damaged,
     /// There's no key here to open it with, as on a thread that may not take one: read live, and nothing's thrown away (the security review of slices 2 and 3, F5).
     NoKey,
+    /// The document has no key (it was forgotten since the index was seen ready): the same, and said as the moment's cause, not as this program never keeping an index.
+    NotYet,
 }
 
 /// The corpus for this page, opened if it isn't the one that's open. One at a time, as with workers: a document of a thousand added files mustn't hold a thousand descriptors.
-fn corpus_for<'a>(open: &'a mut Option<(u16, ReadyCorpus)>, file: u16, key: CorpusKey, indexing: Option<&dyn Indexing>) -> Result<&'a ReadyCorpus, Unusable> {
+fn corpus_for<'a>(
+    open: &'a mut Option<(u16, ReadyCorpus)>,
+    file: u16,
+    path: &Path,
+    key: CorpusKey,
+    indexing: Option<&dyn Indexing>,
+) -> Result<&'a ReadyCorpus, Unusable> {
     if open.as_ref().is_none_or(|(open_file, _)| *open_file != file) {
         *open = None;
         let indexing = indexing.ok_or(Unusable::NoKey)?;
-        let find_key = indexing.find_key().ok_or(Unusable::NoKey)?;
+        // No key (or none yet for this document) is read page by page, and nothing is thrown away.
+        let find_key = match indexing.document_key(path) {
+            DocKeyUse::Key(find_key) => find_key,
+            DocKeyUse::NotYet(_) => return Err(Unusable::NotYet),
+            DocKeyUse::NoKey => return Err(Unusable::NoKey),
+        };
         let corpus = ReadyCorpus::open(&find_key, indexing.root(), key).map_err(|Damaged| Unusable::Damaged)?;
         *open = Some((file, corpus.ok_or(Unusable::Damaged)?));
     }
@@ -716,7 +729,7 @@ impl<'a> Reader<'a> {
         let Slot { buffer, live } = slot;
         let mut read_again_live = false;
         if let FileRoute::Index(key) = self.route_of(file, false) {
-            let read = match corpus_for(&mut self.corpus_open, file, key, self.indexing) {
+            let read = match corpus_for(&mut self.corpus_open, file, &source.path, key, self.indexing) {
                 // Pages it hasn't got are pages the file hasn't got: the same as a worker saying so.
                 Ok(corpus) if page >= corpus.pages() => {
                     self.used_index = true;
@@ -759,6 +772,12 @@ impl<'a> Reader<'a> {
                 Err(Unusable::NoKey) => {
                     self.corpus_open = None;
                     self.not_ready.push(FileIndex::Refused("no_find_key".to_string()));
+                    self.routes[usize::from(file)] = FileRoute::Scan;
+                }
+                // The same, said as a cause of the moment: this document's key is gone, which an agent can't tell from a Mac that is busy.
+                Err(Unusable::NotYet) => {
+                    self.corpus_open = None;
+                    self.not_ready.push(FileIndex::NotNow);
                     self.routes[usize::from(file)] = FileRoute::Scan;
                 }
             }
@@ -881,7 +900,7 @@ impl<'a> Reader<'a> {
     fn count(&mut self, file: u16, page: u32, query: &Query, slot: &mut Slot, folded: &mut String, found: &mut Found) -> Option<()> {
         let FileRoute::Index(key) = self.route_of(file, true) else { return None };
         let source = &self.plan.files[usize::from(file)];
-        let read = match corpus_for(&mut self.corpus_open, file, key, self.indexing) {
+        let read = match corpus_for(&mut self.corpus_open, file, &source.path, key, self.indexing) {
             Ok(corpus) if page >= corpus.pages() => {
                 found.uncounted += 1;
                 return Some(());
@@ -905,7 +924,7 @@ impl<'a> Reader<'a> {
                 throw_away_corpus(self.indexing, source, key);
                 return None;
             }
-            Err(Unusable::NoKey) => return None,
+            Err(Unusable::NoKey | Unusable::NotYet) => return None,
         }
         Some(())
     }
@@ -1417,6 +1436,8 @@ fn snippet(text: &str, start: usize, end: usize) -> String {
 
 #[cfg(test)]
 mod busy_tests;
+#[cfg(test)]
+mod document_key_tests;
 
 #[cfg(test)]
 mod tests {
@@ -1747,7 +1768,7 @@ mod tests {
                 tab: 1,
                 keys: None,
             },
-            indexing: crate::index::ReadOnlyCorpus(root, Some(recto_platform::find_key::FindKey::for_tests(1))),
+            indexing: crate::index::ReadOnlyCorpus::for_tests(root, 1),
         }
     }
 
@@ -1872,7 +1893,12 @@ mod tests {
             &recto_index::corpus::BuildLimits::default(),
         )
         .unwrap();
-        let for_now = crate::index::ReadOnlyCorpus(root.clone(), Some(recto_platform::find_key::FindKey::in_memory_for_now().unwrap()));
+        let for_now = crate::index::ReadOnlyCorpus {
+            root: root.clone(),
+            key: Some(recto_platform::find_key::FindKey::in_memory_for_now().unwrap()),
+            // As `DocKeys` answers a run whose lasting key is out of reach: the file holds the document's key, and none is handed out (`a_run_whose_lasting_key_is_out_of_reach_has_no_document_keys`, in `recto-control`).
+            documents: Some(std::sync::Arc::new(|_: &recto_platform::find_key::FindKey, _: &std::path::Path| None)),
+        };
         let (_, state) = crate::index::file_index(&for_now, &path, true);
         assert_eq!(state, crate::index::FileIndex::NotNow);
         assert!(
@@ -1900,6 +1926,9 @@ mod tests {
         }
         fn caches_refused(&self) -> Option<crate::index::CachesRefused> {
             None
+        }
+        fn document_key(&self, _path: &std::path::Path) -> crate::index::DocKeyUse<'_> {
+            crate::index::DocKeyUse::session_for_tests(self.find_key())
         }
         fn find_key(&self) -> Option<crate::index::KeyUse<'_>> {
             Some(crate::index::KeyUse::plain(&self.1))
@@ -1930,6 +1959,9 @@ mod tests {
         fn caches_refused(&self) -> Option<crate::index::CachesRefused> {
             None
         }
+        fn document_key(&self, _path: &std::path::Path) -> crate::index::DocKeyUse<'_> {
+            crate::index::DocKeyUse::session_for_tests(self.find_key())
+        }
         fn find_key(&self) -> Option<crate::index::KeyUse<'_>> {
             (self.asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0).then(|| crate::index::KeyUse::plain(&self.key))
         }
@@ -1953,7 +1985,7 @@ mod tests {
     fn no_key_to_open_a_corpus_with_throws_nothing_away() {
         let fixture = fixture("no-key", b"not a pdf at all", vec![Some(("a page that says needleword".to_string(), true))]);
         let once = KeyOnce {
-            root: fixture.indexing.0.clone(),
+            root: fixture.indexing.root.clone(),
             key: recto_platform::find_key::FindKey::for_tests(1),
             asked: std::sync::atomic::AtomicU32::new(0),
         };
@@ -1990,6 +2022,9 @@ mod tests {
         fn caches_refused(&self) -> Option<crate::index::CachesRefused> {
             None
         }
+        fn document_key(&self, _path: &std::path::Path) -> crate::index::DocKeyUse<'_> {
+            crate::index::DocKeyUse::session_for_tests(self.find_key())
+        }
         fn find_key(&self) -> Option<crate::index::KeyUse<'_>> {
             let first = self.asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0;
             Some(crate::index::KeyUse::plain(if first { &self.key } else { &self.wrong_key }))
@@ -2017,7 +2052,7 @@ mod tests {
         let pdf = recto_testpdf::pages(&[recto_testpdf::Page::new(recto_testpdf::text_lines(&["a page that says needleword"]))]);
         let fixture = fixture("held-damaged", &pdf, vec![Some(("a page that says needleword".to_string(), true))]);
         let held = Held {
-            root: fixture.indexing.0.clone(),
+            root: fixture.indexing.root.clone(),
             key: recto_platform::find_key::FindKey::for_tests(1),
             wrong_key: recto_platform::find_key::FindKey::for_tests(2),
             asked: std::sync::atomic::AtomicU32::new(0),

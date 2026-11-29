@@ -15,7 +15,7 @@
 //! stamp when stored identities were used: the stamp has no change time, and a file rewritten in place with its size and time put back is the same by it.
 
 use super::{HIT_REFS_NOTE, HIT_REFS_WITHDRAWN};
-use crate::index::Indexing;
+use crate::index::{DocKeyUse, Indexing};
 use recto_core::locator::{self, CharacterRange, Locator, Referrer, ScanCaps, Target, Unreferenceable};
 use recto_core::page_id;
 use recto_index::corpus::{CorpusKey, Identities, remove_identities};
@@ -91,7 +91,7 @@ pub(crate) enum Held {
 /// `None` where it can't be had, which is every hit's `file_unreadable`.
 fn open_held(path: &Path, stamp: FileStamp, corpus: Option<CorpusKey>, indexing: Option<&dyn Indexing>, caps: &ScanCaps) -> Option<Held> {
     if let Some((key, indexing)) = corpus.zip(indexing).filter(|_| caps.page == page_id::Caps::STANDARD)
-        && let Some(find_key) = indexing.find_key()
+        && let DocKeyUse::Key(find_key) = indexing.document_key(path)
     {
         match Identities::open(&find_key, indexing.root(), key) {
             Ok(Some(stored)) => return Some(Held::Stored(stored, key)),

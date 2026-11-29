@@ -187,6 +187,13 @@ impl Table {
         self.entries.is_empty()
     }
 
+    /// Every key and its id, for a test that reads what a state folder keeps of every document. Never built into a shipped program.
+    #[cfg(any(test, feature = "test-seams"))]
+    #[must_use]
+    pub fn keys_for_tests(&self) -> Vec<(KeyId, [u8; 32])> {
+        self.entries.iter().map(|entry| (entry.id, *entry.key)).collect()
+    }
+
     /// Where the document's entry is: by path hash, or failing that the first by (dev, ino).
     fn find(&self, doc: &Doc) -> Option<usize> {
         match self.entries.binary_search_by(|entry| entry.path.cmp(&doc.path)) {
@@ -210,6 +217,31 @@ impl Table {
         })
     }
 
+    /// Where the document's entry is, **unless it is past its time** (`expired`): an entry that is waits for the sweep, and is no key until then. Nothing brings one back.
+    fn live(&self, doc: &Doc, today: u32, limits: &Limits) -> Option<usize> {
+        self.find(doc).filter(|at| !expired(&self.entries[*at], today, limits))
+    }
+
+    /// [`Self::with_key`] for an entry that isn't past its time, with the day it was made or last used. An expired entry reads as none.
+    pub fn with_live_key<R>(&self, doc: &Doc, today: u32, limits: &Limits, use_it: impl FnOnce(KeyId, &[u8; 32], u32) -> R) -> Option<R> {
+        let entry = &self.entries[self.live(doc, today, limits)?];
+        Some(use_it(entry.id, &entry.key, entry.made))
+    }
+
+    /// The day the document's key was made or last used, when it has one that isn't past its time.
+    #[must_use]
+    pub fn made_of(&self, doc: &Doc, today: u32, limits: &Limits) -> Option<u32> {
+        self.live(doc, today, limits).map(|at| self.entries[at].made)
+    }
+
+    /// Says the document's key was used `today`: `made` never goes back, and a key past its time isn't brought back. Returns whether anything changed, which is when a write is due.
+    pub fn touch(&mut self, doc: &Doc, today: u32, limits: &Limits) -> bool {
+        let Some(at) = self.live(doc, today, limits) else { return false };
+        let changed = self.entries[at].made < today;
+        self.entries[at].made = self.entries[at].made.max(today);
+        changed
+    }
+
     /// The entry [`Self::with_key`] finds, or a new one: a key and an id from the OS's randomness, `made = today`. At the cap, the entry with the lowest `made` goes first (ties: the lowest path hash).
     ///
     /// **A match re-points the other identity** (design §(b)2): found by file, the entry takes the document's path hash (a file moved or renamed); found by path, it takes the document's device and inode when it has one (a file saved over), so the next lookup by either finds it. Both are changes to be written.
@@ -218,8 +250,16 @@ impl Table {
     ///
     /// Only when the OS gives no randomness, or the limits allow no entry.
     pub fn make(&mut self, doc: &Doc, today: u32, limits: &Limits) -> std::io::Result<KeyId> {
+        if let Some(at) = self.find(doc)
+            && expired(&self.entries[at], today, limits)
+        {
+            // Past its time: it is not brought back, and its place goes to a new key.
+            self.rebuild(0, |index, _| index != at);
+        }
         if let Some(at) = self.find(doc) {
             let id = self.entries[at].id;
+            // A build that seals under the key is a use of it.
+            self.entries[at].made = self.entries[at].made.max(today);
             self.repoint(at, doc);
             return Ok(id);
         }

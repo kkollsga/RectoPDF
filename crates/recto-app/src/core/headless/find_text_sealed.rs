@@ -47,7 +47,9 @@ fn no_word_of_a_document_is_on_disk_as_it_is() {
         assert!(!kept.contains(word), "`{word}` is in the state folder as it is");
     }
     let key = FindKey::from_state_file(&paths.root.join("find.key")).expect("the state folder's key");
-    let opened = recto_index::corpus::opened_text(&key, &paths.corpus, CorpusKey::of_file(&file).unwrap()).join("\n");
+    // Sealed under the document's own key, which the key file in the state folder holds.
+    let document = recto_control::doc_keys::DocKeys::new(&paths).key_of(&key, &file).expect("the document's key");
+    let opened = recto_index::corpus::opened_text(&document, &paths.corpus, CorpusKey::of_file(&file).unwrap()).join("\n");
     assert!(
         opened.contains("zephyr") && opened.contains("obsidian"),
         "the index the search read isn't the one on disk: {opened}"
@@ -61,7 +63,7 @@ fn no_word_of_a_document_is_on_disk_as_it_is() {
         Some(true),
         "the helper sealed with a key it said doesn't last"
     );
-    recto_index::corpus::remove_unreadable(&FindKey::in_memory().unwrap(), &paths.corpus);
+    recto_index::corpus::remove_unheld(&paths.corpus, FindKey::in_memory().unwrap().source().lasts(), |_| false);
     assert!(
         corpus.app.join("seal.bin").is_file(),
         "a run on a key in memory swept a corpus the lasting key sealed"

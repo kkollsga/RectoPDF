@@ -16,6 +16,7 @@ mod heads;
 
 use crate::commands::getting::{Form, Grain};
 use crate::commands::locating::{PageOrRef, Where};
+use crate::index::DocKeyUse;
 use crate::{AgentError, Code, Event, SessionAccess, TabRef, exit};
 use recto_core::locator::{self, Locator, Referrer, ScanCaps};
 use recto_index::blocks::unit;
@@ -69,7 +70,7 @@ fn changed() -> AgentError {
 /// The page from a finished index of this file's key, if there is one and the page has text in it.
 fn from_index<A: SessionAccess>(access: &A, path: &std::path::Path, file_page: u32) -> Option<PageRead> {
     let indexing = access.indexing()?;
-    let find_key = indexing.find_key()?;
+    let DocKeyUse::Key(find_key) = indexing.document_key(path) else { return None };
     let key = CorpusKey::of_file(path).ok()?;
     let corpus = std::sync::Arc::new(ReadyCorpus::open(&find_key, indexing.root(), key).ok()??);
     let mut buffer = Vec::new();

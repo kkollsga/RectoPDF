@@ -1,8 +1,8 @@
 //! **The store for each document's speed-copy key** (the simpler removal, S3): reads and writes the one file `recto_index::doc_keys` describes, checks it is fresh, and takes the lock for a write.
 //!
-//! **Not wired yet** (the simpler removal, S4a): S4b puts the page text under these keys and S5 the contents and sleep files. Nothing calls this in production.
+//! **Wired for the page text** (the simpler removal, S4b): the indexer makes a document's key when it builds, and every read of a corpus goes through [`doc_of`] and [`DocKeys::key_of`], which never make one. S5 puts the contents and sleep files under these keys too.
 //!
-//! **A call may wait on the disk and is never made on the UI thread.** A read costs one `stat` and, when the file has changed, a read of at most 86,086 bytes; a write waits for the lock for at most [`LOCK_PATIENCE`], then syncs the file to the drive.
+//! **A call may wait on the disk and is never made on the UI thread.** A read costs one `stat` and, when the file has changed, a read of at most 86,086 bytes; a write waits for the lock for at most [`LOCK_PATIENCE`], then syncs the file to the drive. **Every write is refused on the window's thread** (`Busy`), so no writer can wait there; and a read never writes: a key found old is said used again by whoever may wait ([`DocKeys::use_again_if_old`]).
 //!
 //! **Which table a call uses is the Find key's source.** A key bound to one corpus is refused before anything is read. A key that lasts (`Keychain`, `StateFile`) uses the file. [`Source::Memory`] uses memory only, and never touches the file or its folder. [`Source::MemoryForNow`] uses memory only too, since the file belongs to the lasting key, which is out of reach for now: `forget` and `expire` then say [`Unforgotten::OutOfReach`], because the file may still hold the document's key from an earlier run. So with the Keychain out of reach the keys live in memory only, and nothing they seal can be opened after RectoPDF quits (`PRIVACY.md`).
 //!
@@ -41,6 +41,9 @@ pub struct DocKeys {
     /// Told when a write starts to wait for the file lock: a test's, to know it is waiting.
     #[cfg(any(test, feature = "test-seams"))]
     waiting: Option<Box<dyn Fn() + Send + Sync>>,
+    /// Whether to act as the window's thread: a test's, since a test never runs on it.
+    #[cfg(any(test, feature = "test-seams"))]
+    as_the_window_thread: bool,
     /// Told when a `make` has written and not yet read back: a test's, to forget the key in between.
     #[cfg(any(test, feature = "test-seams"))]
     written: Option<Box<dyn Fn() + Send + Sync>>,
@@ -56,7 +59,12 @@ struct Cached {
     unread: Option<Unread>,
     /// The table of a key that doesn't last.
     memory: Table,
+    /// The last look at the file failed for a reason that says nothing about what it holds (not "no file" and not a refusal), so `table` is no answer to "is this key held".
+    failed: bool,
 }
+
+/// A key older than this many days (since it was made or last used) is used again by a read that finds it so: one write for a document a month at most.
+pub const REFRESH_AFTER_DAYS: u32 = 30;
 
 /// Why a key wasn't made.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -111,12 +119,23 @@ impl DocKeys {
                 table: Table::empty(),
                 unread: None,
                 memory: Table::empty(),
+                failed: false,
             }),
             #[cfg(any(test, feature = "test-seams"))]
             waiting: None,
             #[cfg(any(test, feature = "test-seams"))]
             written: None,
+            #[cfg(any(test, feature = "test-seams"))]
+            as_the_window_thread: false,
         }
+    }
+
+    /// Acts as if on the window's thread, where every write is refused.
+    #[cfg(any(test, feature = "test-seams"))]
+    #[must_use]
+    pub fn with_the_window_thread(mut self) -> Self {
+        self.as_the_window_thread = true;
+        self
     }
 
     /// Calls `hook` when a `make` has written its key and not yet read it back.
@@ -161,15 +180,20 @@ impl DocKeys {
 
     /// The document's key, given to `use_it` and never copied out. `None` when there is none, or the key is bound.
     pub fn read<R>(&self, wrap: &FindKey, doc: &Doc, use_it: impl FnOnce(KeyId, &[u8; 32]) -> R) -> Option<R> {
+        self.read_with_age(wrap, doc, |id, key, _| use_it(id, key))
+    }
+
+    /// [`Self::read`], with the day the key was made or last used as well. **A key past its 90 days reads as none** before any sweep has taken it, and nothing here or in a write brings it back.
+    pub fn read_with_age<R>(&self, wrap: &FindKey, doc: &Doc, use_it: impl FnOnce(KeyId, &[u8; 32], u32) -> R) -> Option<R> {
         if wrap.binding().is_some() {
             return None;
         }
         let mut cached = self.state();
         if !wrap.source().lasts() {
-            return cached.memory.with_key(doc, use_it);
+            return cached.memory.with_live_key(doc, today(), &LIMITS, use_it);
         }
         self.refresh(wrap, &mut cached);
-        cached.table.with_key(doc, use_it)
+        cached.table.with_live_key(doc, today(), &LIMITS, use_it)
     }
 
     /// The document's key: the one there is, or a new one. A new one is written to the file before this returns, when the Find key lasts.
@@ -184,11 +208,18 @@ impl DocKeys {
         let mut cached = self.state();
         if !wrap.source().lasts() {
             cached.memory.make(doc, today, &LIMITS).map_err(|_| Unmade::NoRandomness)?;
-            return cached.memory.with_key(doc, use_it).ok_or(Unmade::NoRandomness);
+            return cached
+                .memory
+                .with_live_key(doc, today, &LIMITS, |id, key, _| use_it(id, key))
+                .ok_or(Unmade::NoRandomness);
         }
         self.refresh(wrap, &mut cached);
-        if cached.table.is_current(doc) {
-            return cached.table.with_key(doc, use_it).ok_or(Unmade::NoRandomness);
+        // Used today already, so nothing is written: a build that seals under the key is a use of it, once a day.
+        if cached.table.is_current(doc) && cached.table.made_of(doc, today, &LIMITS).is_some_and(|made| made >= today) {
+            return cached
+                .table
+                .with_live_key(doc, today, &LIMITS, |id, key, _| use_it(id, key))
+                .ok_or(Unmade::NoRandomness);
         }
         // The write waits for the file lock and syncs, so it isn't done under the mutex. Two makes racing give one key: the second's write re-reads under the lock and finds the entry.
         drop(cached);
@@ -205,7 +236,10 @@ impl DocKeys {
         let mut cached = self.state();
         self.refresh(wrap, &mut cached);
         // Gone again: another process forgot it between the write and this read.
-        cached.table.with_key(doc, use_it).ok_or(Unmade::Forgotten)
+        cached
+            .table
+            .with_live_key(doc, today, &LIMITS, |id, key, _| use_it(id, key))
+            .ok_or(Unmade::Forgotten)
     }
 
     /// Forgets the document's key, by its path and by its file. Returns how many entries went, once the file is on the drive.
@@ -253,17 +287,17 @@ impl DocKeys {
         }
     }
 
-    /// Whether a key of this id is held.
-    pub fn holds(&self, wrap: &FindKey, id: KeyId) -> bool {
+    /// Whether a key of this id is held. `None` when that can't be said: a key bound to one corpus is no session's, and a file that couldn't be looked at (a failing drive) is not an empty table, so a sweep that asks removes nothing on it. (The start's own sweep, `evict`, still keeps corpora within 90 days and 2 GiB, and takes no key.)
+    pub fn holds(&self, wrap: &FindKey, id: KeyId) -> Option<bool> {
         if wrap.binding().is_some() {
-            return false;
+            return None;
         }
         let mut cached = self.state();
         if !wrap.source().lasts() {
-            return cached.memory.holds(id);
+            return Some(cached.memory.holds(id));
         }
         self.refresh(wrap, &mut cached);
-        cached.table.holds(id)
+        (!cached.failed).then(|| cached.table.holds(id))
     }
 
     /// What a forget or an expiry says when the key lives in memory only: done for [`Source::Memory`], and out of reach for [`Source::MemoryForNow`], whose file isn't ours to say anything about.
@@ -291,8 +325,17 @@ impl DocKeys {
 
     /// One `lstat` of the folder and one `stat` of the file, and a read only if the file isn't the one the cache was had from. A read that fails for a reason that isn't a refusal is not remembered, so the next use looks again.
     fn refresh(&self, wrap: &FindKey, cached: &mut Cached) {
-        let stamp = self.stamp();
-        if stamp == cached.seen {
+        let stamp = match self.stamp() {
+            Ok(stamp) => stamp,
+            Err(()) => {
+                cached.table = Table::empty();
+                cached.unread = None;
+                cached.seen = None;
+                cached.failed = true;
+                return;
+            }
+        };
+        if stamp == cached.seen && !cached.failed {
             return;
         }
         let read = match stamp {
@@ -304,19 +347,31 @@ impl DocKeys {
                 cached.table = table;
                 cached.unread = unread;
                 cached.seen = stamp;
+                cached.failed = false;
             }
             Err(_) => {
                 cached.table = Table::empty();
                 cached.unread = None;
                 cached.seen = None;
+                cached.failed = true;
             }
         }
     }
 
-    /// The file's stamp, if the folder is private to this user and the file is there: a link or an open folder at the folder's name is no file.
-    fn stamp(&self) -> Option<FileStamp> {
-        local::check_private_dir(self.file.parent()?).ok()?;
-        file_stamp(&self.file).ok()
+    /// The file's stamp, if the folder is private to this user and the file is there: a link or an open folder at the folder's name is no file, and nor is a file that isn't there. `Err` for a look that failed some other way (a failing drive), which says nothing of the file.
+    fn stamp(&self) -> Result<Option<FileStamp>, ()> {
+        let none = |error: &std::io::Error| matches!(error.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::PermissionDenied);
+        let Some(folder) = self.file.parent() else { return Ok(None) };
+        match local::check_private_dir(folder) {
+            Ok(()) => {}
+            Err(error) if none(&error) => return Ok(None),
+            Err(_) => return Err(()),
+        }
+        match file_stamp(&self.file) {
+            Ok(stamp) => Ok(Some(stamp)),
+            Err(error) if none(&error) => Ok(None),
+            Err(_) => Err(()),
+        }
     }
 
     /// The file as it is: its table, or an empty one and why it didn't read (a file that is damaged, another's, or refused is as good as none). `Err` for anything else, which says nothing about what the file holds.
@@ -364,6 +419,14 @@ impl DocKeys {
         true
     }
 
+    fn on_the_window_thread(&self) -> bool {
+        #[cfg(any(test, feature = "test-seams"))]
+        if self.as_the_window_thread {
+            return true;
+        }
+        recto_platform::thread::is_main_thread()
+    }
+
     #[cfg(any(test, feature = "test-seams"))]
     fn is_waiting(&self) {
         if let Some(hook) = &self.waiting {
@@ -377,6 +440,10 @@ impl DocKeys {
 
     /// A change to the file: under the lock, from the file as it is and not from the cache, written whole to the drive. **The cache's mutex isn't held** through the lock's wait or the syncs: it is taken only at the end, to install the table written with the stamp the file had while the lock was still held (so a later write by another process shows as a newer stamp, and the next read looks again).
     fn write(&self, wrap: &FindKey, change: impl FnOnce(&mut Table) -> std::io::Result<()>) -> Result<(), Failed> {
+        // Never on the window's thread: a write waits for a lock and syncs. It is refused there, as busy, for every writer.
+        if self.on_the_window_thread() {
+            return Err(Failed::Busy);
+        }
         if let Some(folder) = self.file.parent() {
             local::ensure_private_dir(folder).map_err(|error| Failed::Disk(error.kind()))?;
         }
@@ -401,7 +468,10 @@ impl DocKeys {
         change(&mut table).map_err(Failed::Change)?;
         let bytes = encode(&table, wrap).map_err(Failed::Change)?;
         local::write_private_file_durably(&self.file, &bytes).map_err(|error| Failed::Disk(error.kind()))?;
-        // The folder is in the caches already, so a failure to say so changes nothing.
+        // The folder is in the caches already, so a failure to say so changes nothing. It is what a backup tool and `PRIVACY.md` name, so it is marked as well as the file.
+        if let Some(folder) = self.file.parent() {
+            let _ = local::exclude_from_backups(folder);
+        }
         let _ = local::exclude_from_backups(&self.file);
         let seen = file_stamp(&self.file).ok();
         drop(lock);
@@ -409,7 +479,71 @@ impl DocKeys {
         cached.seen = seen;
         cached.table = table;
         cached.unread = None;
+        cached.failed = false;
         Ok(())
+    }
+}
+
+/// The document at `path` as the table knows it: its canonical path and the file's device and inode. `None` when the file can't be canonicalized or stamped, which is no document. One `canonicalize` and one `stat`.
+#[must_use]
+pub fn doc_of(path: &Path) -> Option<Doc> {
+    let canonical = std::fs::canonicalize(path).ok()?;
+    let stamp = file_stamp(&canonical).ok()?;
+    Some(Doc::of(&canonical, &stamp))
+}
+
+impl DocKeys {
+    /// The key of the document at `path`, as a Find key that is that document's. **Never makes one, and never writes:** `None` when it has none (a key past its time has none), or the file can't be looked at.
+    pub fn key_of(&self, wrap: &FindKey, path: &Path) -> Option<FindKey> {
+        self.key_and_age_of(wrap, path).map(|(key, _)| key)
+    }
+
+    /// [`Self::key_of`], with the day the key was made or last used, from the same look. The caller says a key over [`REFRESH_AFTER_DAYS`] old was used ([`Self::use_again_if_old`]), on a thread that may wait: a read never does.
+    pub fn key_and_age_of(&self, wrap: &FindKey, path: &Path) -> Option<(FindKey, u32)> {
+        let doc = doc_of(path)?;
+        self.read_with_age(wrap, &doc, |id, key, made| FindKey::for_document(wrap, id.0, key).map(|key| (key, made)))
+            .flatten()
+    }
+
+    /// Whether a key last used on `made` is old enough to be said used again.
+    #[must_use]
+    pub fn is_old(made: u32, today: u32) -> bool {
+        made.saturating_add(REFRESH_AFTER_DAYS) < today
+    }
+
+    /// Says the document's key was used `today` when it was last used (or made) over [`REFRESH_AFTER_DAYS`] ago, so a key expires 90 days after its last use. A key past its 90 days is not brought back. A failed write changes nothing: the next read finds it old again.
+    pub fn use_again_if_old(&self, wrap: &FindKey, doc: &Doc, today: u32) {
+        if wrap.binding().is_some() || !wrap.source().lasts() {
+            return;
+        }
+        let old = {
+            let mut cached = self.state();
+            self.refresh(wrap, &mut cached);
+            cached.table.made_of(doc, today, &LIMITS).is_some_and(|made| Self::is_old(made, today))
+        };
+        if old {
+            let _ = self.write(wrap, |table| {
+                table.touch(doc, today, &LIMITS);
+                Ok(())
+            });
+        }
+    }
+
+    /// Forgets the key of the document at `path`, for a build that was refused and keeps no page text. `false` when it had none or couldn't be forgotten.
+    pub fn forget_key_of(&self, wrap: &FindKey, path: &Path) -> bool {
+        doc_of(path).is_some_and(|doc| self.forget(wrap, &doc).is_ok_and(|gone| gone > 0))
+    }
+
+    /// The key of the document at `path`: the one there is, or a new one, written before this returns when the Find key lasts. `None` for any reason it isn't had (no such file, the lock busy, the drive failing).
+    pub fn make_key_of(&self, wrap: &FindKey, path: &Path) -> Option<FindKey> {
+        let doc = doc_of(path)?;
+        self.make(wrap, &doc, today(), |id, key| FindKey::for_document(wrap, id.0, key)).ok().flatten()
+    }
+}
+
+impl recto_agent::index::DocumentKeys for DocKeys {
+    fn read(&self, wrap: &FindKey, path: &Path) -> Option<FindKey> {
+        self.key_of(wrap, path)
     }
 }
 

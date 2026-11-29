@@ -71,7 +71,7 @@ mod sealed;
 use crate::chrome::{EdgeLine, stored};
 use crate::select::PageText;
 use crate::{hidden_report, read_page};
-pub use plain::{plain_corpora_may_be_there, remove_plain_corpora, remove_unreadable};
+pub use plain::{plain_corpora_may_be_there, remove_plain_corpora, remove_unheld, sealed_by_a_lasting_key};
 use recto_platform::find_key::FindKey;
 use recto_platform::local;
 use recto_proto::{CharBox, CharRecord};
@@ -445,6 +445,30 @@ pub enum DiskState {
     },
 }
 
+/// The longest code a helper's report or a refusal marker may give, which is longer than any it does.
+pub const MAX_REPORT_CODE: usize = 48;
+
+/// Whether this is a code a helper may say: a short word of lower-case letters, digits and `_`. **The one check** for what a hostile document's helper says (`read_report`) and for what it left on the disk (the refusal marker), so nothing a document says reaches an answer.
+#[must_use]
+pub fn is_a_report_code(code: &str) -> bool {
+    (1..=MAX_REPORT_CODE).contains(&code.len()) && code.bytes().all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_')
+}
+
+/// The code a refusal marker says, or `unknown` for one that isn't a code: a marker anyone who can write there could have made says nothing but that it was refused.
+fn marker_code(paths: &CorpusPaths) -> Option<String> {
+    let refused = read_json(&paths.refused)?;
+    Some(refused["code"].as_str().filter(|code| is_a_report_code(code)).unwrap_or("unknown").to_string())
+}
+
+/// The code a document was refused for, when it was (a password, a size, a volume). Read with no key: the marker is no text, and a refused document keeps no key (so this is what says it was refused, for as long as the marker lasts).
+pub fn refusal_code(root: &Path, key: CorpusKey) -> Option<String> {
+    let paths = CorpusPaths::new(root, key);
+    if !paths.folders_are_private(root) {
+        return None;
+    }
+    marker_code(&paths)
+}
+
 /// A corpus this key can't open, sealed by another run's key or damaged, reads as nothing: a build throws it away and starts again.
 pub fn disk_state(find_key: &FindKey, root: &Path, key: CorpusKey) -> DiskState {
     let paths = CorpusPaths::new(root, key);
@@ -459,7 +483,7 @@ pub fn disk_state(find_key: &FindKey, root: &Path, key: CorpusKey) -> DiskState 
     {
         return DiskState::Ready(summary);
     }
-    if let Some(code) = read_json(&paths.refused).and_then(|refused| refused["code"].as_str().map(str::to_string)) {
+    if let Some(code) = marker_code(&paths) {
         return DiskState::Refused(code);
     }
     if seal.is_none()

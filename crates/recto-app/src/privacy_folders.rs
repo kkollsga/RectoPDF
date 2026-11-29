@@ -48,6 +48,13 @@ const FOLDERS: &[Folder] = &[
         claimed_out_of_spotlight: false,
         named_in_notice_as: "which files RectoPDF opened and saved",
     },
+    // The document keys' file (S4b).
+    Folder {
+        at: "keys.noindex",
+        claimed_out_of_backups: true,
+        claimed_out_of_spotlight: true,
+        named_in_notice_as: "the documents' keys",
+    },
     Folder {
         at: "corpus.noindex",
         claimed_out_of_backups: true,

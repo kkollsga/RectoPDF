@@ -11,7 +11,7 @@ fn key(number: u8) -> CorpusKey {
 
 fn job(number: u8) -> IndexJob {
     IndexJob {
-        path: PathBuf::from(format!("/nowhere/{number}.pdf")),
+        path: std::env::current_exe().expect("the test program is a file that exists"),
         key: key(number),
     }
 }
@@ -158,7 +158,7 @@ fn folders(prefix: &str) -> (recto_testpdf::TempDir, PathBuf, corpus::CorpusPath
 /// Every starter of the indexer, asked of one that's turned away (held, or without the caches lease): nothing runs, nothing's queued, no thread starts, no key is handed out, no use is counted, and no mark or claim is written.
 fn assert_every_starter_refuses(indexer: &Indexer, root: &Path, paths: &corpus::CorpusPaths, runs: &AtomicU32) {
     indexer.ask(job(1));
-    Indexing::want(indexer, Path::new("/nowhere/2.pdf"), key(2));
+    Indexing::want(indexer, &std::env::current_exe().unwrap(), key(2));
     // A sweep is due on a fresh indexer: asking for one starts the thread.
     assert!(indexer.0.lock().sweep_due);
     indexer.note_asked();

@@ -124,7 +124,7 @@ pub(super) fn headings_of_page<A: SessionAccess>(access: &A, file: &TabFile, key
         return (Vec::new(), HeadingsAt::PageEnd);
     };
     let sections = Sections::with_tops(contents.0.entries(), |entry| recto_session::entry_place(entry, file.placed()));
-    let (place, at) = match block_place(access, key, anchor) {
+    let (place, at) = match block_place(access, file.path(), key, anchor) {
         Some(place) => (place, HeadingsAt::Block),
         None => (
             Place {
@@ -138,9 +138,9 @@ pub(super) fn headings_of_page<A: SessionAccess>(access: &A, file: &TabFile, key
 }
 
 /// The place of the stored block that holds a hit's first character, as the paragraph grain finds its block.
-fn block_place<A: SessionAccess>(access: &A, key: CorpusKey, anchor: &Anchor<'_>) -> Option<Place> {
+fn block_place<A: SessionAccess>(access: &A, path: &std::path::Path, key: CorpusKey, anchor: &Anchor<'_>) -> Option<Place> {
     let (first, chars) = anchor.hit?;
-    let stored = crate::blocks::stored_now(access, key)?;
+    let stored = crate::blocks::stored_now(access, path, key)?;
     let blocks = unit::in_reading_order(stored.page(anchor.file_page, chars).ok()?.blocks, chars);
     let block = &blocks[unit::block_holding(&blocks, first)?];
     let frame = recto_core::page_id::page_frame(anchor.opened.reader(), anchor.opened.map(), anchor.file_page);

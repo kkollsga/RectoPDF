@@ -535,11 +535,16 @@ fn budget_index(invocation: &Invocation) -> Result<Value, AgentError> {
         // A key of this run's own: the folder goes when it ends.
         let find_key =
             recto_platform::find_key::FindKey::in_memory().map_err(|_| AgentError::new(Code::INDEX_FAILED, "No key could be made.", exit::FAILED))?;
+        // The document's key, made as the app makes it, so what's measured is what the app does.
+        let documents = std::sync::Arc::new(recto_control::doc_keys::DocKeys::beside(&root));
+        let doc_key = documents
+            .make_key_of(&find_key, &file)
+            .ok_or_else(|| AgentError::new(Code::INDEX_FAILED, "No key could be made.", exit::FAILED))?;
         let build = recto_control::indexing::build_now(
             &file,
             key,
             &root,
-            &find_key,
+            &doc_key,
             if foreground {
                 Priority::Inherited
             } else {
@@ -554,7 +559,11 @@ fn budget_index(invocation: &Invocation) -> Result<Value, AgentError> {
                 exit::FAILED,
             ));
         }
-        let corpus = recto_agent::index::ReadOnlyCorpus(root.clone(), Some(find_key));
+        let corpus = recto_agent::index::ReadOnlyCorpus {
+            root: root.clone(),
+            key: Some(find_key),
+            documents: Some(documents),
+        };
         let mut session = recto_control::quiet::session_on(&paths, DrawableLoader);
         recto_agent::run(
             &mut session,

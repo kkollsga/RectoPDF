@@ -181,7 +181,7 @@ fn a_hit_in_a_stored_block_is_read_at_the_blocks_place_and_otherwise_at_the_foot
     build.finish(&BlocksTally::default()).unwrap();
     let access = Indexed {
         session,
-        indexing: crate::index::ReadOnlyCorpus(root.to_path_buf(), Some(FindKey::for_tests(5))),
+        indexing: crate::index::ReadOnlyCorpus::for_tests(root.to_path_buf(), 5),
     };
     let hit_at = |page: u32, chars: (u32, u32)| {
         let made = crate::locating::reference(&access, &TabRef::Active, page, Some(chars)).expect("a reference to characters");

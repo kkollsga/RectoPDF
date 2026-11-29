@@ -5,6 +5,7 @@
 //! queued or running, or after it was refused or failed, asking again starts nothing. Nothing here waits: one key, one ready-file read, one header open.
 
 use crate::generated::GenState;
+use crate::index::DocKeyUse;
 use crate::{AgentError, Code, ConditionState, SessionAccess, TabRef, exit};
 use recto_index::blocks::map::Shape;
 use recto_index::corpus::{self, CorpusKey, DiskState, ReadyCorpus, StoredBlocks};
@@ -62,9 +63,9 @@ fn stored(find_key: &FindKey, root: &Path, key: CorpusKey) -> Option<StoredBlock
 }
 
 /// The stored blocks of this file as it is now, if there are some. **Never asks for them:** a read that only uses them where they are (`get` of a hit) starts nothing.
-pub(crate) fn stored_now<A: SessionAccess>(access: &A, key: CorpusKey) -> Option<StoredBlocks> {
+pub(crate) fn stored_now<A: SessionAccess>(access: &A, path: &Path, key: CorpusKey) -> Option<StoredBlocks> {
     let indexing = access.indexing()?;
-    let find_key = indexing.find_key()?;
+    let DocKeyUse::Key(find_key) = indexing.document_key(path) else { return None };
     stored(&find_key, indexing.root(), key)
 }
 
@@ -102,7 +103,9 @@ pub(crate) fn readable<A: SessionAccess>(access: &A, path: &Path) -> Readable {
     let (Some(indexing), Some(blocking)) = (access.indexing(), access.blocking()) else {
         return not_made;
     };
-    let Some(find_key) = indexing.find_key() else { return not_made };
+    let DocKeyUse::Key(find_key) = indexing.document_key(path) else {
+        return not_made;
+    };
     let Ok(key) = CorpusKey::of_file(path) else { return not_made };
     if !matches!(corpus::disk_state(&find_key, indexing.root(), key), DiskState::Ready(_)) {
         return not_made;
@@ -216,13 +219,16 @@ pub(crate) fn look<A: SessionAccess>(access: &A, tab: &TabRef) -> ConditionState
     let (Some(indexing), Some(blocking)) = (access.indexing(), access.blocking()) else {
         return ConditionState::Failed(no_blocking());
     };
-    let Some(find_key) = indexing.find_key() else {
-        return ConditionState::Failed(no_blocking());
-    };
     let (file, keyed) = match crate::reading::tab_file_keyed(access, tab) {
         Ok(found) => found,
         Err(error) if error.code == Code::NO_SUCH_TAB && error.exit != exit::AMBIGUOUS => return ConditionState::Waiting,
         Err(error) => return ConditionState::Failed(error),
+    };
+    let find_key = match indexing.document_key(&keyed.path) {
+        DocKeyUse::Key(find_key) => find_key,
+        // The index was just seen ready, so its key was forgotten between the two looks: another look finds it as it is then.
+        DocKeyUse::NotYet(_) => return ConditionState::Waiting,
+        DocKeyUse::NoKey => return ConditionState::Failed(no_blocking()),
     };
     if let Some(found) = stored(&find_key, indexing.root(), keyed.key) {
         return ConditionState::Met(ready_json(file.id(), found.made()));

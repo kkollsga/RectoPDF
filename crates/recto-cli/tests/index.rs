@@ -299,7 +299,7 @@ fn start_helper(file: &Path, root: &Path, key: CorpusKey) -> std::process::Child
         .unwrap();
     let line = serde_json::json!({ "file": file, "root": root, "key": key.hex() }).to_string() + "\n";
     // As the session hands it: a key bound to this corpus alone, never the session's own.
-    recto_index::seal::grant_for(&find_key_of(root), key)
+    recto_index::seal::grant_for(&make_doc_key(root, file), key)
         .unwrap()
         .write_to(child.stdin.as_mut().unwrap())
         .unwrap();
@@ -312,11 +312,42 @@ fn find_key_of(root: &Path) -> recto_platform::find_key::FindKey {
     recto_platform::find_key::FindKey::from_state_file(&root.parent().unwrap().join("find.key")).unwrap()
 }
 
+/// The document's own key, as the app makes it: the one in the state folder's key file, or a new one written there.
+fn make_doc_key(root: &Path, file: &Path) -> recto_platform::find_key::FindKey {
+    recto_control::doc_keys::DocKeys::beside(root)
+        .make_key_of(&find_key_of(root), file)
+        .expect("the document's key")
+}
+
+/// Every document's key the state folder holds: what a test needs to read what the folder keeps of documents it no longer has the files of.
+fn doc_keys_of(root: &Path) -> Vec<recto_platform::find_key::FindKey> {
+    let session = find_key_of(root);
+    let Ok(Some(bytes)) = recto_platform::local::read_private_file(&recto_control::state::doc_keys_beside(root), recto_index::doc_keys::MAX_FILE_BYTES as u64)
+    else {
+        return Vec::new();
+    };
+    let Ok(table) = recto_index::doc_keys::decode(&bytes, &session, &recto_index::doc_keys::LIMITS) else {
+        return Vec::new();
+    };
+    table
+        .keys_for_tests()
+        .into_iter()
+        .filter_map(|(id, key)| recto_platform::find_key::FindKey::for_document(&session, id.0, &key))
+        .collect()
+}
+
+/// How far a corpus under construction has got, when it is one.
+fn partial_pages(root: &Path, key: CorpusKey) -> Option<u32> {
+    doc_keys_of(root)
+        .iter()
+        .find_map(|doc_key| match recto_index::corpus::disk_state(doc_key, root, key) {
+            recto_index::corpus::DiskState::Partial { pages_done } => Some(pages_done),
+            _ => None,
+        })
+}
+
 fn pages_done(root: &Path, key: CorpusKey) -> u32 {
-    match recto_index::corpus::disk_state(&find_key_of(root), root, key) {
-        recto_index::corpus::DiskState::Partial { pages_done } => pages_done,
-        _ => 0,
-    }
+    partial_pages(root, key).unwrap_or(0)
 }
 
 /// Failure: a killed indexer leaves something unusable: a search answers from half a document, the session refuses to go on, or the next build starts over or comes out different. **It's killed with SIGKILL partway, for real,** and then: the search still reads pages and is right, and the next build goes on from there and comes out the same as an unbroken one.
@@ -957,7 +988,7 @@ fn corpus_with_a_failed_page(state: &State, file: &TempPdf, page: u32) {
     };
     state.paths.prepare().unwrap();
     let built = recto_index::corpus::build(
-        &find_key_of(&state.paths.corpus),
+        &make_doc_key(&state.paths.corpus, &file.0),
         &state.paths.corpus,
         key,
         &mut feed,
@@ -1009,11 +1040,14 @@ fn index_or_mixed_matches_scan(state: &State, args: &[&str]) {
 /// What a corpus folder keeps of documents, as their key reads it: every corpus's text opened with the state folder's key (it's sealed, so a look at the bytes can't see it), and every file's bytes as they are, for what isn't sealed (an agent's folder, the notes beside the corpora). For a test that a document's words are kept, or gone.
 fn kept_text_under(folder: &Path) -> String {
     let mut found = text_under(folder, true);
-    let find_key = find_key_of(folder);
+    let doc_keys = doc_keys_of(folder);
     for entry in std::fs::read_dir(folder).into_iter().flatten().flatten() {
         if let Some(key) = entry.file_name().to_str().and_then(CorpusKey::from_hex) {
-            for text in recto_index::corpus::opened_text(&find_key, folder, key) {
-                found.push_str(&text);
+            // Each corpus opens with the key of its document and no other.
+            for doc_key in &doc_keys {
+                for text in recto_index::corpus::opened_text(doc_key, folder, key) {
+                    found.push_str(&text);
+                }
             }
         }
     }
@@ -1264,7 +1298,7 @@ fn lowering_to_off_stops_indexing() {
         std::thread::sleep(Duration::from_millis(10)); // ratchet: poll
     }
     assert!(
-        matches!(recto_index::corpus::disk_state(&find_key_of(&root), &root, running_key), recto_index::corpus::DiskState::Partial { pages_done } if pages_done < 1200),
+        partial_pages(&root, running_key).is_some_and(|pages_done| pages_done < 1200),
         "it kept writing at Off, to the end"
     );
     assert!(!kept_text_under(&root).contains("offqueuedword"), "a waiting file got written at Off");
