@@ -1,5 +1,7 @@
 # Safe removal: retention and transaction design
 
+**Superseded (2026-11-29).** The owner decided on a simpler removal (`docs/OWNER-RULES.md`, "Copies of a document, and removal"). The walk, the purges, the cache surveys and purge, the record's store and encoding, and resume and abandon described below were taken out in S1 of that work; Clear Leftovers and the ledger follow in S2. The gate now looks for the record's name and reads nothing. This document is kept for its history until the new design replaces it.
+
 Design draft, 2026-11-18. Read against RectoPDF `bf700492`'s worktree base, the current `SPEC.md` and owner decisions. No removal command, new writer or deletion is implemented by this document. Proposed interfaces and budgets below need review before code.
 
 The first tool should remove **explicitly selected metadata, attachment and action categories**, with truthful counts and exclusions. Region redaction is a separate content-transformation problem. Both need the same retention transaction before either can claim a completed removal.
