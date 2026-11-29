@@ -6,7 +6,8 @@
 //!
 //! **The launch gate is in the same value.** If an unfinished removal's record (or anything unreadable at its name) is in the state folder when the lock is taken, the lock is never
 //! had in this process: neither queue sweeps, builds or writes, and the old file's text isn't built back before the removal finishes. One look, after the lock, as
-//! `Leases::take` looks after its locks, and kept as the record store keeps its gate.
+//! `Leases::take` looks after its locks, and kept as the record store keeps its gate. A removal's walk looks again once it has ended
+//! ([`CachesLease::look_again`]), so a process that was gated at launch, or by the quiet's drop while the record was still there, can use the caches again.
 //!
 //! **Memory and handles (rule 1).** One descriptor for the process while it's `Shared` or `NotHad`, none while it's `Gated` or `Unopened`; no thread, timer or buffer.
 //!
@@ -101,6 +102,21 @@ impl CachesLease {
             Self::gate_looked_at(file, &self.root)
         } else {
             State::NotHad(file)
+        }
+    }
+
+    /// **Only a removal's walk calls this**, after `RetireBarrier`: a lease that was `Gated` (the record was there at the launch, or at the quiet's drop, which
+    /// comes at `ReleaseLeases`, before the record is retired) opens its lock file and tries the shared lock once, looking at the gate as `have` does. The record
+    /// gone, the lease is `Shared`; still there, it is `Gated` again; the lock held elsewhere, it is `NotHad`, which `have` tries again. A file that can't be opened
+    /// leaves it `Gated`. **Every other state is left as it is**, and nothing here waits, takes the exclusive lock (that is [`CachesQuiet`](crate::removal_store::CachesQuiet)'s
+    /// alone, so `a_lease_is_taken_exclusively_only_by_the_quiet` is untouched) or touches a lease a quiet holds.
+    #[allow(dead_code)] // The walk (command slice part 4) is its caller; until then only its test is.
+    pub(crate) fn look_again(&self) {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if matches!(*state, State::Gated)
+            && let Ok(file) = local::open_private_lock_file(&self.lock_path())
+        {
+            *state = self.regained(file);
         }
     }
 
