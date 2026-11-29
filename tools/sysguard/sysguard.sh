@@ -9,7 +9,7 @@
 # Levels, from `kern.memorystatus_level` (the % of memory macOS considers available):
 #   ok        > WARN_FREE (25)
 #   warn      <= 25 %, or swap > 4 GB, or 1-min load > 3x cores: printed, nothing is touched
-#   critical  <= CRIT_FREE (12) %, or swap > 8 GB: this project's heavy jobs are stopped, newest
+#   critical  <= CRIT_FREE (12) %, or swap > 8 GB while free is also <= WARN_FREE: this project's heavy jobs are stopped, newest
 #             first, until memory is back above WARN_FREE: `cargo test` / `cargo build` / rustc /
 #             test binaries / bench_client / seedwell daemons started from this repo (or a folder
 #             in SYSGUARD_EXTRA). Nothing else on the Mac is ever touched; colima is reported,
@@ -31,6 +31,20 @@ OURS="${REPO_ROOT}|seedwell-qa|$(echo "$REPO_ROOT" | tr / -)/${SYSGUARD_EXTRA:+|
 free_pct() { sysctl -n kern.memorystatus_level; }
 swap_mb() { sysctl -n vm.swapusage | awk '{for(i=1;i<=NF;i++) if($i=="used") {v=$(i+2); sub(/M/,"",v); sub(/,/,".",v); print int(v)}}'; }
 load1() { sysctl -n vm.loadavg | awk '{gsub(",",".",$2); print $2}'; }
+
+# The level for free %, swap MB and the 1-min load. Swap alone never makes it critical: macOS keeps swap allocated long after
+# the pressure has gone (2026-11-29: 68% free with 15.7 GB of swap read as critical all afternoon, and builds of this project and
+# of another one were stopped with memory to spare). Swap counts toward critical only while free memory is low as well.
+level_of() {
+  local f="$1" s="${2:-0}" l="$3" level=ok
+  awk -v l="$l" -v n="$NCPU" 'BEGIN{exit !(l > 3*n)}' && level=warn
+  { [ "$f" -le "$WARN_FREE" ] || [ "$s" -gt 4096 ]; } && level=warn
+  { [ "$f" -le "$CRIT_FREE" ] || { [ "$s" -gt 8192 ] && [ "$f" -le "$WARN_FREE" ]; }; } && level=critical
+  echo "$level"
+}
+
+# `sysguard.sh --level FREE SWAP LOAD` prints the level only (for tools/sysguard/sysguard-test.sh).
+if [ "${1:-}" = --level ]; then level_of "$2" "$3" "$4"; exit 0; fi
 
 # Heavy processes of ours, newest (highest pid) first: "pid rss_mb command".
 ours_heavy() {
@@ -56,10 +70,7 @@ last=""
 echo "$(date +%T) sysguard: warn <= ${WARN_FREE}% free, critical <= ${CRIT_FREE}% free, every ${INTERVAL}s, log $LOG"
 while true; do
   f=$(free_pct); s=$(swap_mb); l=$(load1)
-  level=ok
-  awk -v l="$l" -v n="$NCPU" 'BEGIN{exit !(l > 3*n)}' && level=warn
-  { [ "$f" -le "$WARN_FREE" ] || [ "${s:-0}" -gt 4096 ]; } && level=warn
-  { [ "$f" -le "$CRIT_FREE" ] || [ "${s:-0}" -gt 8192 ]; } && level=critical
+  level=$(level_of "$f" "${s:-0}" "$l")
   line="$(date +%T) $level free ${f}% swap ${s}MB load ${l}"
   echo "$line" >> "$LOG"
   if [ "$level" != "$last" ]; then
