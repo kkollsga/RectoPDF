@@ -828,6 +828,7 @@ ReaderCounts.pub viewport_steps: u64
 ReaderReport (pub struct)
 ReaderReport.(pub Value)
 Removal (pub struct, derives Clone, Copy)
+Removal::pub fn publish(&self, old: Option<FileStamp>) -> u32
 Removal::pub fn raise_floors(&self) -> u32
 Renew (pub(crate) enum, derives Clone, Copy, Debug, PartialEq, Eq)
 Running (pub(super) struct, derives Debug)
@@ -960,6 +961,7 @@ fn (pub(crate)) pub(crate) fn not_found(reader: &mut Reader, tab: u32, serial: u
 fn (pub(crate)) pub(crate) fn on_dark_paper(reader: &mut Reader) -> Option<(Vec<(PathBuf, u32)>, u64)>
 fn (pub(crate)) pub(crate) fn pages_on_show(reader: &mut Reader) -> Option<(Vec<(std::path::PathBuf, u32)>, u64)>
 fn (pub(crate)) pub(crate) fn picked(reader: &Reader) -> Option<(u32, ImagePick)>
+fn (pub(crate)) pub(crate) fn publish(reader: &mut Reader, old: Option<FileStamp>) -> u32
 fn (pub(crate)) pub(crate) fn put_hidden(sets: &mut HiddenSets, tab: u32, file: PathBuf, set: Option<Arc<HiddenAnnots>>) -> Vec<u32>
 fn (pub(crate)) pub(crate) fn raise_floors(reader: &mut Reader) -> u32
 fn (pub(crate)) pub(crate) fn redraw_own_pages(reader: &mut Reader, tab: u32, file_pages: &[u32])
