@@ -16,8 +16,8 @@
 mod names;
 
 use super::backups::{self, Finder};
+use super::history_pins::Pins;
 use super::placing::{self, Maps};
-use super::purge::Pins;
 use names::Kind;
 use recto_core::removal::{ArtifactKey, Format, Found, Lineage, Owner, Refusal, Sides, Store, Survey, TargetMode};
 use recto_platform::folder::{Entry, Folder, Opened};

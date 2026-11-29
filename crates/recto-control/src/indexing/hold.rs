@@ -46,7 +46,7 @@ impl Drop for IndexHold {
 }
 
 impl IndexHold {
-    /// Lets go of this session's agent claims (each `.session` lock unlocked, then closed; nothing renamed). Called by [`CachesQuiet::quiesce`](crate::removal_store::caches::CachesQuiet::quiesce)
+    /// Lets go of this session's agent claims (each `.session` lock unlocked, then closed; nothing renamed). Called by [`CachesQuiet::quiesce`](crate::removal_store::CachesQuiet::quiesce)
     /// once the caches' lock is held exclusively, and by nothing else: a walk that stops at the generator or at another process keeps them.
     pub(crate) fn let_go_of_claims(&self) {
         let mut inner = self.0.0.lock();

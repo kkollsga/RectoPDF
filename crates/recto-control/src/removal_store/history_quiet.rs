@@ -1,5 +1,4 @@
-//! **The proof that the history's writers are quiet** (`docs/design/removal.md` §10 "Step 4 (quiescence) design"): [`HistoryQuiet`], which [`super::purge_history`]
-//! can't be called without, as `purge_caches` can't be called without a `CachesQuiet`.
+//! **The proof that the history's writers are quiet** (`docs/design/removal.md` §10 "Step 4 (quiescence) design"): [`HistoryQuiet`], which the quiesce hands on.
 //!
 //! It is made from two things of one state folder: this process's record store held for a removal ([`RemovalHold`]: it writes, renames and deletes nothing there)
 //! and the clear's [`Leases`] (their windowless lock, `run/session-windowless.lock`, is the windowless store's own record lock, so no `recto serve` keeps a

@@ -7,6 +7,7 @@ mod backups;
 #[cfg(target_os = "macos")]
 pub mod barrier;
 mod caches;
+mod caches_quiet;
 #[cfg(test)]
 mod copy_fixtures;
 #[cfg(test)]
@@ -14,6 +15,8 @@ mod coverage_tests;
 #[cfg(test)]
 mod destinations_tests;
 pub mod gate;
+mod history_pins;
+mod history_quiet;
 mod journals;
 pub mod ledger;
 pub mod leftovers;
@@ -29,12 +32,14 @@ mod writer_temps;
 
 pub use backups::{survey_backups, survey_backups_pinned};
 pub use caches::purge::{CacheRoots, purge_caches};
-pub use caches::quiet::CachesQuiet;
 pub use caches::{CacheTarget, caches_are_clear, survey_caches, survey_caches_to_clear};
+pub use caches_quiet::CachesQuiet;
+pub use history_pins::Pins;
+pub use history_quiet::HistoryQuiet;
 pub use journals::{survey_journals, survey_journals_pinned};
 pub use legacy_session::survey_legacy_sessions;
 pub use library::survey_library;
-pub use purge::{HistoryQuiet, HistoryRoots, Pins, PurgeStop, Purged, VolumeNow, ack, purge_history};
+pub use purge::{HistoryRoots, PurgeStop, Purged, VolumeNow, ack, purge_history};
 pub use record::{survey_record, survey_record_pinned};
 pub use update_copy::survey_update_copy;
 pub use writer_temps::survey_writer_temps;

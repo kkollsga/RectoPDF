@@ -22,15 +22,14 @@ mod names;
 #[cfg(test)]
 mod pins;
 pub mod purge;
-pub mod quiet;
 /// The fixtures are shared with the coverage gate (`removal_store/coverage_tests.rs`).
 #[cfg(test)]
 pub(crate) mod tests;
 
 use super::backups::{self, Finder};
+use super::history_pins::Pins;
 use super::leftovers::pin::tree_accepting;
 use super::placing;
-use super::purge::Pins;
 use recto_core::removal::{ArtifactKey, DESIGN_LIMITS, Format, Found, Lineage, Owner, Refusal, Side, Sides, Store, Survey, TargetMode};
 use recto_index::corpus::CorpusKey;
 use recto_platform::folder::{Entry, Folder, Identity, Kind, Opened, Tree};

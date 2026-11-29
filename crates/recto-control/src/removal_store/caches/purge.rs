@@ -17,8 +17,8 @@
 //! - **The older build's `corpus`** is a level deeper than a pin holds, so it goes child by child: each child by its own tree (a file by a look and an unlink),
 //!   then `corpus` itself, looked at again, as a folder.
 
-use super::quiet::CachesQuiet;
 use super::{CacheCaps, TREE_ENTRIES, is_plain_cache_entry, names, plain_tree_in};
+use crate::removal_store::CachesQuiet;
 use crate::removal_store::journals;
 use crate::removal_store::purge::{Place, PurgeStop, Purged, Seams, VolumeNow, check_pins, differs, purge_files, stop_of, synced};
 use recto_core::removal::{ArtifactKey, Pin, PinKind, Refusal, Store};

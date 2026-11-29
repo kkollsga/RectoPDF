@@ -25,13 +25,13 @@ const SIX: [Store; 6] = [
 
 /// A state root with both sessions' journals folders and a backups folder, holding the six stores' files of two documents: the target (`MINE`, version 7) and
 /// another (`THEIRS`, version 8).
-pub(super) struct Rig {
-    pub(super) dir: TempDir,
-    pub(super) backups: PathBuf,
+pub(crate) struct Rig {
+    pub(crate) dir: TempDir,
+    pub(crate) backups: PathBuf,
 }
 
 impl Rig {
-    pub(super) fn new() -> Self {
+    pub(crate) fn new() -> Self {
         let dir = root();
         let backups = dir.join("backups.noindex");
         std::fs::create_dir(&backups).unwrap();
@@ -48,14 +48,14 @@ impl Rig {
         Self { dir, backups }
     }
 
-    pub(super) fn roots(&self) -> HistoryRoots<'_> {
+    pub(crate) fn roots(&self) -> HistoryRoots<'_> {
         HistoryRoots {
             state_root: self.dir.path(),
             backups: &self.backups,
         }
     }
 
-    pub(super) fn volume(&self) -> VolumeNow {
+    pub(crate) fn volume(&self) -> VolumeNow {
         VolumeNow {
             root: 0,
             dev: std::fs::metadata(self.dir.path()).unwrap().dev(),
@@ -63,7 +63,7 @@ impl Rig {
     }
 
     /// What is left of the six stores, as `<folder>/<name>`.
-    pub(super) fn files(&self) -> BTreeSet<String> {
+    pub(crate) fn files(&self) -> BTreeSet<String> {
         let mut found = BTreeSet::new();
         for (label, path) in [
             ("session", folder(&self.dir)),
@@ -149,7 +149,7 @@ fn purge_all(rig: &Rig, s: &Surveyed, p: &Plan, pins: &Pins) -> Vec<Result<Purge
 }
 
 /// The target's journal step, which holds both sessions' journals.
-pub(super) fn journal_step(rig: &Rig) -> (Vec<(ArtifactKey, Pin)>, Surveyed) {
+pub(crate) fn journal_step(rig: &Rig) -> (Vec<(ArtifactKey, Pin)>, Surveyed) {
     let (s, pins) = surveyed(rig, TargetMode::Save);
     let p = plan_of(&s);
     let mut found = steps(&s, &p, &pins, Store::Journal);

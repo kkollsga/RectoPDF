@@ -87,7 +87,7 @@ fn a_quiet_is_refused_while_another_process_uses_the_caches_and_made_after_it_ha
     let mut child = std::process::Command::new(std::env::current_exe().expect("this test binary"))
         .args([
             "--exact",
-            "removal_store::caches::quiet::tests::the_other_process_holds_the_caches_until_its_stdin_closes",
+            "removal_store::caches_quiet::tests::the_other_process_holds_the_caches_until_its_stdin_closes",
             "--nocapture",
             "--test-threads=1",
         ])
