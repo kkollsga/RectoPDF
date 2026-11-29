@@ -164,6 +164,9 @@ pub trait Candidate {
     fn discard(&mut self, folder: &Path, file: &CandidateFile) -> bool;
 }
 
+/// The mounted volumes with a real UUID: device and UUID, as `recto_platform::volume::real_volumes_mounted` gives them.
+type Mounted = Vec<(u64, [u8; 16])>;
+
 /// What a test sees of the walk, and may stop. `false` stops the walk where it is, as a crash would (but with everything let go).
 pub trait Watch {
     /// Called at each step before the barrier's: `step` is the step's index in the plan. [`Moment::Acknowledged`] is not asked for the barrier's own step: past
@@ -185,7 +188,7 @@ pub trait Watch {
 
     /// A test's: the mounts as the walk reads them, in place of the Mac's table.
     #[cfg(test)]
-    fn mounts(&self) -> Option<Option<Vec<(u64, [u8; 16])>>> {
+    fn mounts(&self) -> Option<Option<Mounted>> {
         None
     }
 }
@@ -231,7 +234,8 @@ pub enum Left {
     Nothing,
     /// A record `barrier::begin` left (cut short after its rename, or its first slot reaching the drive) and `abandon` could not take away: the holds stay,
     /// with the candidate, for the caller to keep for the process's life (part 7), and the gate withholds at the next launch.
-    Record(Quieting),
+    /// Boxed: a stop is the rare path and `Stopped` is returned by every step.
+    Record(Box<Quieting>),
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -345,7 +349,7 @@ fn quiesce_all(plan: &Plan, progress: &mut Progress, quieting: &mut Quieting, wr
 }
 
 /// The mounts as the walk reads them: the Mac's table, or a test's.
-fn mounts(_watch: &dyn Watch) -> Option<Vec<(u64, [u8; 16])>> {
+fn mounts(_watch: &dyn Watch) -> Option<Mounted> {
     #[cfg(test)]
     if let Some(given) = _watch.mounts() {
         return given;
@@ -505,7 +509,7 @@ pub fn begin<A: Copy + Eq>(
             let cut = matches!(error, BeginError::NotDurable | BeginError::Stopped);
             let left = if cut && !taken_away(asked.at.state_root, &plan) {
                 written.file = None;
-                Left::Record(quieting)
+                Left::Record(Box::new(quieting))
             } else {
                 Left::Nothing
             };

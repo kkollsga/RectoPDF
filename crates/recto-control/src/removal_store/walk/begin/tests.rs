@@ -133,22 +133,25 @@ impl Candidate for TestCandidate {
     }
 }
 
+/// Something to run at a step: its index, the moment and what to do.
+type Run<'a> = (u32, Moment, Box<dyn FnMut() + 'a>);
+
 /// What a test does at the walk's steps: stops it, or runs something, and sets the deadline and the mounts.
 #[derive(Default)]
 struct Hooks<'a> {
     stop_at: Option<(u32, Moment)>,
-    run_at: Option<(u32, Moment, Box<dyn FnMut() + 'a>)>,
+    run_at: Option<Run<'a>>,
     limit: Option<Duration>,
     barrier: Option<barrier::Point>,
-    mounts: Option<Option<Vec<(u64, [u8; 16])>>>,
+    mounts: Option<Option<Mounted>>,
 }
 
 impl Watch for Hooks<'_> {
     fn at(&mut self, step: u32, moment: Moment) -> bool {
-        if let Some((at, when, run)) = &mut self.run_at {
-            if (*at, *when) == (step, moment) {
-                run();
-            }
+        if let Some((at, when, run)) = &mut self.run_at
+            && (*at, *when) == (step, moment)
+        {
+            run();
         }
         self.stop_at != Some((step, moment))
     }
