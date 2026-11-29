@@ -94,10 +94,15 @@ impl Indexer {
 }
 
 impl Shared {
+    /// Whether the caches are refused now: the indexer is held, or the lease isn't had. The one test `begin_use`, `made_agent_folder` and `caches_refused` go by.
+    pub(super) fn refused(&self, inner: &Inner) -> bool {
+        inner.on_hold || !self.caches.have()
+    }
+
     /// Counts one use of the key, unless the indexer is held: then none, and the answer is no key, at once.
     pub(super) fn begin_use(&self) -> Option<()> {
         let mut inner = self.lock();
-        if inner.on_hold || !self.caches.have() {
+        if self.refused(&inner) {
             return None;
         }
         inner.uses += 1;

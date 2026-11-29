@@ -3,14 +3,15 @@
 //! use it. Without the lease (a removal's record in the state folder, or its lock held by another process) `find_key` and `cache_use` are `None`, so a search reads pages as it
 //! does with no key, and `index clear` is refused as a removal's own clear is (`removal_under_way_clear`), and nothing opens a corpus (which writes `app/used`) or deletes one.
 //!
-//! An `Unopened` lease (the state folder was refused) reads the same way, which is untrue but rare: `run_here`'s other steps fail on that folder first.
+//! An `Unopened` lease (the state folder or the lock file was refused) reads the same way, but says so: [`Indexing::caches_refused`] is `Unopened` for it and `Removal` for
+//! every other lease that isn't had, so `index clear` and an agent's folder name the lock that couldn't be opened and not a removal that isn't there.
 //!
 //! Every method is forwarded by hand, as `KeyInHand` does, so a method added to [`Indexing`] has to be said here too. Those of [`ReadOnlyCorpus`] that don't look at its key are said
 //! without building it, because building it loads the key.
 
 use super::CachesLease;
 use crate::state::StatePaths;
-use recto_agent::index::{CacheUse, Indexing, JobState, KeyUse, ReadOnlyCorpus};
+use recto_agent::index::{CacheUse, CachesRefused, Indexing, JobState, KeyUse, ReadOnlyCorpus};
 use recto_index::corpus::CorpusKey;
 use std::path::Path;
 use std::sync::OnceLock;
@@ -62,6 +63,10 @@ impl Indexing for LeasedCorpus<'_> {
     fn cache_use(&self) -> Option<CacheUse<'_>> {
         // `ReadOnlyCorpus`'s own answer, which needs no key.
         self.had().then(CacheUse::plain)
+    }
+    fn caches_refused(&self) -> Option<CachesRefused> {
+        // Looks only: a lease not yet taken is not refused, and none is taken here.
+        self.lease.get().and_then(CachesLease::refusal)
     }
     fn made_agent_folder(&self, _key: CorpusKey) -> bool {
         self.had()

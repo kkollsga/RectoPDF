@@ -23,6 +23,15 @@ pub enum JobState {
     Failed(String),
 }
 
+/// Why a use of the caches is refused right now.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CachesRefused {
+    /// A removal holds the caches, the lease is gated by a removal's record, or another process holds the lock exclusively.
+    Removal,
+    /// The caches lock couldn't be opened, so nothing here will ever use the caches.
+    Unopened,
+}
+
 /// How a session gets its documents indexed. Asking mustn't block: this is called from a command, and building is someone else's thread.
 pub trait Indexing: Send + Sync {
     /// Where corpora live.
@@ -31,6 +40,8 @@ pub trait Indexing: Send + Sync {
     fn find_key(&self) -> Option<KeyUse<'_>>;
     /// A use of the caches for something that only deletes. It takes no key. `None` at once while a removal holds the caches. Hold it until the last delete.
     fn cache_use(&self) -> Option<CacheUse<'_>>;
+    /// Why [`find_key`](Self::find_key) and [`cache_use`](Self::cache_use) are `None`, if it is the caches that are refused. Looks and takes nothing. `Removal` while a removal holds the caches, the lease is gated, or another process holds the lock exclusively; `Unopened` when the lease couldn't be opened; `None` when a use would be had.
+    fn caches_refused(&self) -> Option<CachesRefused>;
     /// An agent's folder is being made for this file's corpus, which lives only for this session: it's kept from the sweep, and set aside when the session ends.
     /// `false` when a removal holds the caches and nothing of this session's was marked or claimed: the folder isn't to be written then.
     fn made_agent_folder(&self, _key: CorpusKey) -> bool {
@@ -68,6 +79,9 @@ impl Indexing for ReadOnlyCorpus {
     }
     fn cache_use(&self) -> Option<CacheUse<'_>> {
         Some(CacheUse::plain())
+    }
+    fn caches_refused(&self) -> Option<CachesRefused> {
+        None
     }
     fn want(&self, _path: &Path, _key: CorpusKey) {}
     fn job(&self, _key: CorpusKey) -> JobState {
@@ -287,6 +301,24 @@ fn removal_under_way_clear() -> AgentError {
     AgentError::new(Code::REMOVAL_BUSY, "A removal is under way, so nothing was cleared.", exit::BUSY)
 }
 
+/// The caches' lock couldn't be opened, so `recto index clear` deleted nothing.
+fn caches_unopened_clear() -> AgentError {
+    AgentError::new(
+        Code::WRITE_FAILED,
+        "RectoPDF couldn't open its index's lock, so nothing was cleared.",
+        exit::FAILED,
+    )
+}
+
+/// The caches' lock couldn't be opened, so an agent's folder wasn't written.
+fn caches_unopened_folder() -> AgentError {
+    AgentError::new(
+        Code::WRITE_FAILED,
+        "RectoPDF couldn't open its index's lock, so the folder wasn't written.",
+        exit::FAILED,
+    )
+}
+
 /// A removal holds the caches, so an agent's folder wasn't written.
 fn removal_under_way_folder() -> AgentError {
     AgentError::new(Code::REMOVAL_BUSY, "A removal is under way, so the folder wasn't written.", exit::BUSY)
@@ -313,11 +345,12 @@ fn make_agent_folder(indexing: &dyn Indexing, file: &TabFile) -> Result<(), Agen
         return Ok(());
     };
     let Some(find_key) = indexing.find_key() else {
-        return Err(AgentError::new(
-            Code::INDEX_FAILED,
-            "This program keeps no index, so there's no folder to write from.",
-            exit::FAILED,
-        ));
+        return Err(match indexing.caches_refused() {
+            Some(CachesRefused::Unopened) => caches_unopened_folder(),
+            Some(CachesRefused::Removal) => removal_under_way_folder(),
+            // The corpus was just seen ready, with a key, so a refusal now is one that began between the two reads (a removal took the caches): it can't mean "keeps no index". Try again.
+            None => removal_under_way_folder(),
+        });
     };
     // Before it's made: a sweep running meanwhile leaves it, and the session's end sets it aside.
     if !indexing.made_agent_folder(key) {
@@ -325,7 +358,11 @@ fn make_agent_folder(indexing: &dyn Indexing, file: &TabFile) -> Result<(), Agen
     }
     match corpus::ensure_agent_folder(&find_key, indexing.root(), key, &corpus::BuildLimits::default()) {
         Ok(_) | Err(corpus::AgentFolderError::NotReady) => Ok(()),
-        Err(corpus::AgentFolderError::Busy) => Err(AgentError::new(Code::BUSY, "This document's index is being written right now.", exit::BUSY)),
+        Err(corpus::AgentFolderError::Busy) => Err(AgentError::new(
+            Code::BUSY,
+            "This document's index is in use right now. Try again in a moment.",
+            exit::BUSY,
+        )),
         Err(corpus::AgentFolderError::TooLarge) => {
             Err(
                 AgentError::new(Code::TOO_LARGE, "This document has too many pages for a folder of one file each.", exit::FAILED)
@@ -493,7 +530,10 @@ pub(crate) fn clear<A: SessionAccess>(access: &A, tab: &TabRef, all: bool) -> Re
     let indexing = access.indexing().ok_or_else(no_indexing)?;
     // Held to the last delete, past the contents' clear: a removal waits for it, and none starts while it's out.
     let Some(_clearing) = indexing.cache_use() else {
-        return Err(removal_under_way_clear());
+        return Err(match indexing.caches_refused() {
+            Some(CachesRefused::Unopened) => caches_unopened_clear(),
+            _ => removal_under_way_clear(),
+        });
     };
     let failed = || AgentError::new(Code::WRITE_FAILED, "The index folder couldn't be cleared.", exit::FAILED);
     if all {

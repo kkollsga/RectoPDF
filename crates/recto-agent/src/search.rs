@@ -1898,6 +1898,9 @@ mod tests {
         fn root(&self) -> &std::path::Path {
             &self.0
         }
+        fn caches_refused(&self) -> Option<crate::index::CachesRefused> {
+            None
+        }
         fn find_key(&self) -> Option<crate::index::KeyUse<'_>> {
             Some(crate::index::KeyUse::plain(&self.1))
         }
@@ -1923,6 +1926,9 @@ mod tests {
     impl Indexing for KeyOnce {
         fn root(&self) -> &std::path::Path {
             &self.root
+        }
+        fn caches_refused(&self) -> Option<crate::index::CachesRefused> {
+            None
         }
         fn find_key(&self) -> Option<crate::index::KeyUse<'_>> {
             (self.asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0).then(|| crate::index::KeyUse::plain(&self.key))
@@ -1980,6 +1986,9 @@ mod tests {
     impl Indexing for Held {
         fn root(&self) -> &std::path::Path {
             &self.root
+        }
+        fn caches_refused(&self) -> Option<crate::index::CachesRefused> {
+            None
         }
         fn find_key(&self) -> Option<crate::index::KeyUse<'_>> {
             let first = self.asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0;
