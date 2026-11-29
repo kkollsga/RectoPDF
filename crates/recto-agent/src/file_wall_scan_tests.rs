@@ -158,7 +158,7 @@ const OPENS_OUTSIDE_THE_WALL: &[(&str, usize, &str)] = &[
         1,
         "the four roots of a removal (state root, backups, corpus, contents) the caller of `volumes_of` names (`pub`, with no production caller yet), each opened \
          through the folder helper (no link followed at its last part, a folder of this user's only) and `fstat`ed for its device, never listed or read; its \
-         volume's UUID is read by path with one `getattrlist`, no file opened: never a document",
+         volume's UUID is read from that folder's descriptor with one `fgetattrlist`: never a document",
     ),
     (
         "recto-control/src/removal_store/writer_temps.rs",
