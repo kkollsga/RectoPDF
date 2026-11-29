@@ -174,6 +174,9 @@ pub struct Recorded {
     facts: BarrierFacts,
     /// Each artifact's key, in plan order (artifact id `n` is at position `n - 1`, as in `facts.pins`): a resume names what to purge by them.
     keys: Vec<ArtifactKey>,
+    /// The artifacts and the stores searched, as the decoder read them (moved in, not copied): what the plan was made from, which a resumed walk needs again.
+    artifacts: Vec<Artifact>,
+    complete: StoreSet,
     layout: Layout,
     acked: u32,
     /// The SHA-256 the record carries over its header and body: the file is the same one when this is.
@@ -201,6 +204,13 @@ impl Recorded {
     pub fn key(&self, id: ArtifactId) -> Option<ArtifactKey> {
         let at = (id.0 as usize).checked_sub(1)?;
         self.keys.get(at).copied()
+    }
+
+    /// The survey the record was made from, whole: the plan made from `surveyed().inventory()` has this record's digest, which decoding already checked
+    /// (a record that rebuilds to another digest is `Damaged`). A resumed walk reads each artifact's key and store from it. Clones the artifacts and keys (at the
+    /// 8,192 cap about 320 KiB), held for a resumed walk only.
+    pub fn surveyed(&self) -> Surveyed {
+        Surveyed::recorded(self.complete, self.artifacts.clone(), self.keys.clone())
     }
 
     /// The keys and pins of what one step acts on, for a purge (see `wanted`); `None` if any has no key or no pin.
@@ -595,7 +605,8 @@ fn parse(body: &[u8], slots: u32) -> Option<Recorded> {
     if !c.done() || !pins_fit(&artifacts, &pins, roots.len()) {
         return None;
     }
-    let inventory = Inventory::with_history(StoreSet(complete), &artifacts, &keys, true);
+    let complete = StoreSet(complete);
+    let inventory = Inventory::with_history(complete, &artifacts, &keys, true);
     let plan = super::plan(&Request::new(kinds, mode, signed), &inventory, &limits).ok()?;
     let last = plan.steps.len().checked_sub(1)?;
     if plan.digest != digest
@@ -622,6 +633,8 @@ fn parse(body: &[u8], slots: u32) -> Option<Recorded> {
             pins,
         },
         keys,
+        artifacts,
+        complete,
         layout: Layout {
             base,
             slots_at: slots_at as u32,

@@ -489,3 +489,19 @@ fn a_step_with_an_artifact_that_has_no_pin_or_key_has_no_list() {
     let empty = r.plan.steps().iter().find(|s| r.plan.artifacts(s).is_empty()).unwrap();
     assert_eq!(wanted(&r.plan, empty, &key_of, &r.facts.pins), Some(vec![]));
 }
+
+/// Catches a resumed walk that can't rebuild what it was made from: the survey a record gives back makes a plan with the record's digest, and each id's
+/// key is the one the survey had (so an artifact list dropped, a store set not kept, or a key list off by one is seen).
+#[test]
+fn a_record_gives_back_the_survey_it_was_made_from() {
+    let r = rig();
+    let rec = pending(&r.encode().unwrap().bytes);
+    let again = rec.surveyed();
+    let plan = super::super::plan(&request(TargetMode::Save, false), &again.inventory(), &rec.limits()).expect("the survey plans");
+    assert_eq!(plan.digest(), r.plan.digest());
+    assert_eq!(plan.digest(), rec.plan().digest());
+    for id in 1..=r.surveyed.inventory().artifacts().len() as u32 {
+        assert_eq!(again.key(ArtifactId(id)), r.surveyed.key(ArtifactId(id)), "artifact {id}");
+    }
+    assert_eq!(again.key(ArtifactId(0)), None);
+}
