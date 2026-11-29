@@ -166,7 +166,7 @@ pub trait Candidate {
 }
 
 /// How many mounts the walk reads: a design limit (`docs/design/removal.md` §10, "Command slice part 3 as built"). A Mac has a dozen; more is refused.
-const MOUNT_CAP: usize = 128;
+pub(super) const MOUNT_CAP: usize = 128;
 
 /// The mounted volumes with a real UUID: device and UUID, as `recto_platform::volume::real_volumes_mounted` gives them.
 type Mounted = Vec<(u64, [u8; 16])>;
@@ -362,7 +362,7 @@ fn quiesce_all(plan: &Plan, progress: &mut Progress, quieting: &mut Quieting, wr
 }
 
 /// The mounts as the walk reads them: the Mac's table, or a test's.
-fn mounts(_watch: &dyn Watch) -> Option<Mounted> {
+pub(super) fn mounts(_watch: &dyn Watch) -> Option<Mounted> {
     #[cfg(test)]
     if let Some(given) = _watch.mounts() {
         return given;

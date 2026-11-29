@@ -7,6 +7,8 @@
 mod after;
 #[cfg(target_os = "macos")]
 mod begin;
+#[cfg(target_os = "macos")]
+mod resume;
 mod survey;
 
 #[cfg(target_os = "macos")]
