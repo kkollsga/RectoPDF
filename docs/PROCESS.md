@@ -745,3 +745,40 @@ What went wrong, and what changes:
 - **macOS's inspection tools hang (2026-11-29 afternoon).** `sample` on a plain `sleep` I started gave no answer in 25 s, twice, an hour apart. `recto-cli::compare comparisons_leave_no_views_behind` counts live views with `heap`, so it hangs to nextest's 300 s, three of three runs on `build/removal-command1` (once alone at load 4–5). That branch touches only `recto-core` and `recto-control` internals. Until the tools work, no full check passes and nothing merges. A restart (or `coresymbolicationd` restarted) is the owner's; I sent no signal to a system process. Two lessons:
   - a test that runs an outside tool needs its own deadline and a reason when it misses it, not nextest's 300 s with no evidence;
   - with merges blocked by the machine, the next part of the same slice is built on the reviewed, unmerged branch (part 2 on part 1's tip), and merges after it in order. No other track starts.
+
+## Process review, 2026-11-29 evening (6 merges since the night review: 4d-2, 4d-3, and the command slice's parts 1–4 in one merge; one worker throughout)
+
+- **Progress against the plan:** removal step 4 finished (4d-2 and 4d-3, morning). The command slice was designed by Opus into 8 parts, and parts 1–4 (the walk's doors, the pinned survey, the walk to the barrier and past it) were built, reviewed and merged by evening. Nothing in production calls the walk yet; parts 5–7 wire resume, abandon, the app and the command, and part 8 closes the D3b item.
+- **Full runs:** 15 on the six branches, about 2.4 hours of check time (`check.sh --runs`). Waste:
+  - 7 runs could only fail on the machine (macOS's `heap` hung; the compare test timed out each time).
+  - 3 failed on guard lists the briefs hadn't named (part 2's wall entry, missing and then out of order; part 3's gate guard). Briefs since name the lists and the exact text.
+  - 2 failed on the compile gate before counting.
+  - 1 failed on an unrelated `select` test that didn't reproduce in 10 like-ci rounds (in PLAN).
+- **Reviews:** one Opus round per branch, each finding something real that went in before the merge:
+  - 4d-2: a view behind on its stamp kept removed pages; it is now matched by inode alone.
+  - Part 1: a swapped `removal/` folder passed both resume doors.
+  - Part 2: the UUID was read by path, and the volumes weren't bound to the survey.
+  - Part 3: a record could be left behind on an I/O error; an unreadable mount was skipped; snapshots counted as copies.
+  - Part 4: `VerifyRetired` didn't look at three stores.
+
+  No branch needed a second round. The reviews keep finding security edges in code built from exact briefs, so they stay on Opus.
+- **Workers:** Sonnet, each sent back once, none twice for judgement.
+
+  | Branch | Tokens | Tool calls |
+  |---|---|---|
+  | 4d-2 | 264k | |
+  | 4d-3 | 216k | |
+  | Part 1 | 214k | |
+  | Part 2 | 223k | |
+  | Part 3 | 366k | 129 |
+  | Part 4 | 309k | 92 |
+
+  Parts 3 and 4, a day each in the brief, took about 80–100 minutes each, fix round included (task times from the agents' reports). The designer (Opus) wrote 4 briefs at about 400–600k tokens in all; its briefs needed no rework but the guard lists.
+- **CI:** green on every push. The longest job was 15:37–15:48, against a five-run median of 15:37 and a budget of 21:00.
+- **Machine:** the memory gate held one check for about 70 minutes, with another project's iOS Simulator at about 340 processes. `heap`/`sample` hung for most of the afternoon and recovered by themselves before 16:00. No system process was signalled.
+- **Changes:**
+  - Briefs name the guard lists their change meets, and the worktree's start point.
+  - A stop matrix in the normal suite is capped at about a dozen legs, with the whole matrix `#[ignore]`d.
+  - The compare test's `heap` gets its own deadline (PLAN).
+  - The three general lessons are in the guide §8.1.
+- **Owner questions open:** A (the kept session after a finished removal), B (who may finish or abandon one), the clipboard after a redaction, the two Q1 sentences and Q2. Parts 5–6 don't wait on them; part 7 waits on B and A.

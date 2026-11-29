@@ -1560,6 +1560,18 @@ workers with its own dates said to the owner.
   copies). `check.sh` sweeps the tests' temp root of anything older than a day. **Never sweep a folder other programs
   share** (the system temp folder, `~/Library`, a synced folder) without the user's OK; delete only what you made.
 - A fresh test binary can wait for a macOS security scan on its first run; that's not a hang.
+- **A test that runs an outside tool gives it its own deadline.** A test that called `heap` with no deadline of its own sat
+  to the runner's 300 s every time macOS's inspection tools hung (`sample` hung on a plain `sleep` too), and left no
+  evidence: the full check failed on the machine for most of a day and blocked every merge. Bound the tool's call, and
+  on a miss fail at once saying which tool didn't answer, so the failure names the machine and not the code.
+- **A brief names the guard lists its change will meet.** A list a test holds (every open outside a sandbox wall, who may
+  read a record) finds a new caller at the full check, which costs a run each time: one slice lost three of its runs
+  this way, two of them to one entry that went in out of order. When a change adds an open, a reader or a caller a guard
+  counts, the brief names the entry and its exact text, and the reviewer checks it clause by clause.
+- **When merges are blocked by the machine, the next part builds on the reviewed branch.** With the full check unable
+  to pass for a day, four parts of one slice were built and reviewed each on the last one's tip, then merged in one go
+  once the check passed; nothing else started, and each brief named its start point (a worktree started without one
+  began at `main`).
 
 ### 8.2 The user's own app
 
