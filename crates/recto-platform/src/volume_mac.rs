@@ -135,44 +135,61 @@ fn real(seen: Volume) -> Option<[u8; 16]> {
     (TYPES_WITH_A_REAL_UUID.contains(&seen.fs_type.as_slice()) && seen.uuid != [0; 16]).then_some(seen.uuid)
 }
 
-/// How many mounts `real_volumes_mounted` reads at most: a design limit (`docs/design/removal.md` §10, "Command slice part 3 as built"). A Mac has a dozen. The buffer
-/// is `cap` `statfs` (about 2 KiB each), held for the call only.
-pub const MOUNT_CAP: usize = 128;
-
-/// How many mounts the kernel's table holds now (`getfsstat` with no buffer, `MNT_NOWAIT`: its cached table, so a stalled network mount can't hang it).
+/// How many mounts the kernel's table holds now (`getfsstat` with no buffer): for a test, which sets the cap to the number of mounts and to one fewer.
+#[cfg(test)]
 pub(crate) fn mount_count() -> Option<usize> {
     // SAFETY: a null buffer of size 0 asks only for the number of mounts.
     let count = unsafe { libc::getfsstat(std::ptr::null_mut(), 0, libc::MNT_NOWAIT) };
     usize::try_from(count).ok()
 }
 
-/// Every mounted volume that has a real UUID of its own (`apfs` and `hfs`), as its device number (`f_fsid.val[0]`, which is `st_dev` for a file on it, as
-/// `Folder::identity` reads it) and its UUID. A volume attached from a block copy of another has the other's UUID (see the table above), so two
-/// entries with one UUID are a disk and its copy mounted together. `None` when the table can't be read or has more than `cap` mounts: the caller must then
-/// not trust that nothing is mounted twice. Two `getfsstat`s, then one `getattrlist` (no open) for each mount of those two types only, so a mount of another
-/// type is never asked about. Off the UI thread: a mount's `getattrlist` can wait on the disk.
-pub fn real_volumes_mounted(cap: usize) -> Option<Vec<(u64, [u8; 16])>> {
-    if mount_count()? > cap {
-        return None;
+/// What one mount adds to `real_volumes_mounted`'s table: nothing (a type with no UUID of its own, a snapshot of a volume, or an all-zero UUID), its device and
+/// UUID, or `Err(Unreadable)` for a mount of a type that has a UUID whose UUID can't be read: the table can't be said to be whole then, and the caller must
+/// refuse rather than go on without it. `identity` is the one `getattrlist` for the mount, asked only for a mount that is not skipped before it.
+fn listed(fs_type: &[u8], flags: u32, device: u64, identity: impl FnOnce() -> Option<Volume>) -> Result<Option<(u64, [u8; 16])>, Unreadable> {
+    // A snapshot of a volume (a Time Machine local snapshot, `MNT_SNAPSHOT` in `<sys/mount.h>`) is mounted under another device with its volume's UUID, and is
+    // not a second mounting of the disk.
+    if !TYPES_WITH_A_REAL_UUID.contains(&fs_type) || flags & libc::MNT_SNAPSHOT as u32 != 0 {
+        return Ok(None);
     }
+    let seen = identity().ok_or(Unreadable)?;
+    Ok(real(seen).map(|uuid| (device, uuid)))
+}
+
+/// A mount of a type with a UUID whose UUID could not be read.
+#[derive(Debug, PartialEq, Eq)]
+struct Unreadable;
+
+/// Every mounted volume that has a real UUID of its own (`apfs` and `hfs`, snapshots left out), as its device number (`f_fsid.val[0]`, which is `st_dev` for a file
+/// on it, as `Folder::identity` reads it) and its UUID. A volume attached from a block copy of another has the other's UUID (see the table above), so two entries
+/// with one UUID are a disk and its copy mounted together. `None` when the table can't be read, has more than `cap` mounts, or has a mount of those types whose
+/// UUID can't be read: the caller must then not trust that nothing is mounted twice. One `getfsstat` into `cap + 1` entries (more than `cap` back is too many),
+/// then one `getattrlist` (no open) for each mount of those two types only, so a mount of another type is never asked about. Off the UI thread: a mount's
+/// `getattrlist` can wait on the disk.
+pub fn real_volumes_mounted(cap: usize) -> Option<Vec<(u64, [u8; 16])>> {
+    let room = cap.checked_add(1)?;
     // SAFETY: an all-zero `statfs` is plain data the kernel then fills.
-    let mut table: Vec<libc::statfs> = vec![unsafe { std::mem::zeroed() }; cap];
-    let bytes = libc::c_int::try_from(cap.checked_mul(std::mem::size_of::<libc::statfs>())?).ok()?;
-    // SAFETY: `table` holds `cap` `statfs`, which is `bytes` bytes; the kernel fills at most that many.
+    let mut table: Vec<libc::statfs> = vec![unsafe { std::mem::zeroed() }; room];
+    let bytes = libc::c_int::try_from(room.checked_mul(std::mem::size_of::<libc::statfs>())?).ok()?;
+    // SAFETY: `table` holds `room` `statfs`, which is `bytes` bytes; the kernel fills at most that many.
     let filled = unsafe { libc::getfsstat(table.as_mut_ptr(), bytes, libc::MNT_NOWAIT) };
     let filled = usize::try_from(filled).ok()?;
+    if filled > cap {
+        return None;
+    }
+    let name = |field: &[libc::c_char]| field.iter().take_while(|c| **c != 0).map(|c| *c as u8).collect::<Vec<u8>>();
     let mut found = Vec::new();
     for mount in table.get(..filled)? {
-        let name = |field: &[libc::c_char]| field.iter().take_while(|c| **c != 0).map(|c| *c as u8).collect::<Vec<u8>>();
-        if !TYPES_WITH_A_REAL_UUID.contains(&name(&mount.f_fstypename).as_slice()) {
-            continue;
-        }
-        let at = std::ffi::OsStr::from_bytes(&name(&mount.f_mntonname)).to_owned();
-        let Some(uuid) = volume_identity(Path::new(&at)) else { continue };
-        // `st_dev`'s own conversion (`i32` to `u64`), so the two are equal for a file on the mount.
         // SAFETY: `fsid_t` is `[i32; 2]` in memory.
         let fsid = unsafe { std::mem::transmute::<libc::fsid_t, [i32; 2]>(mount.f_fsid) };
-        found.push((fsid[0] as u64, uuid));
+        // `st_dev`'s own conversion (`i32` to `u64`), so the two are equal for a file on the mount.
+        let device = fsid[0] as u64;
+        let at = std::ffi::OsStr::from_bytes(&name(&mount.f_mntonname)).to_owned();
+        match listed(&name(&mount.f_fstypename), mount.f_flags, device, || volume_of(Path::new(&at))) {
+            Ok(Some(entry)) => found.push(entry),
+            Ok(None) => {}
+            Err(Unreadable) => return None,
+        }
     }
     Some(found)
 }

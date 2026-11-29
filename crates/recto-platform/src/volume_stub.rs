@@ -17,6 +17,3 @@ pub fn volume_identity_of(_fd: std::os::fd::BorrowedFd<'_>) -> Option<[u8; 16]> 
 pub fn real_volumes_mounted(_cap: usize) -> Option<Vec<(u64, [u8; 16])>> {
     None
 }
-
-/// How many mounts `real_volumes_mounted` reads at most.
-pub const MOUNT_CAP: usize = 128;
