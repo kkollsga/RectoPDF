@@ -8,13 +8,21 @@
 //!
 //! **Fresh by one `stat`.** Every write is a rename of a new file, so its inode changes, and another process's next use sees the new stamp and reads again. That is how a running process stops using a key another process forgot: no lock, no marker, no wait. A write re-reads the file under the lock and ignores the cache, so one process's forget is never undone by another's write from an older table. The lock is a `flock`, which lapses when its holder dies, so a crashed instance can never hold it for good.
 //!
-//! **What this holds** (rule 1): the table of the last read, at most 1,024 entries of 88 bytes, once a store has been used; nothing for a tab, no thread, no timer, no descriptor between calls, and none of the Find key's bytes (it is passed in for each call).
+//! **What this holds** (rule 1): the table of the last read, at most 1,024 entries of 88 bytes (about 88 KiB) once a store has been used, rebuilt and wiped as the index module says; nothing for a tab, no thread, no timer, no descriptor between calls, and none of the Find key's bytes (it is passed in for each call). A reload holds the read buffer, the plain bytes and the new table together for a moment (measured: `tests/doc_keys_cost.rs`).
+//!
+//! **What this does not hold, said plainly.**
+//! - The store's `Mutex` is held through a write's lock wait (at most [`LOCK_PATIENCE`]), its two full syncs and the caller's closure, so a closure must not call back into the store, and a person's action must not wait on it. S4 waits for the file lock without holding the mutex, before any read sits on a path a person waits on (`docs/PLAN.md`).
+//! - "A forgotten key never comes back" holds against RectoPDF's own writers, which re-read under the lock. It does not hold against another program putting an old copy of the file back: that is a copy of a file the user's own account can write.
+//! - The freshness check assumes inode numbers aren't reused on the volume between two looks. Every write makes a new file while the old one is still there, so its inode differs.
+//! - An error that isn't a refusal (no descriptors left, a failing drive) is not an empty table: it isn't remembered, so the next use looks again, and a write that meets one writes nothing.
+//! - Reads look at the folder with one `lstat`, as writes do: a link or an open folder at `keys.noindex` reads as no key.
 
 use crate::state::StatePaths;
 use recto_index::doc_keys::{Doc, KeyId, LIMITS, MAX_FILE_BYTES, Table, Unread, decode, encode};
 use recto_platform::find_key::{FindKey, Source};
 use recto_platform::{FileStamp, file_stamp, local};
 use std::fs::TryLockError;
+use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -27,15 +35,18 @@ pub struct DocKeys {
     file: PathBuf,
     lock: PathBuf,
     patience: Duration,
+    /// How the file is read: [`local::read_private_file`], and a test's own where it makes a read fail.
+    reader: Reader,
     cached: Mutex<Cached>,
 }
+
+type Reader = fn(&Path, u64) -> std::io::Result<Option<Vec<u8>>>;
 
 struct Cached {
     /// The file as it was when `table` was had from it. `None` when there was no file.
     seen: Option<FileStamp>,
     table: Table,
-    /// Why the file didn't read, as of `seen`. Said to no one yet: S4 decides what a person is told.
-    #[allow(dead_code)]
+    /// Why the file didn't read, as of `seen`.
     unread: Option<Unread>,
     /// The table of a key that doesn't last.
     memory: Table,
@@ -76,6 +87,7 @@ impl DocKeys {
             lock: paths.doc_keys().with_file_name("document-keys.lock"),
             file: paths.doc_keys(),
             patience: LOCK_PATIENCE,
+            reader: local::read_private_file,
             cached: Mutex::new(Cached {
                 seen: None,
                 table: Table::empty(),
@@ -90,6 +102,19 @@ impl DocKeys {
     pub fn with_patience(mut self, patience: Duration) -> Self {
         self.patience = patience;
         self
+    }
+
+    /// A reader of the file that isn't the real one: for a test that makes a read fail.
+    #[cfg(any(test, feature = "test-seams"))]
+    #[must_use]
+    pub fn with_reader(mut self, reader: Reader) -> Self {
+        self.reader = reader;
+        self
+    }
+
+    /// Why the file didn't read at the last look, if it didn't: another file's, damaged, or refused. `None` when it read, or isn't there.
+    pub fn unread(&self) -> Option<Unread> {
+        self.state().unread
     }
 
     fn state(&self) -> std::sync::MutexGuard<'_, Cached> {
@@ -124,7 +149,7 @@ impl DocKeys {
             return cached.memory.with_key(doc, use_it).ok_or(Unmade::NoRandomness);
         }
         self.refresh(wrap, &mut cached);
-        if cached.table.with_key(doc, |_, _| ()).is_none() {
+        if !cached.table.is_current(doc) {
             let written = self.write(wrap, &mut cached, |table| table.make(doc, today, &LIMITS).map(|_| ()));
             written.map_err(|failed| match failed {
                 Failed::Busy => Unmade::Busy,
@@ -214,30 +239,68 @@ impl DocKeys {
         })
     }
 
-    /// One `stat`, and a read only if the file isn't the one the cache was had from.
+    /// One `lstat` of the folder and one `stat` of the file, and a read only if the file isn't the one the cache was had from. A read that fails for a reason that isn't a refusal is not remembered, so the next use looks again.
     fn refresh(&self, wrap: &FindKey, cached: &mut Cached) {
-        let stamp = file_stamp(&self.file).ok();
+        let stamp = self.stamp();
         if stamp == cached.seen {
             return;
         }
-        let (table, unread) = match stamp {
-            None => (Table::empty(), None),
+        let read = match stamp {
+            None => Ok((Table::empty(), None)),
             Some(_) => self.read_file(wrap),
         };
-        cached.table = table;
-        cached.unread = unread;
-        cached.seen = stamp;
+        match read {
+            Ok((table, unread)) => {
+                cached.table = table;
+                cached.unread = unread;
+                cached.seen = stamp;
+            }
+            Err(_) => {
+                cached.table = Table::empty();
+                cached.unread = None;
+                cached.seen = None;
+            }
+        }
     }
 
-    /// The file as it is, or an empty table and why it didn't read.
-    fn read_file(&self, wrap: &FindKey) -> (Table, Option<Unread>) {
-        match local::read_private_file(&self.file, MAX_FILE_BYTES as u64) {
-            Ok(None) => (Table::empty(), None),
-            Ok(Some(bytes)) => match decode(&bytes, wrap, &LIMITS) {
+    /// The file's stamp, if the folder is private to this user and the file is there: a link or an open folder at the folder's name is no file.
+    fn stamp(&self) -> Option<FileStamp> {
+        local::check_private_dir(self.file.parent()?).ok()?;
+        file_stamp(&self.file).ok()
+    }
+
+    /// The file as it is: its table, or an empty one and why it didn't read (a file that is damaged, another's, or refused is as good as none). `Err` for anything else, which says nothing about what the file holds.
+    fn read_file(&self, wrap: &FindKey) -> Result<(Table, Option<Unread>), std::io::ErrorKind> {
+        match (self.reader)(&self.file, MAX_FILE_BYTES as u64) {
+            Ok(None) => Ok((Table::empty(), None)),
+            Ok(Some(bytes)) => Ok(match decode(&bytes, wrap, &LIMITS) {
                 Ok(table) => (table, None),
                 Err(why) => (Table::empty(), Some(why)),
-            },
-            Err(_) => (Table::empty(), Some(Unread::Damaged)),
+            }),
+            Err(error) if Self::refused(&error) => Ok((Table::empty(), Some(Unread::Damaged))),
+            Err(error) => Err(error.kind()),
+        }
+    }
+
+    /// What `read_private_file` says of a file it won't trust: a link (`ELOOP`), a pipe, another user's, one others can write, or too big.
+    fn refused(error: &std::io::Error) -> bool {
+        error.kind() == std::io::ErrorKind::PermissionDenied || error.raw_os_error() == Some(libc::ELOOP)
+    }
+
+    /// What an earlier write that was killed left beside the file: its temporary names. Only plain files of this user's, and only under the lock, where no other writer has one open.
+    fn sweep_temps(&self) {
+        use std::os::unix::fs::MetadataExt;
+        let Some(folder) = self.file.parent() else { return };
+        let Ok(entries) = std::fs::read_dir(folder) else { return };
+        for entry in entries.flatten() {
+            let leftover = entry.file_name().to_str().is_some_and(|name| name.starts_with("document-keys.tmp"));
+            let ours = entry
+                .path()
+                .symlink_metadata()
+                .is_ok_and(|meta| meta.file_type().is_file() && meta.uid() == local::current_uid());
+            if leftover && ours {
+                let _ = std::fs::remove_file(entry.path());
+            }
         }
     }
 
@@ -256,7 +319,8 @@ impl DocKeys {
                 Err(TryLockError::Error(error)) => return Err(Failed::Disk(error.kind())),
             }
         }
-        let (mut table, _) = self.read_file(wrap);
+        self.sweep_temps();
+        let (mut table, _) = self.read_file(wrap).map_err(Failed::Disk)?;
         change(&mut table).map_err(Failed::Change)?;
         let bytes = encode(&table, wrap).map_err(Failed::Change)?;
         local::write_private_file_durably(&self.file, &bytes).map_err(|error| Failed::Disk(error.kind()))?;

@@ -343,7 +343,6 @@ mod tests {
         assert!(short.socket.ends_with("run/recto.sock"));
     }
 
-    /// Failure: the state folder is made open to others, or one someone else made is used as it is. And the test itself widens no folder but its own (a shared socket folder, widened, refuses every other state folder that uses it).
     /// Failure: the key file isn't beside the corpus (a QA run's would then leave a key in the user's caches, or the real one would sit where the folder can't be made private).
     #[test]
     fn the_key_file_sits_beside_the_corpus_with_and_without_the_override() {
@@ -358,6 +357,7 @@ mod tests {
         assert!(inside.doc_keys().starts_with(&inside.root));
     }
 
+    /// Failure: the state folder is made open to others, or one someone else made is used as it is. And the test itself widens no folder but its own (a shared socket folder, widened, refuses every other state folder that uses it).
     #[test]
     fn prepare_makes_private_folders_and_refuses_open_ones() {
         use std::os::unix::fs::PermissionsExt;

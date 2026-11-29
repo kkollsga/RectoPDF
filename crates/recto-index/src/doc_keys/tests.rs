@@ -51,7 +51,7 @@ fn a_table_reads_back_as_written() {
     }
 }
 
-/// Failure: a file with a byte changed anywhere (the magic, the salt, the nonce, the ciphertext or the tag), or a file past its cap, is believed. A changed magic is another file's, and the rest is damage.
+/// Failure: a file with a byte changed anywhere (the magic, the salt, the nonce, the ciphertext or the tag) is believed. A changed magic is another file's, and the rest is damage.
 #[test]
 fn a_changed_byte_anywhere_reads_as_damaged_or_not_ours() {
     let file = encode(&table_of(3, &LIMITS), &lasting()).unwrap();
@@ -64,13 +64,10 @@ fn a_changed_byte_anywhere_reads_as_damaged_or_not_ours() {
     }
     // Another key opens nothing.
     assert_eq!(decode(&file, &FindKey::for_tests(8), &LIMITS).err(), Some(Unread::Damaged));
-    // A full-sized file reads, and one byte past the cap doesn't, and nothing shorter than a header and a tag does.
+    // A full-sized file reads, and nothing shorter than a header and a tag does. (A file past the cap is refused by the store's read, `read_private_file`'s `max`; a byte appended here fails the tag first, so no test of the length check could fail on its own.)
     let full = encode(&table_of(MAX_ENTRIES, &LIMITS), &lasting()).unwrap();
     assert_eq!(full.len(), MAX_FILE_BYTES);
     assert!(decode(&full, &lasting(), &LIMITS).is_ok());
-    let mut over = full;
-    over.push(0);
-    assert_eq!(decode(&over, &lasting(), &LIMITS).err(), Some(Unread::Damaged));
     assert_eq!(decode(&file[..HEADER_BYTES + TAG_BYTES - 1], &lasting(), &LIMITS).err(), Some(Unread::Damaged));
     assert_eq!(decode(b"", &lasting(), &LIMITS).err(), Some(Unread::Damaged));
 }
@@ -200,4 +197,70 @@ fn the_entry_and_the_full_file_are_the_size_the_constants_say() {
     assert_eq!(ENTRY_BYTES, 84);
     assert_eq!(MAX_FILE_BYTES, 86_086);
     assert_eq!(encode(&table_of(MAX_ENTRIES, &LIMITS), &lasting()).unwrap().len(), MAX_FILE_BYTES);
+}
+
+/// Failure: a file that moved (found by its inode under a new path) or was saved over (found by path under a new inode) gets a second key, so what was sealed under the first can't be opened after a rename or a save; or the sorted order breaks when a path hash moves, and a lookup by binary search misses it.
+#[test]
+fn a_match_by_one_identity_re_points_the_other() {
+    let mut table = Table::empty();
+    let a = Doc {
+        path: [5; 16],
+        dev: 1,
+        ino: 50,
+    };
+    let id = table.make(&a, 10, &LIMITS).unwrap();
+    // Another document, so there is an order to keep.
+    table.make(&doc(9, 1, 90), 10, &LIMITS).unwrap();
+    table.make(&doc(1, 1, 10), 10, &LIMITS).unwrap();
+    // Moved to another path: the same inode finds the key, and the path hash follows.
+    let moved = Doc {
+        path: [7; 16],
+        dev: 1,
+        ino: 50,
+    };
+    assert!(!table.is_current(&moved));
+    assert_eq!(table.make(&moved, 11, &LIMITS).unwrap(), id);
+    assert_eq!((table.len(), table.is_current(&moved)), (3, true));
+    assert!(
+        table.with_key(&Doc { path: [7; 16], dev: 1, ino: 0 }, |found, _| found == id).unwrap(),
+        "now found by its new path alone"
+    );
+    // Saved over: the same path under a new inode.
+    let saved = Doc {
+        path: [7; 16],
+        dev: 1,
+        ino: 51,
+    };
+    assert_eq!(table.make(&saved, 12, &LIMITS).unwrap(), id);
+    assert_eq!(table.len(), 3);
+    assert!(
+        table
+            .with_key(
+                &Doc {
+                    path: [3; 16],
+                    dev: 1,
+                    ino: 51
+                },
+                |found, _| found == id
+            )
+            .unwrap(),
+        "now found by its new inode alone"
+    );
+    // A document with no inode doesn't wipe the inode it was known by.
+    table.make(&Doc { path: [7; 16], dev: 0, ino: 0 }, 13, &LIMITS).unwrap();
+    assert!(
+        table
+            .with_key(
+                &Doc {
+                    path: [3; 16],
+                    dev: 1,
+                    ino: 51
+                },
+                |found, _| found == id
+            )
+            .unwrap()
+    );
+    // And what was written reads back in order.
+    let file = encode(&table, &lasting()).unwrap();
+    assert_eq!(*decode(&file, &lasting(), &LIMITS).unwrap().body(), *table.body());
 }

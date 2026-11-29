@@ -16,7 +16,7 @@
 //!
 //! **What reads.** A body is believed only when its length is `2 + count * 84`, `count` is within the cap, path hashes are strictly increasing (so none repeats), and no key id repeats. A file past the cap, or too short to hold a tag, is damaged; another magic is not ours; a tag that fails is damaged. Every length is checked before any work is done with the bytes.
 //!
-//! **Keys held.** Each key is a [`zeroize::Zeroizing`] array, so it's overwritten where it was dropped; an [`Entry`] isn't `Clone` and its `Debug` prints no key; the body's plain bytes are overwritten once they've been parsed or written. A key is handed out only through [`Table::with_key`]'s closure. **Not claimed:** a `Vec` that grows or shifts moves keys by copying, and what it leaves in its spare room isn't overwritten until the room is used again or freed. The same holds for the Find key's derivatives in the seal (`seal.rs`'s notes): a process that can read this one's memory has the Find key anyway.
+//! **Keys held, and what is wiped.** Each key is a [`zeroize::Zeroizing`] array, so it's overwritten where it's dropped; an [`Entry`] isn't `Clone` and its `Debug` prints no key; the body's plain bytes are overwritten once they've been parsed or written; a [`Table`]'s `Drop` wipes every entry and the spare room of its `Vec`; every change rebuilds the `Vec` into a new one of the size it needs (never the cap) and wipes the old buffer whole, so no shifted or grown copy is left behind; the random bytes of a new key are drawn into a wiped array. **Not wiped:** the copies a key has in registers and on the stack while it's being moved or handed to the closure (and the cipher's own key schedule, `aes-gcm`'s `zeroize` covers it when the cipher drops), and the file's ciphertext. As the seal's notes say, a process that can read this one's memory has the Find key anyway.
 //!
 //! **A bound key is refused everywhere.** A key bound to one corpus (the helper's) neither seals nor opens a table: [`decode`] says [`Unread::NotASessionKey`], and [`encode`] refuses, before anything is derived from it.
 //!
@@ -140,15 +140,34 @@ impl std::fmt::Debug for Entry {
     }
 }
 
+impl Zeroize for Entry {
+    fn zeroize(&mut self) {
+        self.path.zeroize();
+        self.dev.zeroize();
+        self.ino.zeroize();
+        self.id.0.zeroize();
+        self.key.zeroize();
+        self.made.zeroize();
+    }
+}
+
 /// The keys of the documents, sorted by path hash.
 #[derive(Debug, Default)]
 pub struct Table {
     entries: Vec<Entry>,
 }
 
-fn random<const N: usize>() -> std::io::Result<[u8; N]> {
-    let mut bytes = [0u8; N];
-    getrandom::fill(&mut bytes).map_err(|_| std::io::Error::other("no randomness"))?;
+impl Drop for Table {
+    /// Every entry, and the room the `Vec` has spare, overwritten.
+    fn drop(&mut self) {
+        self.entries.zeroize();
+    }
+}
+
+/// Bytes from the OS's randomness, in an array that's overwritten when it goes.
+fn random<const N: usize>() -> std::io::Result<Zeroizing<[u8; N]>> {
+    let mut bytes = Zeroizing::new([0u8; N]);
+    getrandom::fill(bytes.as_mut_slice()).map_err(|_| std::io::Error::other("no randomness"))?;
     Ok(bytes)
 }
 
@@ -182,29 +201,42 @@ impl Table {
         Some(use_it(entry.id, &entry.key))
     }
 
+    /// Whether the entry for this document is exactly this document's: found by path, and (when the document has an inode) with the same device and inode. When it isn't, [`Self::make`] re-points it.
+    #[must_use]
+    pub fn is_current(&self, doc: &Doc) -> bool {
+        self.find(doc).is_some_and(|at| {
+            let entry = &self.entries[at];
+            entry.path == doc.path && (doc.ino == 0 || (entry.dev, entry.ino) == (doc.dev, doc.ino))
+        })
+    }
+
     /// The entry [`Self::with_key`] finds, or a new one: a key and an id from the OS's randomness, `made = today`. At the cap, the entry with the lowest `made` goes first (ties: the lowest path hash).
+    ///
+    /// **A match re-points the other identity** (design §(b)2): found by file, the entry takes the document's path hash (a file moved or renamed); found by path, it takes the document's device and inode when it has one (a file saved over), so the next lookup by either finds it. Both are changes to be written.
     ///
     /// # Errors
     ///
     /// Only when the OS gives no randomness, or the limits allow no entry.
     pub fn make(&mut self, doc: &Doc, today: u32, limits: &Limits) -> std::io::Result<KeyId> {
         if let Some(at) = self.find(doc) {
-            return Ok(self.entries[at].id);
+            let id = self.entries[at].id;
+            self.repoint(at, doc);
+            return Ok(id);
         }
         if limits.max_entries == 0 {
             return Err(std::io::Error::other("no room for a key"));
         }
-        let key = Zeroizing::new(random::<32>()?);
-        let mut id = KeyId(random()?);
+        let key = random::<32>()?;
+        let mut id = KeyId(*random()?);
         while self.holds(id) {
-            id = KeyId(random()?);
+            id = KeyId(*random()?);
         }
-        while self.entries.len() >= limits.max_entries {
-            // Entries are sorted by path hash, so the first lowest `made` is the lowest path hash among its ties.
-            let oldest = (0..self.entries.len()).min_by_key(|&at| self.entries[at].made).unwrap_or(0);
-            self.entries.remove(oldest);
-        }
-        let at = self.entries.binary_search_by(|entry| entry.path.cmp(&doc.path)).unwrap_or_else(|at| at);
+        // Entries are sorted by path hash, so the first lowest `made` is the lowest path hash among its ties.
+        let oldest = (self.entries.len() >= limits.max_entries)
+            .then(|| (0..self.entries.len()).min_by_key(|&at| self.entries[at].made))
+            .flatten();
+        self.rebuild(1, |index, _| oldest != Some(index));
+        let at = self.entries.binary_search_by(|entry| entry.path.cmp(&doc.path)).unwrap_or_else(|found| found);
         self.entries.insert(
             at,
             Entry {
@@ -217,6 +249,39 @@ impl Table {
             },
         );
         Ok(id)
+    }
+
+    /// Makes entry `at` say what `doc` says of it.
+    fn repoint(&mut self, at: usize, doc: &Doc) {
+        if self.entries[at].path == doc.path {
+            if doc.ino != 0 {
+                self.entries[at].dev = doc.dev;
+                self.entries[at].ino = doc.ino;
+            }
+            return;
+        }
+        // Found by file: the path hash is the sort key, so it moves.
+        let mut entry = self.entries.remove(at);
+        entry.path = doc.path;
+        entry.dev = doc.dev;
+        entry.ino = doc.ino;
+        let to = self.entries.binary_search_by(|other| other.path.cmp(&entry.path)).unwrap_or_else(|found| found);
+        self.entries.insert(to, entry);
+        // What the shifts left in the spare room is wiped with the buffer.
+        self.rebuild(0, |_, _| true);
+    }
+
+    /// Moves the entries `keep` says to keep into a new `Vec` of just the room needed (and `extra`), and overwrites the old buffer whole, so a shifted or removed key leaves no copy in spare room.
+    fn rebuild(&mut self, extra: usize, mut keep: impl FnMut(usize, &Entry) -> bool) {
+        let mut old = std::mem::take(&mut self.entries);
+        let mut new = Vec::with_capacity(old.len() + extra);
+        for (index, entry) in old.drain(..).enumerate() {
+            if keep(index, &entry) {
+                new.push(entry);
+            }
+        }
+        old.zeroize();
+        self.entries = new;
     }
 
     /// Removes every entry whose path hash is `doc.path` **or** whose (dev, ino) is `doc`'s. Returns how many went.
@@ -240,7 +305,7 @@ impl Table {
 
     fn drop_where(&mut self, gone: impl Fn(&Entry) -> bool) -> u32 {
         let before = self.entries.len();
-        self.entries.retain(|entry| !gone(entry));
+        self.rebuild(0, |_, entry| !gone(entry));
         u32::try_from(before - self.entries.len()).unwrap_or(u32::MAX)
     }
 
@@ -359,8 +424,8 @@ pub fn encode(table: &Table, wrap: &FindKey) -> std::io::Result<Vec<u8>> {
     let body = table.body();
     let mut out = Vec::with_capacity(HEADER_BYTES + body.len() + TAG_BYTES);
     out.extend_from_slice(MAGIC);
-    out.extend_from_slice(&random::<SALT_BYTES>()?);
-    out.extend_from_slice(&random::<NONCE_BYTES>()?);
+    out.extend_from_slice(random::<SALT_BYTES>()?.as_slice());
+    out.extend_from_slice(random::<NONCE_BYTES>()?.as_slice());
     out.extend_from_slice(&body);
     drop(body);
     let cipher = wrap_cipher(wrap, &out[MAGIC.len()..MAGIC.len() + SALT_BYTES]);

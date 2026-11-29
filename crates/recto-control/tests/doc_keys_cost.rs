@@ -69,7 +69,8 @@ fn what_the_store_holds_and_costs() {
             made += 1;
         }
         // A fresh store: what it holds once it has read this file, over what it held before.
-        let before = live();
+        let start = live();
+        let before = start;
         let store = DocKeys::new(&paths);
         let _ = store.read(&wrap, &doc(0), |_, _| ());
         let held = live() - before;
@@ -78,27 +79,35 @@ fn what_the_store_holds_and_costs() {
             held as f64 / 1024.0
         );
         if target == 1_024 {
-            // The peak of a reload: a store that holds a table, whose file then changes.
-            maker.make(&wrap, &doc(5_000), 20_000, |_, _| ()).unwrap();
+            assert!(held <= 120 * 1024, "{held} bytes held at the cap");
+            // The peak of a reload: a store that holds the table, whose file then changes (the cap evicts, so it is still 1,024 entries).
+            maker.make(&wrap, &doc(5_000), 20_001, |_, _| ()).unwrap();
             let before = live();
             PEAK.store(before, Ordering::Relaxed);
-            let _ = store.read(&wrap, &doc(0), |_, _| ());
+            let _ = store.read(&wrap, &doc(5_000), |_, _| ());
             let peak = PEAK.load(Ordering::Relaxed) - before;
             println!(
-                "DOC_KEYS_COST peak over live during a reload at 1,025 entries: {peak} bytes ({:.1} KiB); live after: {} bytes",
+                "DOC_KEYS_COST peak over live during a reload at 1,024 entries: {peak} bytes ({:.1} KiB); live after: {} bytes",
                 peak as f64 / 1024.0,
                 live() - before
             );
+            assert!(peak <= 300 * 1024, "{peak} bytes at the peak of a reload");
             let file = std::fs::metadata(paths.doc_keys()).unwrap().len();
-            println!("DOC_KEYS_COST file at 1,025 entries: {file} bytes");
+            println!("DOC_KEYS_COST file at 1,024 entries: {file} bytes");
+            assert_eq!(file, 86_086);
+            // Gone: the store drops and nothing it held is left over what was there before it.
+            drop(store);
+            let left = live() - start;
+            println!("DOC_KEYS_COST live over the start after the store dropped: {left} bytes");
+            assert!(left <= 0, "{left} bytes left over after a drop");
         }
     }
     let store = DocKeys::new(&paths);
-    let _ = store.read(&wrap, &doc(0), |_, _| ());
+    let _ = store.read(&wrap, &doc(5_000), |_, _| ());
     let mut unchanged = Vec::new();
     for _ in 0..5 {
         let started = Instant::now();
-        let _ = store.read(&wrap, &doc(0), |_, _| ());
+        let _ = store.read(&wrap, &doc(5_000), |_, _| ());
         unchanged.push(started.elapsed().as_secs_f64() * 1e6);
     }
     let mut changed = Vec::new();
@@ -106,7 +115,7 @@ fn what_the_store_holds_and_costs() {
         maker.forget(&wrap, &doc(9_000 + round)).unwrap();
         maker.make(&wrap, &doc(9_000 + round), 20_000, |_, _| ()).unwrap();
         let started = Instant::now();
-        let _ = store.read(&wrap, &doc(0), |_, _| ());
+        let _ = store.read(&wrap, &doc(5_000), |_, _| ());
         changed.push(started.elapsed().as_secs_f64() * 1e6);
     }
     println!(
