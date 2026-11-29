@@ -65,14 +65,8 @@ impl Indexing for LeasedCorpus<'_> {
         self.had().then(CacheUse::plain)
     }
     fn caches_refused(&self) -> Option<CachesRefused> {
-        let lease = self.lease.get_or_init(|| CachesLease::take(self.paths));
-        if lease.have() {
-            None
-        } else if lease.unopened() {
-            Some(CachesRefused::Unopened)
-        } else {
-            Some(CachesRefused::Removal)
-        }
+        // Looks only: a lease not yet taken is not refused, and none is taken here.
+        self.lease.get().and_then(CachesLease::refusal)
     }
     fn made_agent_folder(&self, _key: CorpusKey) -> bool {
         self.had()

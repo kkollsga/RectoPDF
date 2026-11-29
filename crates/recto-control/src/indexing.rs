@@ -382,10 +382,10 @@ impl Indexing for Indexer {
     }
 
     fn caches_refused(&self) -> Option<CachesRefused> {
-        if self.0.caches.unopened() {
-            return Some(CachesRefused::Unopened);
+        if self.0.lock().on_hold {
+            return Some(CachesRefused::Removal);
         }
-        self.0.refused(&self.0.lock()).then_some(CachesRefused::Removal)
+        self.0.caches.refusal()
     }
 
     fn made_agent_folder(&self, key: CorpusKey) -> bool {

@@ -290,6 +290,9 @@ impl crate::index::Indexing for HeldIndexer<'_> {
     fn find_key(&self) -> Option<crate::index::KeyUse<'_>> {
         None
     }
+    fn caches_refused(&self) -> Option<crate::index::CachesRefused> {
+        Some(crate::index::CachesRefused::Removal)
+    }
     fn cache_use(&self) -> Option<crate::index::CacheUse<'_>> {
         None
     }

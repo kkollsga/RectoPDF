@@ -329,7 +329,7 @@ fn the_indexer_on_an_unopened_lease_says_unopened() {
         .expect("mkfifo");
     assert!(made.success(), "a pipe at the lock's name");
     let lease = Arc::new(CachesLease::take(&paths));
-    assert!(lease.unopened());
+    assert_eq!(lease.report(), "unopened");
     let indexer = Indexer::with_limits(
         Path::new("/nowhere"),
         Box::new(Counts(Arc::new(AtomicU32::new(0)))),
@@ -338,4 +338,25 @@ fn the_indexer_on_an_unopened_lease_says_unopened() {
         lease,
     );
     assert_eq!(Indexing::caches_refused(&indexer), Some(CachesRefused::Unopened));
+}
+
+/// Failure: `caches_refused` tries the lock (`have()`), so a lease that another process held and let go is taken by a question that was meant to look, or a refused ask changes what the next one sees. The real indexer on a lease another process holds says `Removal`, and the lease still says `not_had`: nothing was tried.
+#[test]
+fn asking_why_the_caches_are_refused_tries_nothing() {
+    use recto_agent::index::CachesRefused;
+    let (_dir, paths) = crate::caches_lease::state();
+    let other = crate::caches_lease::another_process_holds(&paths);
+    let lease = Arc::new(CachesLease::take(&paths));
+    assert_eq!(lease.report(), "not_had");
+    let indexer = Indexer::with_limits(
+        Path::new("/nowhere"),
+        Box::new(Counts(Arc::new(AtomicU32::new(0)))),
+        BuildLimits::default(),
+        Plan::Memory,
+        Arc::clone(&lease),
+    );
+    other.unlock().unwrap();
+    // The other process has let go, so a try would take the lock; a look must not.
+    assert_eq!(Indexing::caches_refused(&indexer), Some(CachesRefused::Removal));
+    assert_eq!(lease.report(), "not_had", "the question tried the lock");
 }

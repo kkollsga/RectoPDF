@@ -260,13 +260,13 @@ fn a_clear_says_why_the_caches_were_refused() {
     }
 }
 
-/// Failure (W2): an agent's folder, with the key refused after the corpus was seen ready, says "this program keeps no index" whatever the reason, so a removal under way or a lock that couldn't be opened is told the wrong thing. Removal is `REMOVAL_BUSY`, unopened `WRITE_FAILED`, and no reason is `INDEX_FAILED`; nothing is written.
+/// Failure (W2): an agent's folder, with the key refused after the corpus was seen ready, says "this program keeps no index" whatever the reason, so a removal under way or a lock that couldn't be opened is told the wrong thing. Removal is `REMOVAL_BUSY`, unopened `WRITE_FAILED`, and no reason (a refusal that ended between the two reads) is `REMOVAL_BUSY` too, so the agent tries again; nothing is written.
 #[test]
 fn an_agent_folder_says_why_the_key_was_refused() {
     for (refused, want) in [
         (Some(CachesRefused::Removal), (Code::REMOVAL_BUSY, exit::BUSY)),
         (Some(CachesRefused::Unopened), (Code::WRITE_FAILED, exit::FAILED)),
-        (None, (Code::INDEX_FAILED, exit::FAILED)),
+        (None, (Code::REMOVAL_BUSY, exit::BUSY)),
     ] {
         let world = a_world_keyed(Uses::Counted, true, false, refused);
         let error = index(&world, &TabRef::Active, false, true).unwrap_err();

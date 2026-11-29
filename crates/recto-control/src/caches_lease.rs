@@ -141,10 +141,18 @@ impl CachesLease {
         }
     }
 
-    /// Whether the lock couldn't be opened or locked, so the lease is never had. Looks, and tries nothing.
+    /// Why the lease isn't had, read from its state and never tried: `None` when it is (`Shared`), `Unopened` when the lock couldn't be opened or locked, and `Removal` for the rest
+    /// (another process holds the lock, a removal's record gates it, or this process's own removal holds it exclusively).
     #[must_use]
-    pub fn unopened(&self) -> bool {
-        matches!(&*self.state.lock().unwrap_or_else(PoisonError::into_inner), State::Unopened)
+    pub fn refusal(&self) -> Option<recto_agent::index::CachesRefused> {
+        use recto_agent::index::CachesRefused;
+        match &*self.state.lock().unwrap_or_else(PoisonError::into_inner) {
+            State::Shared(_) => None,
+            #[cfg(any(test, feature = "test-seams"))]
+            State::Assumed => None,
+            State::Unopened => Some(CachesRefused::Unopened),
+            State::NotHad(_) | State::Gated | State::Exclusive(..) => Some(CachesRefused::Removal),
+        }
     }
 
     /// A lease that is had, with no file, for a test of what's around it.

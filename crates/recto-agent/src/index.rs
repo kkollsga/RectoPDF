@@ -41,9 +41,7 @@ pub trait Indexing: Send + Sync {
     /// A use of the caches for something that only deletes. It takes no key. `None` at once while a removal holds the caches. Hold it until the last delete.
     fn cache_use(&self) -> Option<CacheUse<'_>>;
     /// Why [`find_key`](Self::find_key) and [`cache_use`](Self::cache_use) are `None`, if it is the caches that are refused. Looks and takes nothing. `Removal` while a removal holds the caches, the lease is gated, or another process holds the lock exclusively; `Unopened` when the lease couldn't be opened; `None` when a use would be had.
-    fn caches_refused(&self) -> Option<CachesRefused> {
-        None
-    }
+    fn caches_refused(&self) -> Option<CachesRefused>;
     /// An agent's folder is being made for this file's corpus, which lives only for this session: it's kept from the sweep, and set aside when the session ends.
     /// `false` when a removal holds the caches and nothing of this session's was marked or claimed: the folder isn't to be written then.
     fn made_agent_folder(&self, _key: CorpusKey) -> bool {
@@ -81,6 +79,9 @@ impl Indexing for ReadOnlyCorpus {
     }
     fn cache_use(&self) -> Option<CacheUse<'_>> {
         Some(CacheUse::plain())
+    }
+    fn caches_refused(&self) -> Option<CachesRefused> {
+        None
     }
     fn want(&self, _path: &Path, _key: CorpusKey) {}
     fn job(&self, _key: CorpusKey) -> JobState {
@@ -347,11 +348,8 @@ fn make_agent_folder(indexing: &dyn Indexing, file: &TabFile) -> Result<(), Agen
         return Err(match indexing.caches_refused() {
             Some(CachesRefused::Unopened) => caches_unopened_folder(),
             Some(CachesRefused::Removal) => removal_under_way_folder(),
-            None => AgentError::new(
-                Code::INDEX_FAILED,
-                "This program keeps no index, so there's no folder to write from.",
-                exit::FAILED,
-            ),
+            // The corpus was just seen ready, with a key, so a refusal now is one that began between the two reads (a removal took the caches): it can't mean "keeps no index". Try again.
+            None => removal_under_way_folder(),
         });
     };
     // Before it's made: a sweep running meanwhile leaves it, and the session's end sets it aside.

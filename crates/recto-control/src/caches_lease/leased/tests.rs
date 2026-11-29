@@ -2,6 +2,7 @@
 
 use super::*;
 use crate::caches_lease::{another_process_holds, state};
+use crate::state::StatePaths;
 use recto_agent::index::ReadOnlyCorpus;
 
 /// Failure: `LeasedCorpus` restates the plain answers of `ReadOnlyCorpus` (it can't forward them without loading the key), and one of the two changes alone: a
@@ -58,23 +59,15 @@ fn the_leased_corpus_without_the_lease_refuses_what_uses_the_caches_and_answers_
 fn the_leased_corpus_says_why_the_caches_are_refused() {
     use recto_agent::index::CachesRefused;
     let (_dir, paths) = state();
-    assert_eq!(LeasedCorpus::new(&paths).caches_refused(), None, "a lease that is had refuses nothing");
+    assert_eq!(refused_after_a_use(&paths), None, "a lease that is had refuses nothing");
 
     let (_dir, paths) = state();
     let _other = another_process_holds(&paths);
-    assert_eq!(
-        LeasedCorpus::new(&paths).caches_refused(),
-        Some(CachesRefused::Removal),
-        "another process holds the lock"
-    );
+    assert_eq!(refused_after_a_use(&paths), Some(CachesRefused::Removal), "another process holds the lock");
 
     let (_dir, paths) = state();
     crate::removal_store::barrier::fixture::seed(&paths.root, crate::removal_store::barrier::fixture::Kind::Pending(1));
-    assert_eq!(
-        LeasedCorpus::new(&paths).caches_refused(),
-        Some(CachesRefused::Removal),
-        "a removal's record is there (gated)"
-    );
+    assert_eq!(refused_after_a_use(&paths), Some(CachesRefused::Removal), "a removal's record is there (gated)");
 
     // A pipe at the lock's name: the take is refused at once and the lease is never opened.
     let (_dir, paths) = state();
@@ -83,9 +76,14 @@ fn the_leased_corpus_says_why_the_caches_are_refused() {
         .status()
         .expect("mkfifo");
     assert!(made.success(), "a pipe at the lock's name");
-    assert_eq!(
-        LeasedCorpus::new(&paths).caches_refused(),
-        Some(CachesRefused::Unopened),
-        "the lock couldn't be opened"
-    );
+    assert_eq!(refused_after_a_use(&paths), Some(CachesRefused::Unopened), "the lock couldn't be opened");
+}
+
+/// A command's first use takes the lease, and the reason is asked after it, as `clear` and `make_agent_folder` do. An untaken lease is not refused, and asking never takes it.
+fn refused_after_a_use(paths: &StatePaths) -> Option<recto_agent::index::CachesRefused> {
+    let leased = LeasedCorpus::new(paths);
+    assert_eq!(leased.caches_refused(), None, "asking took or refused a lease nobody had used");
+    assert!(leased.lease.get().is_none(), "asking took the lease");
+    let _ = leased.cache_use();
+    leased.caches_refused()
 }
