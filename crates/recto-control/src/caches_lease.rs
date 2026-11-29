@@ -110,7 +110,7 @@ impl CachesLease {
     /// gone, the lease is `Shared`; still there, it is `Gated` again; the lock held elsewhere, it is `NotHad`, which `have` tries again. A file that can't be opened
     /// leaves it `Gated`. **Every other state is left as it is**, and nothing here waits, takes the exclusive lock (that is [`CachesQuiet`](crate::removal_store::CachesQuiet)'s
     /// alone, so `a_lease_is_taken_exclusively_only_by_the_quiet` is untouched) or touches a lease a quiet holds.
-    #[allow(dead_code)] // The walk (command slice part 4) is its caller; until then only its test is.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))] // The walk that calls it is the Mac's, as the record's store is.
     pub(crate) fn look_again(&self) {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         if matches!(*state, State::Gated)
