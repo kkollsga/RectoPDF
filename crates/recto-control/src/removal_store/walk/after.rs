@@ -463,4 +463,4 @@ fn settled(store: Store, result: Result<Purged, PurgeStop>) -> Result<Ack, Faile
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

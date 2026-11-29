@@ -13,12 +13,12 @@ use recto_session::record::{JournalHeader, journal_file_name, journal_start};
 
 /// Renames the candidate onto the target, as D4/D5's install does in the end, and reads the target's stamp.
 #[derive(Default)]
-struct TestInstall {
-    refuse_install: Option<CandidateRefused>,
-    refuse_read_back: Option<CandidateRefused>,
+pub(crate) struct TestInstall {
+    pub(crate) refuse_install: Option<CandidateRefused>,
+    pub(crate) refuse_read_back: Option<CandidateRefused>,
     /// `read_back` answers with a stamp that is not the one `install` gave (another file at the target).
-    other_file_at_read_back: bool,
-    installs: u32,
+    pub(crate) other_file_at_read_back: bool,
+    pub(crate) installs: u32,
 }
 
 impl Install for TestInstall {
@@ -48,17 +48,17 @@ impl Install for TestInstall {
 }
 
 /// Records each call, and how many publishes had been made when the session was cleaned.
-struct FakeSession<'a> {
+pub(crate) struct FakeSession<'a> {
     bumps: &'a Bumps,
-    calls: Vec<&'static str>,
-    published_at_clean: Option<usize>,
-    rewrite: Ack,
-    clean: Ack,
-    verified: bool,
+    pub(crate) calls: Vec<&'static str>,
+    pub(crate) published_at_clean: Option<usize>,
+    pub(crate) rewrite: Ack,
+    pub(crate) clean: Ack,
+    pub(crate) verified: bool,
 }
 
 impl<'a> FakeSession<'a> {
-    fn new(bumps: &'a Bumps) -> Self {
+    pub(crate) fn new(bumps: &'a Bumps) -> Self {
         Self {
             bumps,
             calls: Vec::new(),
@@ -94,7 +94,7 @@ impl InSession for FakeSession<'_> {
 }
 
 /// The state of `Fx`, and another document's corpus folder and contents file besides: the plan then has a `Purge(CorpusText)` and a `Purge(GeneratedContents)`.
-fn fx() -> Fx {
+pub(crate) fn fx() -> Fx {
     let fx = Fx::new();
     let paths = &fx.world.paths;
     recto_platform::local::ensure_private_dir(&paths.corpus).unwrap();
@@ -106,28 +106,28 @@ fn fx() -> Fx {
     fx
 }
 
-fn begun(fx: &mut Fx) -> Begun {
+pub(crate) fn begun(fx: &mut Fx) -> Begun {
     let id = fx.offer();
     fx.begin(id, &mut Hooks::default()).unwrap_or_else(|stopped| panic!("{stopped:?}"))
 }
 
-fn go(fx: &Fx, begun: Begun, install: &mut TestInstall, session: &mut FakeSession<'_>, watch: &mut dyn Watch) -> Result<Finished, Box<Stuck>> {
+pub(crate) fn go(fx: &Fx, begun: Begun, install: &mut TestInstall, session: &mut FakeSession<'_>, watch: &mut dyn Watch) -> Result<Finished, Box<Stuck>> {
     let at = Where::of(&fx.world.paths, &fx.backups);
     walk_on(begun, &at, &fx.world.writers(), install, session, watch)
 }
 
-fn index_of(plan: &Plan, effect: Effect) -> u32 {
+pub(crate) fn index_of(plan: &Plan, effect: Effect) -> u32 {
     plan.steps().iter().position(|s| s.effect() == effect).unwrap() as u32
 }
 
-fn acked_on_disk(fx: &Fx) -> u32 {
+pub(crate) fn acked_on_disk(fx: &Fx) -> u32 {
     let Looked::Pending(recorded) = barrier::look(fx.root()) else {
         panic!("no record")
     };
     recorded.acked()
 }
 
-fn stuck_of(result: Result<Finished, Box<Stuck>>) -> Box<Stuck> {
+pub(crate) fn stuck_of(result: Result<Finished, Box<Stuck>>) -> Box<Stuck> {
     match result {
         Err(stuck) => stuck,
         Ok(_) => panic!("the walk finished"),

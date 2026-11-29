@@ -165,6 +165,39 @@ impl World {
         }
     }
 
+    /// A new process over the same state folder: the store, the lease, the indexer and the generator are dropped (in that order) and opened again over the same
+    /// paths, as a launch opens them. The store is then loaded, which reads `Withheld(Pending)` with a record there, as a launch does. The temp folder stays.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn restarted(self) -> World {
+        let Self {
+            _dir,
+            paths,
+            store,
+            lease,
+            indexer,
+            generator,
+            bumps: _,
+        } = self;
+        drop(store);
+        drop(lease);
+        drop(indexer);
+        drop(generator);
+        let store = Arc::new(RecordStore::open(&paths, Flavor::App));
+        let _ = store.load();
+        let lease = Arc::new(CachesLease::take(&paths));
+        let indexer = Indexer::new(&paths.corpus, crate::find_keys::plan(&paths, crate::find_keys::Host::Cli), Arc::clone(&lease));
+        let generator = Generator::new(&paths.generated, Arc::clone(&lease));
+        Self {
+            _dir,
+            paths,
+            store,
+            lease,
+            indexer,
+            generator,
+            bumps: Bumps::default(),
+        }
+    }
+
     pub(crate) fn writers(&self) -> Writers<'_> {
         Writers {
             store: &self.store,
