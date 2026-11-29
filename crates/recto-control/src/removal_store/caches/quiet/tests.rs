@@ -128,3 +128,39 @@ fn a_quiet_is_refused_while_another_process_uses_the_caches_and_made_after_it_ha
     drop(quiet);
     assert!(lease.have());
 }
+
+/// Failure: the claims go with the index hold, so a walk refused at the generator (the owner's 3 s case) or at another process has already lost this session's agent claims and
+/// nothing takes them back; or they never go, and the purge's probe reads this session's own `.session` as another session's and stops every removal as busy. They go when the
+/// caches are proved quiet, and nothing is renamed or set aside.
+#[test]
+fn the_claims_go_only_when_the_caches_are_proved_quiet() {
+    let (_dir, paths) = state();
+    let (lease, indexer, generator) = queues(&paths);
+    let key = recto_index::corpus::CorpusKey::from_hex(&"01".repeat(32)).unwrap();
+    let corpus_paths = recto_index::corpus::CorpusPaths::new(&paths.corpus, key);
+    for dir in [paths.corpus.as_path(), corpus_paths.dir.parent().unwrap(), &corpus_paths.dir, &corpus_paths.app] {
+        recto_platform::local::ensure_private_dir(dir).unwrap();
+    }
+    recto_agent::index::Indexing::made_agent_folder(&indexer, key);
+    let session = corpus_paths.agent.join(".session");
+    let free = || recto_platform::local::open_private_file(&session).unwrap().try_lock().is_ok();
+    assert!(!free(), "the session's claim was never made, so this proves nothing");
+
+    // A refusal at the generator: the index hold was taken and dropped, and the claim stays.
+    let busy = generator.hold_for_removal(soon()).unwrap();
+    let index = indexer.hold_for_removal(soon()).unwrap();
+    assert!(generator.hold_for_removal(soon()).is_err());
+    assert!(!free(), "a hold let go of the claims before the caches were proved quiet");
+    drop(index);
+    drop(busy);
+
+    let quiet = CachesQuiet::quiesce(indexer.hold_for_removal(soon()).unwrap(), generator.hold_for_removal(soon()).unwrap(), &lease).unwrap();
+    assert!(free(), "the purge's probe would find this session's own claim held");
+    assert!(corpus_paths.agent.is_dir(), "the agent's folder was moved");
+    let aside = std::fs::read_dir(&corpus_paths.dir)
+        .unwrap()
+        .flatten()
+        .any(|entry| entry.file_name().to_string_lossy().starts_with("agent.gone"));
+    assert!(!aside, "a folder was set aside");
+    drop(quiet);
+}

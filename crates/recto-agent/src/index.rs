@@ -473,7 +473,7 @@ pub(crate) fn look<A: SessionAccess>(access: &A, tab: &TabRef) -> ConditionState
 }
 
 /// How long a clear gives a build to stop. Its helper ends as soon as its stdin closes, and this runs on a job's thread.
-const STOP_WAIT: std::time::Duration = std::time::Duration::from_secs(3);
+pub const STOP_WAIT: std::time::Duration = std::time::Duration::from_secs(3);
 
 /// Waits while `still` holds, a moment at most ([`STOP_WAIT`]): for a job that's been asked to stop to end. If it hasn't, what's clearing says so. The one wait every kind of job's stop goes by.
 pub(crate) fn wait_while(still: impl Fn() -> bool) {

@@ -21,6 +21,7 @@ mod legacy_session;
 mod library;
 mod placing;
 mod purge;
+pub mod quiesce;
 mod record;
 mod update_copy;
 mod writer_temps;

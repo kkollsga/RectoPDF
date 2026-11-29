@@ -9,8 +9,9 @@
 //! **Every starter refuses under the lock it takes:** `ask`, `note_asked`, `made_agent_folder`, and the counted key (the work loop's sweep and pop are held by those, since the thread starts only from `new`, `ask` and `note_asked`). Each also refuses while this process doesn't have the caches lease ([`CachesLease::have`](crate::caches_lease::CachesLease::have), asked after the hold, so a held queue makes no system call). A refusal looks like `stopped`
 //! does: nothing's queued, nothing's said. A held `find_key` answers `None` at once and never waits, so Find reads pages live, as it does when no key is in hand.
 //!
-//! **On success the claims go,** this session's agent folders' locks, unlocked and closed, and nothing renamed (a retire would move what the plan pinned): the purge's probe
-//! finds each `.session` free. A refused hold doesn't touch them. Dropping a hold clears `on_hold` and restarts nothing: whoever wants a build asks again.
+//! **The claims go with the caches' proof, not with this hold** (4d-1): [`IndexHold::let_go_of_claims`] is called by `CachesQuiet::quiesce` once the exclusive lock is held, so a walk refused at
+//! the generator or at another process (`AgentExports`) has lost none, and nothing takes them back. They are unlocked and closed and nothing is renamed (a retire would move what the plan pinned): the purge's probe
+//! finds each `.session` free. A walk that stops later, between `AgentExports` and the barrier, doesn't re-claim: an agent that asks for its folder again gets a new claim. Dropping a hold clears `on_hold` and restarts nothing: whoever wants a build asks again.
 
 use super::*;
 use recto_agent::index::UseEnded;
@@ -45,6 +46,15 @@ impl Drop for IndexHold {
 }
 
 impl IndexHold {
+    /// Lets go of this session's agent claims (each `.session` lock unlocked, then closed; nothing renamed). Called by [`CachesQuiet::quiesce`](crate::removal_store::caches::CachesQuiet::quiesce)
+    /// once the caches' lock is held exclusively, and by nothing else: a walk that stops at the generator or at another process keeps them.
+    pub(crate) fn let_go_of_claims(&self) {
+        let mut inner = self.0.0.lock();
+        for (_, claim) in inner.agent_folders.drain(..) {
+            claim.release();
+        }
+    }
+
     /// The lease the held queue asks before it starts anything, for `CachesQuiet` to check it is the one it takes exclusively.
     pub(crate) fn lease(&self) -> &Arc<CachesLease> {
         &self.0.0.caches
@@ -53,7 +63,7 @@ impl IndexHold {
 
 impl Indexer {
     /// Holds the indexer for a removal's walk. The return is the acknowledgment that no build, sweep or clean-up is under way, no use of the Find key is out, none will start until the
-    /// hold is dropped, and this session's agent folders are no longer claimed. On the walk's own thread, never the UI's: it waits, at most until `until`.
+    /// hold is dropped. This session's agent claims are *not* let go here but by the caches' proof. On the walk's own thread, never the UI's: it waits, at most until `until`.
     pub fn hold_for_removal(&self, until: Instant) -> Result<IndexHold, NotQuiet> {
         let mut inner = self.0.lock();
         if inner.on_hold {
@@ -78,9 +88,6 @@ impl Indexer {
                 building: inner.working,
                 uses: inner.uses,
             });
-        }
-        for (_, claim) in inner.agent_folders.drain(..) {
-            claim.release();
         }
         Ok(IndexHold(self.clone()))
     }

@@ -359,6 +359,11 @@ impl<L: DocLoader + Clone> SessionHost<L> {
         self
     }
 
+    /// The indexer, for a removal's quiescence ([`Indexer::hold_for_removal`]).
+    pub fn indexer(&self) -> Option<&Indexer> {
+        self.indexer.as_ref()
+    }
+
     /// What makes generated contents, for the app's own sidebar.
     pub fn generator(&self) -> Option<&Generator> {
         self.generator.as_ref()
