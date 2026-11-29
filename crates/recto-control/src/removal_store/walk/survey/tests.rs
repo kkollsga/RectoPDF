@@ -77,7 +77,11 @@ fn a_real_state_of_the_targets_history_plans_and_its_record_encodes() {
     }
 
     let volumes = volumes_of(&at);
-    assert_eq!(volumes.len(), 1, "the state folder and the backups folder are on one device, which is listed once");
+    assert_eq!(
+        volumes.len(),
+        1,
+        "the state folder and the backups folder are on one device, which is listed once"
+    );
     let (pins, roots) = barrier_pins(&inventoried.surveyed, &inventoried.pins, &volumes).unwrap();
     assert_eq!(roots.len(), 1, "one state folder, one volume");
     let facts = BarrierFacts {
