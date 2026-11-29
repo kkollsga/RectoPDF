@@ -577,6 +577,9 @@ pub fn build_now(path: &Path, key: CorpusKey, root: &Path, find_key: &FindKey, p
 }
 
 #[cfg(test)]
+mod agent_folder_lock;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::sync::Condvar;
