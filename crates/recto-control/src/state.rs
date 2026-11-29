@@ -35,6 +35,8 @@ pub struct StatePaths {
     pub corpus: PathBuf,
     /// Where generated contents are kept: beside the corpus, in the user's caches, since they can all be made again. With the override, inside its folder.
     pub generated: PathBuf,
+    /// Where each document's speed-copy key is kept, wrapped under the Find key: in the user's caches beside the corpus, in a private folder of its own; with the override, inside its folder.
+    pub doc_keys: PathBuf,
     /// Set through [`STATE_ENV`], not the user's real folder.
     pub overridden: bool,
 }
@@ -101,6 +103,14 @@ impl StatePaths {
                 local::real_home().map_or_else(
                     || root.join("contents.noindex"),
                     |home| default_corpus_in(&home).with_file_name("contents.noindex"),
+                )
+            },
+            doc_keys: if overridden {
+                root.join("keys.noindex").join("document-keys.v1")
+            } else {
+                local::real_home().map_or_else(
+                    || root.join("keys.noindex").join("document-keys.v1"),
+                    |home| default_corpus_in(&home).with_file_name("keys.noindex").join("document-keys.v1"),
                 )
             },
             root,

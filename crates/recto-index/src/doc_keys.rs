@@ -229,7 +229,13 @@ impl Table {
 
     /// Removes every entry with `made + max_age_days < today`. Returns how many went.
     pub fn expire(&mut self, today: u32, limits: &Limits) -> u32 {
-        self.drop_where(|entry| u64::from(entry.made) + u64::from(limits.max_age_days) < u64::from(today))
+        self.drop_where(|entry| expired(entry, today, limits))
+    }
+
+    /// Whether [`Self::expire`] would remove anything.
+    #[must_use]
+    pub fn any_expired(&self, today: u32, limits: &Limits) -> bool {
+        self.entries.iter().any(|entry| expired(entry, today, limits))
     }
 
     fn drop_where(&mut self, gone: impl Fn(&Entry) -> bool) -> u32 {
@@ -296,6 +302,10 @@ impl Table {
         }
         Ok(Self { entries })
     }
+}
+
+fn expired(entry: &Entry, today: u32, limits: &Limits) -> bool {
+    u64::from(entry.made) + u64::from(limits.max_age_days) < u64::from(today)
 }
 
 /// The cipher a file's salt and the Find key give. The key material is overwritten once the cipher is made.
