@@ -147,18 +147,18 @@ const OPENS_OUTSIDE_THE_WALL: &[(&str, usize, &str)] = &[
          descriptor (a plain private file only): never a document",
     ),
     (
-        "recto-control/src/removal_store/walk/survey.rs",
-        1,
-        "the four roots of a removal (state root, backups, corpus, contents) the caller of `volumes_of` names (`pub`, with no production caller yet), each opened \
-         through the folder helper (no link followed at its last part, a folder of this user's only) and `fstat`ed for its device, never listed or read; its \
-         volume's UUID is read by path with one `getattrlist`, no file opened: never a document",
-    ),
-    (
         "recto-control/src/removal_store/update_copy.rs",
         1,
         "the state folder the caller of `survey_update_copy` names (`pub`, with no production caller yet), opened through the folder helper (no link followed), then \
          `update` and `before` opened one from the other with no link followed and listed (the parent is dropped as the next is opened: at most three descriptors, `before`, its `journals` and a journal file), and `before/journals` through the journals \
          survey. The copy's slots, `places.log`, `.whole` and every other entry are placed by name and never opened: never a document",
+    ),
+    (
+        "recto-control/src/removal_store/walk/survey.rs",
+        1,
+        "the four roots of a removal (state root, backups, corpus, contents) the caller of `volumes_of` names (`pub`, with no production caller yet), each opened \
+         through the folder helper (no link followed at its last part, a folder of this user's only) and `fstat`ed for its device, never listed or read; its \
+         volume's UUID is read by path with one `getattrlist`, no file opened: never a document",
     ),
     (
         "recto-control/src/removal_store/writer_temps.rs",
