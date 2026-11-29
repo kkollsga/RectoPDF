@@ -195,3 +195,50 @@ fn a_key_forgotten_between_two_reads_is_a_cause_of_the_moment() {
         "the corpus was thrown away"
     );
 }
+
+/// A feed that refuses the document, as a password-protected file does.
+struct Refuses;
+
+impl recto_index::corpus::PageFeed for Refuses {
+    fn page_count(&mut self) -> Result<u32, recto_index::corpus::FeedError> {
+        Err(recto_index::corpus::FeedError::Refused("needs_password"))
+    }
+    fn read(&mut self, _page: u32) -> Result<recto_index::corpus::FedPage, recto_index::corpus::FeedError> {
+        Err(recto_index::corpus::FeedError::Refused("needs_password"))
+    }
+    fn still_the_same_file(&mut self) -> bool {
+        true
+    }
+}
+
+/// Failure (review round 1, item 4): a refused document forgets its key, and with no key `file_index` says it has no corpus, so a password-protected file is built again at every ask, and `wait indexing-done` never ends. It is still said to be refused, from the marker, and asked for nothing.
+#[test]
+fn a_refused_document_is_still_said_to_be_refused_with_no_key() {
+    let fixture = fixture("refused", &pdf(), vec![Some((PAGE.to_string(), true))]);
+    let folder = recto_testpdf::TempDir::new_in(&std::env::temp_dir().canonicalize().unwrap(), "recto-search-refused-");
+    recto_platform::local::ensure_private_dir(&folder).unwrap();
+    let path = folder.join("locked.pdf");
+    std::fs::write(&path, b"a locked file").unwrap();
+    let key = CorpusKey::of_file(&path).unwrap();
+    let root = folder.join("corpus.noindex");
+    let built = recto_index::corpus::build(
+        &FindKey::for_tests(1),
+        &root,
+        key,
+        &mut Refuses,
+        &recto_index::corpus::DocMeta::default(),
+        &recto_index::corpus::BuildLimits::default(),
+    )
+    .unwrap();
+    assert!(matches!(built, recto_index::corpus::BuildOutcome::Refused(_)), "{built:?}");
+    let host = NoKeyYet {
+        root,
+        key: FindKey::for_tests(1),
+        wants: AtomicU32::new(0),
+        cleared: AtomicU32::new(0),
+    };
+    let (_, state) = crate::index::file_index(&host, &path, true);
+    assert_eq!(state, FileIndex::Refused("needs_password".to_string()));
+    assert_eq!(host.wants.load(Ordering::SeqCst), 0, "a refused document was asked for again");
+    drop(fixture);
+}

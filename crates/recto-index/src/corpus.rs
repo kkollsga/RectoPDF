@@ -445,6 +445,15 @@ pub enum DiskState {
     },
 }
 
+/// The code a document was refused for, when it was (a password, a size, a volume). Read with no key: the marker is no text, and a refused document keeps no key (so this is what says it was refused, for as long as the marker lasts).
+pub fn refusal_code(root: &Path, key: CorpusKey) -> Option<String> {
+    let paths = CorpusPaths::new(root, key);
+    if !paths.folders_are_private(root) {
+        return None;
+    }
+    read_json(&paths.refused).and_then(|refused| refused["code"].as_str().map(str::to_string))
+}
+
 /// A corpus this key can't open, sealed by another run's key or damaged, reads as nothing: a build throws it away and starts again.
 pub fn disk_state(find_key: &FindKey, root: &Path, key: CorpusKey) -> DiskState {
     let paths = CorpusPaths::new(root, key);
