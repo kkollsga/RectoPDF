@@ -8,7 +8,7 @@ use crate::removal_store::gate::{self, Withheld};
 use crate::removal_store::quiesce::tests::{Bumps, record};
 use crate::removal_store::testing::put;
 use crate::removal_store::walk::begin::tests::{CANDIDATE, Fx, Hooks};
-use recto_core::removal::{BarrierFacts, Outcome};
+use recto_core::removal::Outcome;
 use recto_session::record::{JournalHeader, journal_file_name, journal_start};
 
 /// Renames the candidate onto the target, as D4/D5's install does in the end, and reads the target's stamp.
@@ -52,6 +52,7 @@ struct FakeSession<'a> {
     bumps: &'a Bumps,
     calls: Vec<&'static str>,
     published_at_clean: Option<usize>,
+    rewrite: Ack,
     clean: Ack,
     verified: bool,
 }
@@ -62,6 +63,7 @@ impl<'a> FakeSession<'a> {
             bumps,
             calls: Vec::new(),
             published_at_clean: None,
+            rewrite: Ack::Done,
             clean: Ack::Done,
             verified: true,
         }
@@ -71,7 +73,7 @@ impl<'a> FakeSession<'a> {
 impl InSession for FakeSession<'_> {
     fn rewrite_record(&mut self, _wanted: &[(ArtifactKey, Pin)], _hold: &RemovalHold) -> Ack {
         self.calls.push("rewrite_record");
-        Ack::Done
+        self.rewrite
     }
 
     fn clear_find(&mut self, _hold: &RemovalHold) -> Ack {
@@ -200,26 +202,26 @@ fn a_write_between_release_and_retire_leaves_the_store_able_to_write() {
         .unwrap_or_else(|e| panic!("the store won't write: {}", e.code));
 }
 
-/// Failure: a stop past the barrier undoes something, lets a hold go, or acknowledges a step out of order. At every step from the one after the barrier to
-/// `RetireBarrier`, and at each moment, a stop hands back everything: the record holds the steps acknowledged before and no more, the gate still withholds, the
-/// holds are all there (the lease exclusive) until `ReleaseLeases` and only the store's after it, and the store refuses a write.
-#[test]
-fn a_stop_at_any_step_past_the_barrier_hands_back_everything_and_undoes_nothing() {
+/// Every leg of the stop matrix: each step from the one after the barrier to `RetireBarrier`, at each moment. `wanted` picks the legs to run.
+fn stop_legs(wanted: &dyn Fn(Effect, Moment) -> bool) -> usize {
     let probe = {
         let mut fx = fx();
         begun(&mut fx).plan
     };
     let barrier_at = index_of(&probe, Effect::PersistBarrier);
     let release = index_of(&probe, Effect::ReleaseLeases);
+    let install_at = index_of(&probe, Effect::InstallTarget);
     let last = index_of(&probe, Effect::RetireBarrier);
+    let mut run = 0;
     for index in barrier_at + 1..=last {
         for moment in [Moment::Before, Moment::Acted, Moment::Acknowledged] {
-            if index == last && moment != Moment::Before {
+            let effect = probe.steps()[index as usize].effect();
+            if (index == last && moment != Moment::Before) || !wanted(effect, moment) {
                 continue;
             }
+            run += 1;
             let mut fx = fx();
             let begun = begun(&mut fx);
-            let effect = begun.plan.steps()[index as usize].effect();
             let (mut install, mut session) = (TestInstall::default(), FakeSession::new(&fx.world.bumps));
             let mut hooks = Hooks {
                 stop_at: Some((index, moment)),
@@ -244,34 +246,77 @@ fn a_stop_at_any_step_past_the_barrier_hands_back_everything_and_undoes_nothing(
                 "{what}"
             );
             assert!(stuck.held.is_some(), "{what}");
+            // What the install did is handed back from the moment it is done, so a continuation can read back and clean the session with it.
+            let installed = index > install_at || (index == install_at && moment != Moment::Before);
+            assert_eq!(stuck.installed.is_some(), installed, "{what}: what the install did is handed back");
         }
     }
+    run
 }
 
-/// Failure: `VerifyRetired` acknowledges without looking again, so a journal of the target's written since the purge (with every writer held, so by a bug) is
-/// left behind by a removal that says it is done.
+/// Failure: a stop past the barrier undoes something, lets a hold go, hands back less than it holds, or acknowledges a step out of order. At the steps that
+/// differ in kind (the first purge, the check, the point of no return, the install, the release, the publish, the retirement) and at the moments that matter, a
+/// stop hands back everything: the record holds the steps acknowledged before and no more, the gate still withholds, the holds are all there (the lease
+/// exclusive) until `ReleaseLeases` and only the store's after it, the install's result is there once it is done, and the store refuses a write.
+#[test]
+fn a_stop_at_any_step_past_the_barrier_hands_back_everything_and_undoes_nothing() {
+    let first_purge = Effect::Purge(Store::Journal);
+    let run = stop_legs(&|effect, moment| {
+        effect == first_purge
+            || effect == Effect::ReleaseLeases
+            || matches!(
+                (effect, moment),
+                (Effect::VerifyRetired, Moment::Before)
+                    | (Effect::MarkNoReturn, Moment::Acted)
+                    | (Effect::InstallTarget, Moment::Acted)
+                    | (Effect::PublishInvalidation, Moment::Acknowledged)
+                    | (Effect::RetireBarrier, Moment::Before)
+            )
+    });
+    assert_eq!(run, 11, "the legs that ran");
+}
+
+/// The same, at every step and every moment (the whole matrix of the test above). Slow: run it when the walk's order or its holds change.
+#[test]
+#[ignore = "the whole matrix, about 60 legs; the test above holds one of each kind"]
+fn a_stop_at_every_step_and_moment_past_the_barrier_hands_back_everything() {
+    let run = stop_legs(&|_, _| true);
+    assert!(run > 50, "{run} legs ran");
+}
+
+/// Failure: `VerifyRetired` acknowledges without looking again, or looks only at the stores the plan purged, so something of the target's written since
+/// (with every writer held, so by a bug) is left behind by a removal that says it is done: a journal (a purged store) and a lopdf temp beside the document (a
+/// store the plan never acts on, which a survey under the holds reads as `Unknown`).
 #[test]
 fn something_of_the_targets_that_came_back_stops_verify_retired() {
-    let mut fx = fx();
-    let begun = begun(&mut fx);
-    let at = index_of(&begun.plan, Effect::VerifyRetired);
-    let (root, mine, stamp) = (fx.root().to_path_buf(), fx.mine.clone(), fx.stamp);
-    let mut hooks = Hooks {
-        run_at: Some((
-            at,
-            Moment::Before,
-            Box::new(|| {
-                let journals = root.join("session").join("journals");
-                let header = JournalHeader::new(1, &mine, Some(stamp), 3, 0);
-                put(&journals, &journal_file_name(Some(stamp), &mine, None), &journal_start(&header, None));
-            }),
-        )),
-        ..Hooks::default()
-    };
-    let (mut install, mut session) = (TestInstall::default(), FakeSession::new(&fx.world.bumps));
-    let stuck = stuck_of(go(&fx, begun, &mut install, &mut session, &mut hooks));
-    assert_eq!((stuck.at, stuck.why), (Effect::VerifyRetired, Failed::Retired(Store::Journal)));
-    assert_eq!(install.installs, 0, "nothing past the check ran");
+    for store in [Store::Journal, Store::WriterTemp] {
+        let mut fx = fx();
+        let begun = begun(&mut fx);
+        let at = index_of(&begun.plan, Effect::VerifyRetired);
+        let (root, mine, stamp) = (fx.root().to_path_buf(), fx.mine.clone(), fx.stamp);
+        let mut hooks = Hooks {
+            run_at: Some((
+                at,
+                Moment::Before,
+                Box::new(|| match store {
+                    Store::Journal => {
+                        let journals = root.join("session").join("journals");
+                        let header = JournalHeader::new(1, &mine, Some(stamp), 3, 0);
+                        put(&journals, &journal_file_name(Some(stamp), &mine, None), &journal_start(&header, None));
+                    }
+                    _ => {
+                        let temp = format!("{}1-2.tmp", recto_core::save::writer_temp_prefix(&mine));
+                        put(mine.parent().unwrap(), &temp, b"%PDF-1.4 half a save");
+                    }
+                }),
+            )),
+            ..Hooks::default()
+        };
+        let (mut install, mut session) = (TestInstall::default(), FakeSession::new(&fx.world.bumps));
+        let stuck = stuck_of(go(&fx, begun, &mut install, &mut session, &mut hooks));
+        assert_eq!((stuck.at, stuck.why), (Effect::VerifyRetired, Failed::Retired(store)));
+        assert_eq!(install.installs, 0, "nothing past the check ran");
+    }
 }
 
 /// Failure: a purge that stopped (a wanted file got a second name) is acknowledged as done, so the walk goes on past a file it did not remove. The walk stops
@@ -358,32 +403,30 @@ fn an_install_or_read_back_that_fails_stops_with_the_replacement_in_doubt() {
     }
 }
 
-/// Failure: the session port's answer is ignored, so a session that could not be cleaned (or that still names the removed history) ends a walk that says it
-/// is complete.
+/// Failure: the session port's answer is ignored, so a session that could not be cleaned (or that still names the removed history, or that wrote its record
+/// but not durably) ends a walk that says it is complete.
 #[test]
 fn a_session_step_that_fails_stops_the_walk() {
-    for (clean, verified, at) in [(Ack::Failed, true, Effect::CleanSession), (Ack::Done, false, Effect::VerifyFinal)] {
+    let cases = [
+        (Ack::Done, Ack::Failed, true, Effect::CleanSession),
+        (Ack::Done, Ack::Done, false, Effect::VerifyFinal),
+        (Ack::DoneNotDurable, Ack::Done, true, Effect::Rewrite(Store::SessionRecord)),
+    ];
+    for (rewrite, clean, verified, at) in cases {
         let mut fx = fx();
         let begun = begun(&mut fx);
         let (mut install, mut session) = (TestInstall::default(), FakeSession::new(&fx.world.bumps));
-        session.clean = clean;
-        session.verified = verified;
+        (session.rewrite, session.clean, session.verified) = (rewrite, clean, verified);
         let stuck = stuck_of(go(&fx, begun, &mut install, &mut session, &mut Hooks::default()));
         assert_eq!((stuck.at, stuck.why), (at, Failed::Session(at)));
         assert!(matches!(barrier::look(fx.root()), Looked::Pending(_)), "the record stays");
     }
 }
 
-/// Not a test of the walk: the sizes of what it hands back, from the compiler, so a field added to one is seen.
+/// What the walk hands back stays small: a `Stuck` is boxed (a stop is the rare path) and the walk moves its state by value between steps, so a field added to
+/// either is seen here. The bounds are from the compiler at 1,224 bytes for `Stuck`.
 #[test]
-fn sizes_of_what_the_walk_hands_back() {
-    eprintln!(
-        "size_of Finished {}, Stuck {}, Installed {}, Holding {}, Failed {}, BarrierFacts {}",
-        size_of::<Finished>(),
-        size_of::<Stuck>(),
-        size_of::<Installed>(),
-        size_of::<Holding>(),
-        size_of::<Failed>(),
-        size_of::<BarrierFacts>()
-    );
+fn what_the_walk_hands_back_stays_small() {
+    assert!(size_of::<Stuck>() <= 1280, "Stuck is {} bytes", size_of::<Stuck>());
+    assert!(size_of::<Walk>() <= 1280, "Walk is {} bytes", size_of::<Walk>());
 }

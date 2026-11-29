@@ -29,7 +29,7 @@ use crate::removal_store::barrier::{AckError, Held};
 use crate::removal_store::quiesce::{Quieting, Writers};
 use crate::removal_store::{CacheRoots, HistoryRoots, PurgeStop, Purged, VolumeNow, ack as purge_ack, caches_are_clear, ledger, purge_caches, purge_history};
 use recto_core::removal::{
-    Ack, ArtifactKey, BarrierFacts, Class, Effect, FileVersion, LEDGER_LIMITS, OrderError, Owner, Pin, Plan, Progress, Step, Store, TargetMode, lineage, wanted,
+    Ack, ArtifactKey, BarrierFacts, Effect, FileVersion, LEDGER_LIMITS, OrderError, Owner, Pin, Plan, Progress, Step, Store, TargetMode, lineage, wanted,
 };
 use recto_platform::FileStamp;
 use std::path::{Path, PathBuf};
@@ -114,6 +114,8 @@ pub enum Failed {
     ReadBack(CandidateRefused),
     /// The session's port said no at this step.
     Session(Effect),
+    /// A purge removed what it was asked to but a folder that lost a name was not synced, so the step is not durable.
+    NotSynced(Store),
     /// The step's slot was not written, or not flushed.
     Slot(AckError),
     /// The walk's own order was broken (a proof missing, a step not next): a bug.
@@ -136,7 +138,8 @@ struct Ctx<'a> {
 struct Walk {
     plan: Plan,
     progress: Progress,
-    held: Held,
+    /// `None` only once `Held::retire` has taken it.
+    held: Option<Held>,
     holding: Holding,
     inventoried: Inventoried,
     facts: BarrierFacts,
@@ -174,7 +177,7 @@ impl Walk {
         Self {
             plan: begun.plan,
             progress: begun.progress,
-            held: begun.held,
+            held: Some(begun.held),
             holding: Holding::All(Box::new(begun.quieting)),
             inventoried: begun.inventoried,
             facts: begun.facts,
@@ -184,14 +187,14 @@ impl Walk {
         }
     }
 
-    /// Hands everything back, at `at`. Nothing is let go.
+    /// Hands everything back, at `at`: the one place a [`Stuck`] is made. Nothing is let go.
     fn stuck(self, at: Effect, why: Failed) -> Box<Stuck> {
         Box::new(Stuck {
             at,
             why,
             plan: self.plan,
             progress: self.progress,
-            held: Some(self.held),
+            held: self.held,
             holding: self.holding,
             inventoried: self.inventoried,
             facts: self.facts,
@@ -222,25 +225,22 @@ impl Walk {
             self.act(&step, ctx)
         };
         let ack = match acted {
-            Ok(Ack::Failed) => Err(Failed::Session(effect)),
-            other => other,
-        };
-        let ack = match ack {
             Ok(ack) => ack,
             Err(why) => {
                 // A step that failed writes no slot; it stops the progress, so nothing after it is acknowledged.
-                let _ = self.held.acknowledge(&self.plan, &mut self.progress, index, Ack::Failed);
+                if let Some(held) = &self.held {
+                    let _ = held.acknowledge(&self.plan, &mut self.progress, index, Ack::Failed);
+                }
                 return Err(self.stuck(effect, why));
             }
         };
         if !watch.at(index, Moment::Acted) {
             return Err(self.stuck(effect, Failed::Asked));
         }
-        match self.held.acknowledge(&self.plan, &mut self.progress, index, ack) {
-            Ok(_) if ack == Ack::Done || !effect.needs_durable() => {}
-            // The act happened, but not durably: the progress now says the step failed, and the walk stops.
-            Ok(_) => return Err(self.stuck(effect, Failed::Slot(AckError::NotDurable))),
-            Err(error) => return Err(self.stuck(effect, Failed::Slot(error))),
+        let Some(held) = &self.held else { return Err(self.stuck(effect, order())) };
+        // An act that was not durable never gets here (`durable` made it an `Err`), so `ack` is `Done` or a `DoneNotDurable` the step doesn't need durable.
+        if let Err(error) = held.acknowledge(&self.plan, &mut self.progress, index, ack) {
+            return Err(self.stuck(effect, Failed::Slot(error)));
         }
         if !watch.at(index, Moment::Acknowledged) {
             return Err(self.stuck(effect, Failed::Asked));
@@ -251,11 +251,11 @@ impl Walk {
     /// The step's act, and the `Ack` it earns.
     fn act(&mut self, step: &Step, ctx: &mut Ctx<'_>) -> Result<Ack, Failed> {
         match step.effect() {
-            Effect::Rewrite(Store::SessionRecord) => {
+            effect @ Effect::Rewrite(Store::SessionRecord) => {
                 let wanted = self.wanted(step, Store::SessionRecord)?;
-                Ok(ctx.session.rewrite_record(&wanted, self.hold()?))
+                durable(effect, ctx.session.rewrite_record(&wanted, self.hold()?))
             }
-            Effect::ClearFindText => Ok(ctx.session.clear_find(self.hold()?)),
+            Effect::ClearFindText => durable(Effect::ClearFindText, ctx.session.clear_find(self.hold()?)),
             Effect::Purge(store @ (Store::Journal | Store::JournalVariant | Store::PageIds | Store::KeptPages | Store::SleepFile | Store::Backup)) => {
                 self.purge_history_step(step, store, ctx.at)
             }
@@ -269,9 +269,10 @@ impl Walk {
             Effect::ReadBackTarget => self.read_back_step(ctx.install),
             Effect::CleanSession => {
                 let installed = self.installed.ok_or_else(order)?;
-                Ok(ctx
+                let ack = ctx
                     .session
-                    .clean_session(self.plan.request().mode(), self.facts.source.inode, installed.stamp, self.hold()?))
+                    .clean_session(self.plan.request().mode(), self.facts.source.inode, installed.stamp, self.hold()?);
+                durable(Effect::CleanSession, ack)
             }
             Effect::VerifyFinal => match caches_are_clear(ctx.at.corpus, ctx.at.contents) {
                 Ok(true) if ctx.session.verify() => Ok(Ack::Done),
@@ -334,15 +335,16 @@ impl Walk {
         settled(store, purge_caches(store, &wanted, &roots, volume, caches))
     }
 
-    /// `VerifyRetired`: nothing of the target's is left in a store the plan purged (one survey, under the holds, of what every writer is held from), and the
-    /// caches are clear. `SessionRecord` is not looked at: its slots are the session's, still naming the open tab; `VerifyFinal` asks the session.
+    /// `VerifyRetired`: nothing of the target's, and nothing that couldn't be proven another's, is left in any store the survey lists (one survey, under the
+    /// holds, of what every writer is held from: so what is `Unknown` now was written since), and the caches are clear. `SessionRecord` is not looked at: its slots
+    /// are the session's, still naming the open tab; `VerifyFinal` asks the session.
     fn verify_retired(&self, at: &Where<'_>) -> Result<Ack, Failed> {
         let ledger = ledger::read(at.state_root);
         let (version, canonical) = (self.inventoried.version, &self.inventoried.canonical);
         let lineage = lineage(&ledger, version, canonical, &LEDGER_LIMITS).map_err(|_| Failed::Retired(Store::SourcePdf))?;
         let (surveyed, _) = survey_lineage(at, &lineage, self.plan.request().mode()).map_err(|_| Failed::Retired(Store::SourcePdf))?;
         let inventory = surveyed.inventory();
-        let checked = |store: Store| store.class() == Class::Purge || store == Store::CorpusAliases;
+        let checked = |store: Store| store.enumerated() && store != Store::SessionRecord;
         if let Some(store) = Store::ALL.into_iter().find(|store| checked(*store) && !inventory.complete().contains(*store)) {
             return Err(Failed::Retired(store));
         }
@@ -411,71 +413,53 @@ impl Walk {
     }
 
     /// `RetireBarrier`: the record is taken away (the one step with no slot), and the caches' lease looks at the gate again, now with the record gone.
-    fn retire(self, ctx: &Ctx<'_>, watch: &mut dyn Watch) -> Result<Finished, Box<Stuck>> {
+    fn retire(mut self, ctx: &Ctx<'_>, watch: &mut dyn Watch) -> Result<Finished, Box<Stuck>> {
         let effect = Effect::RetireBarrier;
         let index = self.progress.acked();
         if !watch.at(index, Moment::Before) {
             return Err(self.stuck(effect, Failed::Asked));
         }
-        let Self {
-            plan,
-            mut progress,
-            held,
-            holding,
-            inventoried,
-            facts,
-            candidate,
-            folder,
-            installed,
-        } = self;
         // `ReleaseLeases` came first, so the store's hold is what is left, and `InstallTarget` before it: anything else is a bug, and stops here.
-        let (hold, installed) = match (holding, installed) {
-            (Holding::Store(hold), Some(installed)) => (hold, installed),
-            (holding, installed) => {
-                return Err(Box::new(Stuck {
-                    at: effect,
-                    why: order(),
-                    plan,
-                    progress,
-                    held: Some(held),
-                    holding,
-                    inventoried,
-                    facts,
-                    candidate,
-                    folder,
-                    installed,
-                }));
-            }
+        let (Holding::Store(_), Some(installed)) = (&self.holding, self.installed) else {
+            return Err(self.stuck(effect, order()));
         };
-        match held.retire(&plan, &mut progress) {
+        let Some(held) = self.held.take() else {
+            return Err(self.stuck(effect, order()));
+        };
+        match held.retire(&self.plan, &mut self.progress) {
             Ok(outcome) => {
                 debug_assert_eq!(outcome, recto_core::removal::Outcome::Complete);
                 if let Some(lease) = ctx.writers.lease {
                     lease.look_again();
                 }
-                Ok(Finished { store_hold: hold, installed })
+                match self.holding {
+                    Holding::Store(store_hold) => Ok(Finished { store_hold, installed }),
+                    Holding::All(_) => Err(self.stuck(effect, order())),
+                }
             }
-            Err(error) => Err(Box::new(Stuck {
-                at: effect,
-                why: Failed::Slot(error),
-                plan,
-                progress,
-                held: None,
-                holding: Holding::Store(hold),
-                inventoried,
-                facts,
-                candidate,
-                folder,
-                installed: Some(installed),
-            })),
+            // `held` is gone with the failed retirement: the record may or may not be, and recovery is part 7's.
+            Err(error) => Err(self.stuck(effect, Failed::Slot(error))),
         }
+    }
+}
+
+/// A port's answer for a step that needs to be durable: only `Done` is. A step that failed, or finished but wasn't made durable, is the session's own stop.
+fn durable(effect: Effect, ack: Ack) -> Result<Ack, Failed> {
+    match ack {
+        Ack::Done => Ok(Ack::Done),
+        Ack::DoneNotDurable if !effect.needs_durable() => Ok(ack),
+        Ack::DoneNotDurable | Ack::Failed => Err(Failed::Session(effect)),
     }
 }
 
 /// A purge's result as the walk acknowledges it, and as the walk stops on it.
 fn settled(store: Store, result: Result<Purged, PurgeStop>) -> Result<Ack, Failed> {
-    let ack = purge_ack(&result);
-    result.map(|_| ack).map_err(|stop| Failed::Purge(store, stop))
+    match (purge_ack(&result), result) {
+        (Ack::Done, Ok(_)) => Ok(Ack::Done),
+        // The names are gone but a folder was not synced: not durable, so the step failed (a resume counts them as already gone).
+        (_, Ok(_)) => Err(Failed::NotSynced(store)),
+        (_, Err(stop)) => Err(Failed::Purge(store, stop)),
+    }
 }
 
 #[cfg(test)]
