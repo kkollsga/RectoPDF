@@ -289,19 +289,29 @@ impl DocKeys {
 
     /// What an earlier write that was killed left beside the file: its temporary names. Only plain files of this user's, and only under the lock, where no other writer has one open.
     fn sweep_temps(&self) {
-        use std::os::unix::fs::MetadataExt;
         let Some(folder) = self.file.parent() else { return };
         let Ok(entries) = std::fs::read_dir(folder) else { return };
         for entry in entries.flatten() {
             let leftover = entry.file_name().to_str().is_some_and(|name| name.starts_with("document-keys.tmp"));
-            let ours = entry
-                .path()
-                .symlink_metadata()
-                .is_ok_and(|meta| meta.file_type().is_file() && meta.uid() == local::current_uid());
-            if leftover && ours {
+            if leftover
+                && entry
+                    .path()
+                    .symlink_metadata()
+                    .is_ok_and(|meta| meta.file_type().is_file() && Self::is_ours(&meta))
+            {
                 let _ = std::fs::remove_file(entry.path());
             }
         }
+    }
+
+    #[cfg(unix)]
+    fn is_ours(meta: &std::fs::Metadata) -> bool {
+        std::os::unix::fs::MetadataExt::uid(meta) == local::current_uid()
+    }
+
+    #[cfg(not(unix))]
+    fn is_ours(_: &std::fs::Metadata) -> bool {
+        true
     }
 
     /// A change to the file: under the lock, from the file as it is and not from the cache, written whole to the drive.
