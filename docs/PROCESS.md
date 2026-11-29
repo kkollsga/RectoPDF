@@ -791,3 +791,31 @@ What went wrong, and what changes:
   - A guard that stops processes is checked on its own log when a job dies of a signal, before the death is called unexplained.
   - The guard's "ours" pattern reaches another project by design, through the owner's `local.env`. That is said here so that its reach is known.
 - **Also seen.** simple-removal-1's seeds were made on the working tree, not on temporary commits (a repeat slip; nothing was left behind).
+
+## Process review, 2026-11-30 night (4 merges since the evening review: S1, S3, S4a, S4b of the simple removal)
+
+- **Progress against the plan:** the owner chose a simpler removal (2026-11-29). Merged since:
+  - S1: about 14,000 lines of the old walk out; the gate looks by name.
+  - S3: the per-document key file.
+  - S4a and S4b: search's page text under each document's key, with the sweep.
+
+  Of the plan's 11 slices, 4 are done. S2 and S6 wait on the owner's question 1 (Clear Leftovers out). S5 is being designed. CI was green on each push (15:44, 16:38, 20:11; the 20:11 was a slow runner, and the median is 18:42 against 21:00).
+- **Full runs:** 12 on the four branches, about 1.5 hours.
+  - S1: 2 stopped by the memory guard's bug (fixed, `ec23f1ff`).
+  - S4b: 4 runs, one failing on a real bug its own round-1 fixes made (a refused document asked for a build for ever), caught by the full check.
+- **Reviews:** one per branch, and a second for S4b; each found something real.
+  - S1: help text promising words that no longer exist.
+  - S3: a passing I/O error read as an empty key table; a moved and saved document getting two keys; a test that couldn't fail.
+  - S4a: the owner id not in the AEAD's associated data.
+  - S4b round 1: the Keychain-locked path spawning helpers, with its guard test rewritten so it couldn't fail; expiry ordered after make.
+  - S4b round 2: an expired key brought back by a read. I checked that one's seed myself, since no third round is allowed: it fails at `doc_keys/tests.rs:278`.
+
+  The reviews stay on Opus: key handling keeps producing real findings in code built from exact briefs.
+- **Workers:**
+  - Rule slips: seeds on the working tree twice (S1, S4b round 0) after the briefs said temporary commits; a `git reset --hard` that removed a review commit for a moment (S4a, restored from the reflog before anything ran); the 20-round like-ci forgotten once (S3).
+  - Each was caught at the hand-back or by me; nothing reached main. Since then the worker prompt names the reset rule.
+- **My slips:** I chained a push after a check in one command (S3's merge). The pre-push hook would have refused a failed one, but the rule is to read the result first.
+- **The machine:**
+  - The memory guard read swap alone as critical (68% free) and stopped jobs of this project and of Seedwell all afternoon. It is fixed and tested, and the owner has been told.
+  - `heap`/`sample` hung for part of the afternoon and recovered by themselves.
+- **Changes:** none new beyond those recorded above. The worker prompt carries the seed and reset rules.
