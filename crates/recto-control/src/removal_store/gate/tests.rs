@@ -247,6 +247,7 @@ fn only_the_gate_looks_at_the_record_and_only_a_few_ask_the_gate() {
             "gate::state(",
             "gate::anything_there(",
             "gate::backups_may_change(",
+            "gate::pending_of(",
             "removal_store::gate"
         ]),
         [
@@ -259,7 +260,9 @@ fn only_the_gate_looks_at_the_record_and_only_a_few_ask_the_gate() {
             "record_store.rs",
             "record_store/withheld.rs",
             "removal_store/leftovers/leases.rs",
-            "removal_store/leftovers/run.rs"
+            "removal_store/leftovers/run.rs",
+            // The walk asks the gate once, for the record its own cut-short begin left, and abandons only that one.
+            "removal_store/walk/begin.rs"
         ],
         "who asks the gate"
     );

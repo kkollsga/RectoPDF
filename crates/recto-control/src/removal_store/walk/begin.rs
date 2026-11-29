@@ -15,7 +15,8 @@
 //! **The Mac only:** the record's store is.
 
 use super::survey::{Inventoried, PinsRefused, SurveyError, Volume, Where, barrier_pins, survey_for_removal};
-use crate::removal_store::barrier::{self, BeginError, Held, Looked as Seen};
+use crate::removal_store::barrier::{self, BeginError, Held};
+use crate::removal_store::gate;
 use crate::removal_store::leftovers::leases::{Busy, Leases, Outside};
 use crate::removal_store::quiesce::{self, QUIESCE_LIMIT, Quieting, Writers};
 use recto_core::removal::{
@@ -373,10 +374,10 @@ fn place(canonical: &Path, target: Target<'_>) -> Option<(PathBuf, PathBuf)> {
 
 /// Whether the record a cut-short `barrier::begin` may have left is gone now: none there, or the plan's own, taken away (`abandon` refuses once a slot is written).
 fn taken_away(root: &Path, plan: &Plan) -> bool {
-    match barrier::look(root) {
-        Seen::Nothing => true,
-        Seen::Pending(recorded) if recorded.plan().digest() == plan.digest() => barrier::abandon(root, &recorded).is_ok(),
-        _ => false,
+    match gate::pending_of(root, plan.digest()) {
+        Ok(None) => true,
+        Ok(Some(recorded)) => barrier::abandon(root, &recorded).is_ok(),
+        Err(_) => false,
     }
 }
 
