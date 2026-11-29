@@ -7,9 +7,18 @@
 //! (rule 3). Each is called again after the new version is installed (`PublishInvalidation`): a job or copy started between the two reads the old file
 //! and lands under the new order, and only a second bump refuses it. Both are idempotent and change nothing a person sees.
 
+use super::Removal;
 use crate::core::Tools;
 use crate::panes::Panes;
+use recto_agent::{AgentError, Code, exit};
+use recto_control::host::SessionHost;
+use recto_control::record_store::RecordStore;
+use recto_control::removal_store::quiesce::{InApp, Quieting, Refused, Writers, code, words};
+use recto_core::removal::Writer;
 use recto_reader::Engine;
+use serde_json::{Value, json};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU8, Ordering};
 
 /// **Refuses every render asked for before now,** in every pane's page view (pane 0 holds the warm tabs): the sum of the views raised.
 // Nothing calls it in production until 4d's carrier does (`removal.md`, "Step 4c as built"); the headless test calls it.
@@ -24,6 +33,106 @@ pub(crate) fn renders(engine: &Engine, panes: &Panes) -> u32 {
 #[allow(dead_code)]
 pub(crate) fn offers(tools: &Tools) -> bool {
     tools.tool().raise_ticket_for_removal()
+}
+
+/// The two bumps as the app gives them, for [`Writers::app`]: borrowed for one call, nothing stored in the host.
+// As `renders`: 4d's carrier calls it.
+#[allow(dead_code)]
+pub(crate) struct InTheApp<'a> {
+    pub engine: &'a Engine,
+    pub panes: &'a Panes,
+    pub tools: &'a Tools,
+}
+
+impl InApp for InTheApp<'_> {
+    fn renders(&self) -> u32 {
+        renders(self.engine, self.panes)
+    }
+
+    fn offers(&self) -> bool {
+        offers(self.tools)
+    }
+}
+
+/// What a walk's quiesce steps act on, from the session host's own parts and the saver's store: no session lock is taken, and `app` is the bumps.
+// As `renders`: 4d's carrier calls it.
+#[allow(dead_code)]
+pub(crate) fn writers<'a>(host: &'a SessionHost<recto_agent::DrawableLoader>, store: &'a Arc<RecordStore>, app: &'a dyn InApp) -> Writers<'a> {
+    Writers {
+        store,
+        indexer: host.indexer(),
+        generator: host.generator(),
+        lease: host.caches_lease(),
+        app,
+    }
+}
+
+/// One quiesce step of a walk: acknowledges it, notes it for `qa removal-state`, and maps a refusal to the words a person and an agent are both told.
+// As `renders`: 4d's carrier calls it.
+#[allow(dead_code)]
+pub(crate) fn ack(removal: &Removal, quieting: &mut Quieting, writer: Writer, writers: &Writers<'_>) -> Result<(), AgentError> {
+    if quieting.acked() == 0 {
+        removal.quiet.begin();
+    }
+    let result = quieting.ack(writer, writers);
+    removal.quiet.noted(quieting.acked(), result.as_ref().err());
+    result.map_err(|refused| AgentError::new(Code::REMOVAL_BUSY, words(&refused), exit::BUSY))
+}
+
+/// The walk's `ReleaseLeases`: every hold and lease goes, and nothing is acknowledged any more.
+// As `renders`: 4d's carrier calls it.
+#[allow(dead_code)]
+pub(crate) fn release(removal: &Removal, quieting: Quieting) {
+    drop(quieting);
+    removal.quiet.noted(0, None);
+}
+
+/// The writers in plan order, to name the bits of an acknowledged set (`Writer::ALL` is `recto-core`'s and private).
+const WRITERS: [Writer; 7] = [
+    Writer::Journals,
+    Writer::SleepFiles,
+    Writer::IndexJobs,
+    Writer::HeadingJobs,
+    Writer::AgentExports,
+    Writer::Renders,
+    Writer::ClipboardOffers,
+];
+
+/// What `qa removal-state` says of a removal's quiesce: two bytes, no lock, no thread.
+#[derive(Default)]
+pub(crate) struct Seen {
+    /// A bit for each writer held or bumped, by `Writer as u8`.
+    acked: AtomicU8,
+    /// Where the last walk stopped, as the writer's number plus one; 0 is nowhere. Kept until the next walk's first acknowledgment.
+    stopped: AtomicU8,
+}
+
+impl Seen {
+    fn begin(&self) {
+        self.stopped.store(0, Ordering::SeqCst);
+    }
+
+    fn noted(&self, acked: u8, refused: Option<&Refused>) {
+        self.acked.store(acked, Ordering::SeqCst);
+        if let Some(refused) = refused {
+            self.stopped.store(refused.writer as u8 + 1, Ordering::SeqCst);
+        }
+    }
+
+    /// `{ "acked": [codes…], "stopped": code | null }`.
+    pub(crate) fn report(&self) -> Value {
+        let acked = self.acked.load(Ordering::SeqCst);
+        let held: Vec<&str> = WRITERS
+            .iter()
+            .filter(|writer| acked & (1 << **writer as u8) != 0)
+            .map(|writer| code(*writer))
+            .collect();
+        let stopped = WRITERS
+            .iter()
+            .find(|writer| **writer as u8 + 1 == self.stopped.load(Ordering::SeqCst))
+            .map(|writer| code(*writer));
+        json!({ "acked": held, "stopped": stopped })
+    }
 }
 
 #[cfg(test)]

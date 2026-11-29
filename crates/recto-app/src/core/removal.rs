@@ -57,6 +57,8 @@ pub struct Removal {
     limit_ms: AtomicU64,
     /// The sheet over the window, and its ids.
     sheet: sheet::Leftovers,
+    /// Which writers a removal's quiesce holds, and where the last walk stopped: two bytes, for `qa removal-state`.
+    quiet: quiet::Seen,
 }
 
 impl Default for Removal {
@@ -68,6 +70,7 @@ impl Default for Removal {
             world: Mutex::new(None),
             limit_ms: AtomicU64::new(0),
             sheet: sheet::Leftovers::default(),
+            quiet: quiet::Seen::default(),
         }
     }
 }
@@ -224,6 +227,7 @@ impl Removal {
                 let mut state = json!({
                     "pending": self.pending(), "clearing": self.clearing(), "held": self.held(), "sheet": self.sheet.kind(),
                     "ready": outside.keeps_record && !outside.beside_newer && outside.sleep_pass_done,
+                    "quiet": self.quiet.report(),
                 });
                 // What an unfinished removal's record says (`record`) and what the store withholds because of it (`withheld`): no path, no name.
                 if let (Some(state), Some(record)) = (state.as_object_mut(), record().as_object()) {
