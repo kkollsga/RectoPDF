@@ -63,12 +63,12 @@ fn a_write_past_its_patience_changes_nothing() {
     let wrap = lasting(&dir);
     let store = DocKeys::new(&paths).with_patience(Duration::ZERO);
     store.make(&wrap, &doc(1), TODAY, |_, _| ()).unwrap();
-    let before = std::fs::read(&paths.doc_keys).unwrap();
-    let held = local::open_private_lock_file(&paths.doc_keys.with_file_name("document-keys.lock")).unwrap();
+    let before = std::fs::read(paths.doc_keys()).unwrap();
+    let held = local::open_private_lock_file(&paths.doc_keys().with_file_name("document-keys.lock")).unwrap();
     held.try_lock().unwrap();
     assert_eq!(store.forget(&wrap, &doc(1)), Err(Unforgotten::Busy));
     assert_eq!(store.make(&wrap, &doc(2), TODAY, |_, _| ()), Err(Unmade::Busy));
-    assert_eq!(std::fs::read(&paths.doc_keys).unwrap(), before);
+    assert_eq!(std::fs::read(paths.doc_keys()).unwrap(), before);
     drop(held);
     assert_eq!(store.forget(&wrap, &doc(1)), Ok(1), "the lock is the only thing that was in the way");
 }
@@ -85,13 +85,13 @@ fn a_key_that_does_not_last_never_touches_the_file() {
     assert_eq!(key_of(&store, &wrap, &doc(1)), Some(key));
     assert_eq!(store.forget(&wrap, &doc(1)), Ok(1));
     assert!(key_of(&store, &wrap, &doc(1)).is_none());
-    assert!(!paths_a.doc_keys.parent().unwrap().exists());
+    assert!(!paths_a.doc_keys().parent().unwrap().exists());
     // (b) The lasting key is out of reach for now: memory only, and the file is as it was.
     let dir = temp();
     let paths_b = paths(&dir);
     let lasting_wrap = lasting(&dir);
     DocKeys::new(&paths_b).make(&lasting_wrap, &doc(1), TODAY, |_, _| ()).unwrap();
-    let before = std::fs::read(&paths_b.doc_keys).unwrap();
+    let before = std::fs::read(paths_b.doc_keys()).unwrap();
     let wrap = FindKey::in_memory_for_now().unwrap();
     let store = DocKeys::new(&paths_b);
     store.make(&wrap, &doc(2), TODAY, |_, _| ()).unwrap();
@@ -101,7 +101,7 @@ fn a_key_that_does_not_last_never_touches_the_file() {
     assert!(key_of(&store, &wrap, &doc(2)).is_none(), "what memory held is forgotten");
     assert_eq!(store.forget(&wrap, &doc(1)), Err(Unforgotten::OutOfReach));
     assert_eq!(store.expire(&wrap, TODAY + 1_000), Err(Unforgotten::OutOfReach));
-    assert_eq!(std::fs::read(&paths_b.doc_keys).unwrap(), before);
+    assert_eq!(std::fs::read(paths_b.doc_keys()).unwrap(), before);
 }
 
 /// Failure: a file that doesn't read (damaged, or another program's) stops a document from ever getting a key, or is kept as it is.
@@ -110,8 +110,8 @@ fn an_unreadable_file_reads_as_empty_and_is_replaced_at_the_next_write() {
     let dir = temp();
     let paths = paths(&dir);
     let wrap = lasting(&dir);
-    local::ensure_private_dir(paths.doc_keys.parent().unwrap()).unwrap();
-    local::write_private_file_durably(&paths.doc_keys, b"not a key file").unwrap();
+    local::ensure_private_dir(paths.doc_keys().parent().unwrap()).unwrap();
+    local::write_private_file_durably(&paths.doc_keys(), b"not a key file").unwrap();
     let store = DocKeys::new(&paths);
     assert!(key_of(&store, &wrap, &doc(1)).is_none());
     store.make(&wrap, &doc(1), TODAY, |_, _| ()).unwrap();
@@ -131,7 +131,7 @@ fn a_bound_key_reaches_nothing_on_the_disk() {
     assert_eq!(store.forget(&wrap, &doc(1)), Err(Unforgotten::NotASessionKey));
     assert_eq!(store.expire(&wrap, TODAY), Err(Unforgotten::NotASessionKey));
     assert!(!store.holds(&wrap, KeyId([0; 16])));
-    assert!(!paths.doc_keys.parent().unwrap().exists());
+    assert!(!paths.doc_keys().parent().unwrap().exists());
 }
 
 /// Failure: a key made is not the one read again, or an expiry leaves a key older than the limit, or what is read isn't what a fresh store reads.

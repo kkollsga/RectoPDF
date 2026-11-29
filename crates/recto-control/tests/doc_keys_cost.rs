@@ -89,7 +89,7 @@ fn what_the_store_holds_and_costs() {
                 peak as f64 / 1024.0,
                 live() - before
             );
-            let file = std::fs::metadata(&paths.doc_keys).unwrap().len();
+            let file = std::fs::metadata(paths.doc_keys()).unwrap().len();
             println!("DOC_KEYS_COST file at 1,025 entries: {file} bytes");
         }
     }

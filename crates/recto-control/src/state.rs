@@ -35,8 +35,6 @@ pub struct StatePaths {
     pub corpus: PathBuf,
     /// Where generated contents are kept: beside the corpus, in the user's caches, since they can all be made again. With the override, inside its folder.
     pub generated: PathBuf,
-    /// Where each document's speed-copy key is kept, wrapped under the Find key: in the user's caches beside the corpus, in a private folder of its own; with the override, inside its folder.
-    pub doc_keys: PathBuf,
     /// Set through [`STATE_ENV`], not the user's real folder.
     pub overridden: bool,
 }
@@ -71,6 +69,12 @@ impl StatePaths {
         Ok(Self::at(wanted, true))
     }
 
+    /// Where each document's speed-copy key is kept, wrapped under the Find key: `keys.noindex/document-keys.v1` beside the corpus, so in the user's caches (a folder of its own, since `~/Library/Caches/RectoPDF` itself may have been made open to others and a private folder is refused there), and with the override inside its folder, moving with the corpus. A method, not a field, so the struct stays within its budget and the path is known only here.
+    #[must_use]
+    pub fn doc_keys(&self) -> PathBuf {
+        self.corpus.with_file_name("keys.noindex").join("document-keys.v1")
+    }
+
     fn at(root: PathBuf, overridden: bool) -> Self {
         let run_dir = root.join("run");
         let direct = run_dir.join("recto.sock");
@@ -103,14 +107,6 @@ impl StatePaths {
                 local::real_home().map_or_else(
                     || root.join("contents.noindex"),
                     |home| default_corpus_in(&home).with_file_name("contents.noindex"),
-                )
-            },
-            doc_keys: if overridden {
-                root.join("keys.noindex").join("document-keys.v1")
-            } else {
-                local::real_home().map_or_else(
-                    || root.join("keys.noindex").join("document-keys.v1"),
-                    |home| default_corpus_in(&home).with_file_name("keys.noindex").join("document-keys.v1"),
                 )
             },
             root,
@@ -348,6 +344,20 @@ mod tests {
     }
 
     /// Failure: the state folder is made open to others, or one someone else made is used as it is. And the test itself widens no folder but its own (a shared socket folder, widened, refuses every other state folder that uses it).
+    /// Failure: the key file isn't beside the corpus (a QA run's would then leave a key in the user's caches, or the real one would sit where the folder can't be made private).
+    #[test]
+    fn the_key_file_sits_beside_the_corpus_with_and_without_the_override() {
+        let temp = recto_testpdf::TempDir::new("recto-keys-path-");
+        let overridden = StatePaths::overridden(&temp.join("state")).unwrap();
+        let users = StatePaths::users_own().unwrap();
+        for paths in [overridden, users] {
+            assert_eq!(paths.doc_keys().parent().unwrap().parent(), paths.corpus.parent(), "{:?}", paths.doc_keys());
+            assert_eq!(paths.doc_keys().file_name().unwrap(), "document-keys.v1");
+        }
+        let inside = StatePaths::overridden(&temp.join("state")).unwrap();
+        assert!(inside.doc_keys().starts_with(&inside.root));
+    }
+
     #[test]
     fn prepare_makes_private_folders_and_refuses_open_ones() {
         use std::os::unix::fs::PermissionsExt;

@@ -59,7 +59,7 @@ pub fn check(data: &[u8]) {
             max_age_days: 90,
         };
         let mut made = Table::empty();
-        for chunk in data.chunks_exact(24).take(12) {
+        for chunk in data.as_chunks::<24>().0.iter().take(12) {
             let doc = Doc {
                 path: <[u8; 16]>::try_from(&chunk[..16]).expect("16 bytes"),
                 dev: 1,

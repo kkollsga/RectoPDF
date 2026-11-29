@@ -73,8 +73,8 @@ impl DocKeys {
     #[must_use]
     pub fn new(paths: &StatePaths) -> Self {
         Self {
-            lock: paths.doc_keys.with_file_name("document-keys.lock"),
-            file: paths.doc_keys.clone(),
+            lock: paths.doc_keys().with_file_name("document-keys.lock"),
+            file: paths.doc_keys(),
             patience: LOCK_PATIENCE,
             cached: Mutex::new(Cached {
                 seen: None,

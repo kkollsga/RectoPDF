@@ -278,7 +278,7 @@ impl Table {
             return Err(Unread::Damaged);
         }
         let mut entries: Vec<Entry> = Vec::with_capacity(count);
-        for raw in body[2..].chunks_exact(ENTRY_BYTES) {
+        for raw in body[2..].as_chunks::<ENTRY_BYTES>().0.iter() {
             let number = |at: usize| u64::from_le_bytes(raw[at..at + 8].try_into().unwrap_or_default());
             let mut key = Zeroizing::new([0u8; 32]);
             key.copy_from_slice(&raw[KEY_AT..KEY_AT + KEY_LEN]);
