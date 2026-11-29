@@ -46,6 +46,7 @@
 pub mod blocks;
 pub mod chrome;
 pub mod corpus;
+pub mod doc_keys;
 pub mod generated;
 pub mod order;
 pub mod rank;
