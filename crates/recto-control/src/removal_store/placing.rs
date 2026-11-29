@@ -3,8 +3,10 @@
 
 use recto_core::removal::{Lineage, Side, Sides};
 use recto_platform::FileStamp;
+use recto_platform::folder::Entry;
 use recto_session::record::journal_file_name;
 use std::collections::HashMap;
+use std::fs::File;
 use std::path::Path;
 
 pub(super) struct Maps {
@@ -58,4 +60,18 @@ pub(super) fn key_of(inode: u64, size: u64, mtime_ns: i64) -> String {
         .and_then(|rest| rest.strip_suffix(".log"))
         .unwrap_or_default()
         .to_string()
+}
+
+/// Whether an opened file is the one that was listed: the entry's device and inode, and the link count the entry had (a name made since the listing is a
+/// change; a note that already had two names is `Shared`, and stays one).
+#[cfg(unix)]
+pub(super) fn is_the_listed(file: &File, entry: &Entry) -> bool {
+    use std::os::unix::fs::MetadataExt as _;
+    file.metadata()
+        .is_ok_and(|opened| opened.dev() == entry.dev && opened.ino() == entry.ino && opened.nlink() == entry.links)
+}
+
+#[cfg(not(unix))]
+pub(super) fn is_the_listed(_file: &File, _entry: &Entry) -> bool {
+    false
 }
