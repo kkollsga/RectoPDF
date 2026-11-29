@@ -69,6 +69,12 @@ impl StatePaths {
         Ok(Self::at(wanted, true))
     }
 
+    /// Where each document's speed-copy key is kept, wrapped under the Find key: `keys.noindex/document-keys.v1` beside the corpus, so in the user's caches (a folder of its own, since `~/Library/Caches/RectoPDF` itself may have been made open to others and a private folder is refused there), and with the override inside its folder, moving with the corpus. A method, not a field, so the struct stays within its budget and the path is known only here.
+    #[must_use]
+    pub fn doc_keys(&self) -> PathBuf {
+        self.corpus.with_file_name("keys.noindex").join("document-keys.v1")
+    }
+
     fn at(root: PathBuf, overridden: bool) -> Self {
         let run_dir = root.join("run");
         let direct = run_dir.join("recto.sock");
@@ -335,6 +341,20 @@ mod tests {
         assert_ne!(paths.socket, other.socket, "two state folders must not share a session");
         let short = StatePaths::overridden(&std::env::temp_dir().join("s")).unwrap();
         assert!(short.socket.ends_with("run/recto.sock"));
+    }
+
+    /// Failure: the key file isn't beside the corpus (a QA run's would then leave a key in the user's caches, or the real one would sit where the folder can't be made private).
+    #[test]
+    fn the_key_file_sits_beside_the_corpus_with_and_without_the_override() {
+        let temp = recto_testpdf::TempDir::new("recto-keys-path-");
+        let overridden = StatePaths::overridden(&temp.join("state")).unwrap();
+        let users = StatePaths::users_own().unwrap();
+        for paths in [overridden, users] {
+            assert_eq!(paths.doc_keys().parent().unwrap().parent(), paths.corpus.parent(), "{:?}", paths.doc_keys());
+            assert_eq!(paths.doc_keys().file_name().unwrap(), "document-keys.v1");
+        }
+        let inside = StatePaths::overridden(&temp.join("state")).unwrap();
+        assert!(inside.doc_keys().starts_with(&inside.root));
     }
 
     /// Failure: the state folder is made open to others, or one someone else made is used as it is. And the test itself widens no folder but its own (a shared socket folder, widened, refuses every other state folder that uses it).

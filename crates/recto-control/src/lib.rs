@@ -6,6 +6,7 @@
 pub mod blocking;
 pub mod caches_lease;
 pub mod client;
+pub mod doc_keys;
 pub mod find_keys;
 pub mod finding;
 pub mod generating;
