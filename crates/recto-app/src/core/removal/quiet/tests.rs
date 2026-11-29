@@ -1,10 +1,15 @@
 use super::*;
 use crate::core::controls::UiAction;
-use crate::testkit::headless::{Disk, HeadlessApp};
+use crate::testkit::headless::{Disk, HeadlessApp, applied_as_the_host};
 use recto_agent::{Code, exit};
 
 /// A comparison of two plain documents, laid out in its two panes.
 fn compared() -> HeadlessApp {
+    compared_files().0
+}
+
+/// [`compared`], with the path of its first document.
+fn compared_files() -> (HeadlessApp, std::path::PathBuf) {
     let disk = Disk::new();
     let (first, second) = (disk.pdf("one.pdf", 5), disk.pdf("two.pdf", 5));
     let app = disk.start();
@@ -13,7 +18,7 @@ fn compared() -> HeadlessApp {
     let row = app.tabs().into_iter().find(|row| row.tab == app.tabs()[0].tab).expect("its row");
     app.act(UiAction::Row { row, adding: true });
     app.settle();
-    app
+    (app, first)
 }
 
 /// Failure: a comparison's second pane keeps a late render of the old file, because the bump reached the primary page view only. `renders` is the sum of
@@ -130,4 +135,68 @@ fn every_writer_the_plan_asks_for_is_named_in_plan_order() {
         })
         .collect();
     assert_eq!(planned, WRITERS.to_vec());
+}
+
+/// What an engine holds of tiles, in bytes, and how many jobs it has finished.
+fn held(engine: &recto_reader::Engine) -> (u64, u64) {
+    let report = engine.report().0;
+    let bytes = report["tiles"]["attached_bytes"].as_u64().unwrap() + report["tiles"]["kept_bytes"].as_u64().unwrap();
+    (bytes, report["counts"]["jobs"].as_u64().unwrap())
+}
+
+/// Failure: a comparison's other pane keeps the target's old pictures after a removal, or a removal redraws documents it didn't touch. `published` with the
+/// stamp of `one.pdf` drops that document's tiles in the pane that shows it, whichever pane that is, and the other pane's tiles and jobs are as they were;
+/// then the dropped pane redraws. Seen failing with the primary engine only, and with every view matched. The offers bump in it is `offers`, the ticket
+/// bump `snapshot_tool.rs`'s own tests hold (`raise_ticket_for_removal`): it isn't shown here, as nothing in the headless app reaches a landed offer without a new seam.
+#[test]
+fn a_published_removal_drops_the_targets_views_in_every_pane_and_no_other() {
+    let (app, one) = compared_files();
+    let inner = std::sync::Arc::clone(app.core());
+    let engines = inner.panes.engines(&inner.engine);
+    // The window's view of each pane, taken as the host takes it, until each holds tiles.
+    let view = recto_reader::Viewport {
+        x: 0.0,
+        y: 0.0,
+        width: 600.0,
+        height: 900.0,
+        frame_width: 600.0,
+        magnification: 1.0,
+        backing: 2.0,
+        live: false,
+        scrolled_to: u64::MAX,
+    };
+    for engine in &engines {
+        applied_as_the_host(&engine.set_viewport(view));
+    }
+    app.wait_until("each pane holds tiles", || {
+        for engine in &engines {
+            applied_as_the_host(&engine.drain());
+            engine.applied();
+        }
+        engines.iter().all(|engine| held(engine).0 > 0)
+    });
+    app.settle();
+    let before: Vec<(u64, u64)> = engines.iter().map(held).collect();
+    assert!(before.iter().all(|(bytes, _)| *bytes > 0), "each pane shows tiles: {before:?}");
+    // Nothing is drawn again until it is let go of, so what is held right after is what the drop left.
+    for engine in &engines {
+        engine.hold_drawing(true);
+    }
+    let in_app = InTheApp {
+        engine: &inner.engine,
+        panes: &inner.panes,
+        tools: &inner.tools,
+    };
+    assert_eq!(in_app.published(Some(recto_platform::file_stamp(&one).unwrap())), 1, "one view of that file");
+    let after: Vec<(u64, u64)> = engines.iter().map(held).collect();
+    let dropped: Vec<usize> = (0..2).filter(|at| after[*at].0 == 0).collect();
+    assert_eq!(dropped.len(), 1, "exactly one pane lost its tiles: {before:?} then {after:?}");
+    let other = 1 - dropped[0];
+    assert_eq!(after[other], before[other], "the other pane's tiles and jobs are as they were");
+    for engine in &engines {
+        engine.hold_drawing(false);
+    }
+    app.settle();
+    assert!(held(&engines[dropped[0]]).0 > 0, "it redraws from the file");
+    assert_eq!(held(&engines[other]).1, before[other].1, "and the other pane drew nothing");
 }

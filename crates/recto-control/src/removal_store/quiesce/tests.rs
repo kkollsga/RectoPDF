@@ -101,6 +101,7 @@ impl crate::generating::Runner for NoContents {
 struct Bumps {
     renders: AtomicU32,
     offers: AtomicU32,
+    published: std::sync::Mutex<Vec<Option<recto_platform::FileStamp>>>,
 }
 
 impl InApp for Bumps {
@@ -112,6 +113,11 @@ impl InApp for Bumps {
     fn offers(&self) -> bool {
         self.offers.fetch_add(1, Ordering::SeqCst);
         false
+    }
+
+    fn published(&self, old: Option<recto_platform::FileStamp>) -> u32 {
+        self.published.lock().unwrap().push(old);
+        3
     }
 }
 
@@ -299,6 +305,36 @@ fn every_writer_is_held_from_its_step_until_the_walk_lets_go() {
     assert!(quieting.history().is_some() && quieting.caches().is_some());
     drop(quieting);
     world.assert_everything_is_let_go("after the walk lets go");
+}
+
+/// Failure: the walk's `PublishInvalidation` never reaches the page views, or passes another version than the one written over. After the seven acknowledgments,
+/// `publish` calls the app once with that stamp and returns its answer, and acknowledges nothing new. Seen failing with `publish` returning 0 without calling.
+#[test]
+fn publish_reaches_the_app_with_the_version_written_over() {
+    let world = World::new();
+    let writers = world.writers();
+    let mut quieting = world.quieting(Duration::from_secs(10));
+    for writer in [
+        Writer::Journals,
+        Writer::SleepFiles,
+        Writer::IndexJobs,
+        Writer::HeadingJobs,
+        Writer::AgentExports,
+        Writer::Renders,
+        Writer::ClipboardOffers,
+    ] {
+        quieting.ack(writer, &writers).unwrap_or_else(|r| panic!("{r:?}"));
+    }
+    let stamp = recto_platform::FileStamp {
+        size: 9,
+        mtime_ns: 5,
+        device: 1,
+        inode: 3,
+    };
+    assert_eq!(quieting.publish(&writers, Some(stamp)), 3, "the app's answer");
+    assert_eq!(quieting.publish(&writers, None), 3);
+    assert_eq!(*world.bumps.published.lock().unwrap(), vec![Some(stamp), None]);
+    assert_eq!(quieting.acked().count_ones(), 7, "nothing new is acknowledged, nothing let go");
 }
 
 /// One refusal for each writer that can refuse. Failure: a removal that can't prove quiet changes something, or leaves the app unable to index or save: the walk stops before the
