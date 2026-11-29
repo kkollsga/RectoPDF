@@ -248,6 +248,7 @@ fn only_the_gate_looks_at_the_record_and_only_a_few_ask_the_gate() {
             "gate::anything_there(",
             "gate::backups_may_change(",
             "gate::pending_of(",
+            "gate::pending(",
             "removal_store::gate"
         ]),
         [
@@ -262,7 +263,9 @@ fn only_the_gate_looks_at_the_record_and_only_a_few_ask_the_gate() {
             "removal_store/leftovers/leases.rs",
             "removal_store/leftovers/run.rs",
             // The walk asks the gate once, for the record its own cut-short begin left, and abandons only that one.
-            "removal_store/walk/begin.rs"
+            "removal_store/walk/begin.rs",
+            // A resume and an abandon find the record through the gate (`pending`), and act only on the one they hold.
+            "removal_store/walk/resume.rs"
         ],
         "who asks the gate"
     );
