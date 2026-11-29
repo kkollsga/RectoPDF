@@ -202,6 +202,35 @@ fn read_text_and_links(reader: &mut Reader) {
     reader.finish(job, Outcome::Links(Some(Arc::new(links))));
 }
 
+/// [`settle`], keeping every op the page view hands the host on the way.
+fn settle_recording(reader: &mut Reader) -> Vec<Op> {
+    let mut ops = Vec::new();
+    for _ in 0..10_000 {
+        ops.extend(reader.host.take_ops());
+        reader.applied();
+        let Some(job) = reader.next_job() else { break };
+        let outcome = match &job.kind {
+            JobKind::Size => Outcome::Size(letter()),
+            JobKind::Links => Outcome::Links(None),
+            JobKind::ImageBoxes { .. } => Outcome::ImageUnder(crate::image_pick::Under::No),
+            JobKind::Traits => Outcome::Heavy(false),
+            JobKind::Text { .. } | JobKind::Draw { .. } => drawn_or_failed(&job),
+        };
+        reader.finish(job, outcome);
+        ops.extend(reader.drain(MAX_ATTACH_PER_TURN));
+        reader.applied();
+    }
+    ops.extend(reader.host.take_ops());
+    ops
+}
+
+fn drawn_or_failed(job: &Job) -> Outcome {
+    match job.kind {
+        JobKind::Text { .. } => Outcome::TextFailed,
+        _ => drawn(),
+    }
+}
+
 fn text_pages(reader: &Reader) -> u64 {
     reader.pointer.selecting.report()["text_pages_held"].as_u64().unwrap()
 }
@@ -213,7 +242,7 @@ fn text_pages(reader: &Reader) -> u64 {
 fn publish_drops_what_the_old_version_left_on_screen_and_in_the_selection() {
     let mut reader = shown_at(version(1), 10);
     read_text_and_links(&mut reader);
-    let before: HashSet<u64> = reader.cache.entries.keys().copied().collect();
+    let before: HashSet<u64> = reader.cache.entries.values().filter(|entry| entry.attached).map(|entry| entry.id).collect();
     assert!(
         !before.is_empty() && text_pages(&reader) > 0 && reader.pointer.link_pages_held() > 0,
         "something to drop"
@@ -228,19 +257,21 @@ fn publish_drops_what_the_old_version_left_on_screen_and_in_the_selection() {
         !ops.iter().any(|op| matches!(op, Op::Attach { id, .. } if before.contains(id))),
         "no old tile is put back"
     );
-    assert!(
-        reader.cache.entries.keys().all(|id| !before.contains(id)),
-        "no entry of the old version is held"
-    );
+    assert_eq!(held_of(&reader, 1), 0, "no entry of the old version is held");
     assert_eq!(text_pages(&reader), 0, "no text page is held");
     assert_eq!(reader.pointer.link_pages_held(), 0, "no link page is held");
     assert!(
         reader.work.take_renewals().contains(&(PathBuf::from("/d/a.pdf"), crate::tiles::Renew::Reopen)),
         "the worker that has the old file open goes"
     );
-    settle(&mut reader);
-    assert!(reader.cache.entries.keys().all(|id| !before.contains(id)), "it redraws with new tiles");
-    assert!(held_of(&reader, 1) > 0, "and it does redraw");
+    let mut later = ops;
+    later.extend(settle_recording(&mut reader));
+    assert!(
+        !later.iter().any(|op| matches!(op, Op::Attach { id, .. } if before.contains(id))),
+        "after the redraw no tile that was on screen before is put back"
+    );
+    assert!(later.iter().any(|op| matches!(op, Op::Attach { .. })), "and the pages do redraw");
+    assert!(held_of(&reader, 1) > 0);
 }
 
 /// Failure: a removal blanks the other document the person is reading, or leaves the target's warm view to be shown with its old pictures. Only the
@@ -266,8 +297,8 @@ fn only_views_of_the_old_version_are_dropped() {
 }
 
 /// Failure: a tab that opened the target by another name, or has its pages added, keeps the removed content. The match is by stamp, not by path, and
-/// ignores the device (the app zeroes it). Tab 4 is the same inode with another mtime and is kept. Seen failing with: matched by path; the device
-/// compared; `expected` ignored.
+/// ignores the device (the app zeroes it). Tab 4 is the same inode with another mtime (it opened the file after a write in place) and is dropped too: the inode alone marks the version. Seen failing with: matched by path; the device
+/// compared; `expected` ignored; the whole stamp compared (tab 4).
 #[test]
 fn a_view_by_another_path_or_with_the_pages_added_is_dropped() {
     let mut reader = Reader::new();
@@ -296,17 +327,20 @@ fn a_view_by_another_path_or_with_the_pages_added_is_dropped() {
     for tab in 1..=4 {
         assert!(held_of(&reader, tab) > 0, "tab {tab} holds tiles");
     }
-    let kept = held_of(&reader, 4);
-    assert_eq!(super::super::removal::publish(&mut reader, Some(walk(1))), 3);
-    assert_eq!([1, 2, 3].map(|tab| held_of(&reader, tab)), [0, 0, 0]);
-    assert_eq!(held_of(&reader, 4), kept, "another mtime is another version");
+    assert_eq!(super::super::removal::publish(&mut reader, Some(walk(1))), 4);
+    assert_eq!(
+        [1, 2, 3, 4].map(|tab| held_of(&reader, tab)),
+        [0, 0, 0, 0],
+        "tab 4, with an old mtime, shows removed pages too"
+    );
 }
 
 /// Failure: the page the person reads is drawn twice after a removal, because a view the session already moved to the new version is dropped again.
 /// Seen failing with the match on the file path.
 #[test]
 fn a_view_already_at_the_new_version_is_left_alone() {
-    let mut reader = shown_at(version(2), 10);
+    // The install renamed a new file over the old: another inode.
+    let mut reader = shown_at(FileStamp { inode: 8, ..version(2) }, 10);
     let held = held_of(&reader, 1);
     assert!(held > 0);
     reader.host.take_ops();
@@ -317,7 +351,7 @@ fn a_view_already_at_the_new_version_is_left_alone() {
 
 /// Failure: a removal moves the reader, or leaves its pages blank longer than a save does. Two readers settled alike: one gets `publish`, the other the
 /// save's `activate` (new version, `follows` the old). The publish costs no more jobs, keeps the place, zoom and document height, and a scroll step
-/// during its redraw counts no blank page seen before. Seen failing with: `seen` not cleared; the layout made anew.
+/// during its redraw counts no blank page seen before. Seen failing with: `seen` not cleared.
 #[test]
 fn the_target_redraws_where_it_was_no_longer_than_after_a_save() {
     let at = |reader: &mut Reader| {
