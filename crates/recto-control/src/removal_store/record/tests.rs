@@ -2,6 +2,7 @@
 //! would be shown.
 
 use super::*;
+use crate::removal_store::purge::Pins;
 use crate::removal_store::testing::{Restore, limits, mkfifo, mode, put, version};
 use recto_core::removal::{DESIGN_LIMITS, Kinds, LEDGER_LIMITS, Ledger, Link, Plan, Request, Surveyed, lineage};
 use recto_session::record::{
@@ -63,6 +64,18 @@ fn tab(id: u32, path: &str, inode: Option<u64>) -> TabEntry {
     }
 }
 
+/// The bytes of a record file holding one tab of the document at `path` as `at` stamped it: what a session leaves for it.
+pub(crate) fn slot_of_a_tab_at(path: &Path, at: recto_platform::FileStamp) -> Vec<u8> {
+    let mut entry = tab(1, path.to_str().unwrap(), None);
+    entry.file = Some(FileRecord {
+        size: at.size,
+        mtime_ns: at.mtime_ns,
+        device: at.device,
+        inode: at.inode,
+    });
+    record(vec![entry], 1)
+}
+
 fn mine() -> TabEntry {
     tab(1, MINE, Some(7))
 }
@@ -117,8 +130,22 @@ fn survey_with(root: &Path, mode: TargetMode, max: u32, caps: &RecordCaps) -> Re
         survey.mark_complete(store);
     }
     survey.history(&lineage);
-    survey_record_with(root, &lineage, mode, &mut survey, caps)?;
+    survey_record_with(root, &lineage, mode, &mut survey, caps, None)?;
     survey.finish()
+}
+
+/// `survey_with`, noting the pins too.
+fn pinned_with(root: &Path, mode: TargetMode, caps: &RecordCaps) -> Result<(Surveyed, Pins), Refusal> {
+    let ledger = ledger();
+    let lineage = lineage(&ledger, version(7), Path::new(MINE), &LEDGER_LIMITS).unwrap();
+    let mut survey = Survey::new(&limits(64));
+    for store in Store::ALL.into_iter().filter(|s| s.enumerated() && *s != Store::SessionRecord) {
+        survey.mark_complete(store);
+    }
+    survey.history(&lineage);
+    let mut pins = Pins::default();
+    survey_record_with(root, &lineage, mode, &mut survey, caps, Some(&mut pins))?;
+    Ok((survey.finish()?, pins))
 }
 
 fn survey(root: &Path, mode: TargetMode) -> Result<Surveyed, Refusal> {
@@ -221,6 +248,74 @@ fn a_slot_swapped_for_a_pipe_or_a_link_before_it_is_opened_is_unknown() {
     }
 }
 
+/// Failure: a slot swapped for another file of the same name between the listing and the opening is placed by the new file's tabs while the
+/// listing's inode is what would be pinned (a record of someone else's tabs read as the target's, or the reverse). The new file here is a record of
+/// the target's tab, so without the comparison of the opened file with the listed one the slot reads as the target's and the plan goes on.
+#[test]
+fn a_slot_swapped_for_another_file_between_listing_and_opening_is_unknown_and_unpinned() {
+    let dir = root();
+    put(&folder(&dir), "record.a.json", &record(vec![theirs()], 1));
+    let hook: Hook = Arc::new(|path| {
+        // Written beside the slot and renamed over it, so its inode is never the old one's.
+        let new = path.with_file_name("new.tmp");
+        std::fs::write(&new, record(vec![mine()], 2)).unwrap();
+        std::fs::rename(&new, path).unwrap();
+    });
+    let caps = RecordCaps {
+        before_open: Some(hook),
+        ..RecordCaps::default()
+    };
+    let (s, pins) = pinned_with(&dir, TargetMode::Save, &caps).unwrap();
+    assert_eq!(count(&s, Owner::Unknown), 1, "the swapped slot is unknown");
+    assert_eq!(plan_of(&s, TargetMode::Save).unwrap_err(), INCOMPLETE);
+    assert!(pins.get(&slot_key("session", "record.a.json")).is_none(), "and not pinned as the old file");
+}
+
+fn slot_key(flavor: &str, name: &str) -> ArtifactKey {
+    ArtifactKey::of(Store::SessionRecord, format!("{flavor}/{name}").as_bytes())
+}
+
+/// What `symlink_metadata` says a file is, as a pin: device, inode and kind `File`.
+fn identity_of(path: &Path) -> recto_platform::folder::Identity {
+    use std::os::unix::fs::MetadataExt as _;
+    let meta = std::fs::symlink_metadata(path).unwrap();
+    recto_platform::folder::Identity {
+        dev: meta.dev(),
+        ino: meta.ino(),
+        kind: recto_platform::folder::Kind::File,
+    }
+}
+
+/// Failure: the barrier is refused as `BadPins` for nearly every removal (a record slot of the target's is not pinned), or a pin is made for what
+/// the plan doesn't act on by file (another document's slot, the windowless folder's slot of another's tabs), or `places.log` is pinned when no slot
+/// is the target's (it takes the strictest slot's owner, so here it is `Unrelated`).
+#[test]
+fn only_the_targets_slots_and_its_places_log_are_pinned() {
+    let dir = root();
+    put(&folder(&dir), "record.a.json", &record(vec![mine()], 1));
+    put(&folder(&dir), "record.b.json", &record(vec![theirs()], 2));
+    put(&folder(&dir), "places.log", b"x");
+    put(&windowless(&dir), "record.a.json", &record(vec![theirs()], 3));
+    let (s, pins) = pinned_with(&dir, TargetMode::Save, &RecordCaps::default()).unwrap();
+    assert_eq!(count(&s, Owner::Target), 2, "slot a and places.log are the target's");
+    for name in ["record.a.json", "places.log"] {
+        assert_eq!(pins.get(&slot_key("session", name)), Some(identity_of(&folder(&dir).join(name))), "{name}");
+    }
+    assert!(pins.get(&slot_key("session", "record.b.json")).is_none(), "another document's slot");
+    assert!(
+        pins.get(&slot_key("session-windowless", "record.a.json")).is_none(),
+        "another document's slot in the windowless folder"
+    );
+
+    let dir = root();
+    put(&folder(&dir), "record.a.json", &record(vec![theirs()], 1));
+    put(&folder(&dir), "places.log", b"x");
+    let (s, pins) = pinned_with(&dir, TargetMode::Save, &RecordCaps::default()).unwrap();
+    assert_eq!(count(&s, Owner::Target), 0);
+    assert!(pins.get(&slot_key("session", "places.log")).is_none(), "no slot of the target's");
+    assert!(pins.get(&slot_key("session", "record.a.json")).is_none());
+}
+
 /// Failure: another document's record is rewritten (a record of only other documents' tabs read as the target's), or the target's references
 /// are left (one tab among several not looked at, a Save As source read as the target).
 #[test]
@@ -313,7 +408,7 @@ fn a_tabs_path_is_never_opened() {
         let lineage = lineage(&ledger, version(7), &current, &LEDGER_LIMITS).unwrap();
         let mut survey = Survey::new(&limits(8));
         survey.history(&lineage);
-        survey_record_with(&root, &lineage, TargetMode::Save, &mut survey, &RecordCaps::default()).unwrap();
+        survey_record_with(&root, &lineage, TargetMode::Save, &mut survey, &RecordCaps::default(), None).unwrap();
         survey.finish().unwrap().inventory().artifacts()[0].owner
     });
     assert_eq!(owner, Owner::Target);

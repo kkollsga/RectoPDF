@@ -21,13 +21,13 @@ fn folder() -> TempDir {
     TempDir::new_in(&std::env::temp_dir().canonicalize().unwrap(), "recto-destinations-")
 }
 
-fn notes(root: &Path, note: &SaveNote<'_>) {
+pub(super) fn notes(root: &Path, note: &SaveNote<'_>) {
     note_save(&root.join("backups.noindex"), note);
 }
 
 /// The first note begins the ledger, and the `recto-ledger` thread adopts the older journals after it: wait for that, so what a test writes next is not
 /// read by it.
-fn settled(root: &Path) {
+pub(super) fn settled(root: &Path) {
     let until = Instant::now() + Duration::from_secs(10);
     while running(root) {
         assert!(Instant::now() < until, "the ledger's thread didn't end");
@@ -36,7 +36,7 @@ fn settled(root: &Path) {
 }
 
 /// A journal and an original backup for the file at `path`, as a session that edited it and saved over it leaves them.
-fn leave_stores(root: &Path, path: &Path) {
+pub(super) fn leave_stores(root: &Path, path: &Path) {
     let at = stamp(path);
     let journals = root.join("session").join("journals");
     std::fs::create_dir_all(&journals).unwrap();

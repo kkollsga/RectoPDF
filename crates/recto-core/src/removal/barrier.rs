@@ -172,6 +172,8 @@ pub struct Recorded {
     plan: Plan,
     limits: Limits,
     facts: BarrierFacts,
+    /// Each artifact's key, in plan order (artifact id `n` is at position `n - 1`, as in `facts.pins`): a resume names what to purge by them.
+    keys: Vec<ArtifactKey>,
     layout: Layout,
     acked: u32,
     /// The SHA-256 the record carries over its header and body: the file is the same one when this is.
@@ -193,6 +195,17 @@ impl Recorded {
 
     pub const fn layout(&self) -> Layout {
         self.layout
+    }
+
+    /// The key the record holds for an artifact (1-based, as `Surveyed::key`); `None` for 0 or past the end.
+    pub fn key(&self, id: ArtifactId) -> Option<ArtifactKey> {
+        let at = (id.0 as usize).checked_sub(1)?;
+        self.keys.get(at).copied()
+    }
+
+    /// The keys and pins of what one step acts on, for a purge (see `wanted`); `None` if any has no key or no pin.
+    pub fn wanted(&self, step: &Step) -> Option<Vec<(ArtifactKey, Pin)>> {
+        wanted(&self.plan, step, &|id| self.key(id), &self.facts.pins)
     }
 
     /// The highest acknowledged count a valid slot holds, or the barrier's index when none does.
@@ -222,6 +235,19 @@ impl Recorded {
         let progress = Progress::resume(&self.plan, &self.checkpoint())?;
         Ok((self.plan.clone(), progress))
     }
+}
+
+/// The keys and pins of the artifacts one step of `plan` acts on, in the step's order, for a purge: `None` if any of them has no key or no pin
+/// (a target of a Purge, Rewrite or Trash store is always pinned in a record, so `None` is a bug or a stranger's record, and the step is refused,
+/// never cut short). A fresh walk and a resumed one both ask this. It allocates at most the step's length (at most `max_batch`).
+pub fn wanted(plan: &Plan, step: &Step, key_of: &dyn Fn(ArtifactId) -> Option<ArtifactKey>, pins: &[Option<Pin>]) -> Option<Vec<(ArtifactKey, Pin)>> {
+    let ids = plan.artifacts(step);
+    let mut out = Vec::with_capacity(ids.len());
+    for id in ids {
+        let pin = pins.get((id.0 as usize).checked_sub(1)?).copied().flatten()?;
+        out.push((key_of(*id)?, pin));
+    }
+    Some(out)
 }
 
 #[derive(Debug)]
@@ -311,11 +337,17 @@ fn roots_fit(roots: &[[u8; 16]]) -> bool {
     roots.len() <= MAX_ROOTS && roots.iter().all(|r| *r != [0; 16]) && roots.iter().enumerate().all(|(i, r)| !roots[..i].contains(r))
 }
 
+/// Whether the record pins an artifact: it is the target's and its store is one the plan acts on by file (purged, rewritten or trashed). Stated
+/// once, so the encoder's check and whoever makes the pins agree.
+pub fn needs_pin(artifact: &Artifact) -> bool {
+    artifact.owner == Owner::Target && matches!(artifact.store.class(), Class::Purge | Class::Rewrite | Class::Trash)
+}
+
 /// Pins sit on exactly the target's artifacts that are acted on by file, and name a root that is there.
 fn pins_fit(artifacts: &[Artifact], pins: &[Option<Pin>], roots: usize) -> bool {
     artifacts.len() == pins.len()
         && artifacts.iter().zip(pins).all(|(a, pin)| {
-            let pinned = a.owner == Owner::Target && matches!(a.store.class(), Class::Purge | Class::Rewrite | Class::Trash);
+            let pinned = needs_pin(a);
             match pin {
                 Some(p) => pinned && usize::from(p.root) < roots && p.inode != 0,
                 None => !pinned,
@@ -589,6 +621,7 @@ fn parse(body: &[u8], slots: u32) -> Option<Recorded> {
             actor,
             pins,
         },
+        keys,
         layout: Layout {
             base,
             slots_at: slots_at as u32,

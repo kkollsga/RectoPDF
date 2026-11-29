@@ -50,37 +50,22 @@ impl RemovalHold {
     }
 }
 
+impl RemovalHold {
+    /// The hold for a resumed walk, beside its own record (`removal_store::barrier::reopen`): the acknowledgment of `Quiesce(Journals)` and
+    /// `Quiesce(SleepFiles)` once more, since holds are per process. It holds exactly as [`RecordStore::hold_for_removal`] does, but where that refuses
+    /// any record, this **requires** one, and only this walk's: opened under this store's own state root, still at its name, and the gate reading
+    /// `Pending`. Anything else at the name, another root's record, or one no longer there is `Withheld`.
+    #[cfg(target_os = "macos")]
+    pub fn resuming(store: &Arc<RecordStore>, record: &crate::removal_store::barrier::Held) -> Result<Self, HoldRefused> {
+        hold(store, Some(&|| record.is_at(store.state_root())))
+    }
+}
+
 impl RecordStore {
     /// Holds the store for a removal's walk. The return is the acknowledgment that no write is under way and none will start until the hold is dropped.
     /// On whatever thread the walk is on: it may look at the disk once, outside the lock.
     pub fn hold_for_removal(self: &Arc<Self>) -> Result<RemovalHold, HoldRefused> {
-        if !self.holds_the_record() {
-            return Err(HoldRefused::OtherInstance);
-        }
-        // A hold's own cached gate would read as a removal's record, so a second ask is told what it is.
-        if self.progress().held {
-            return Err(HoldRefused::AlreadyHeld);
-        }
-        if self.gate().is_some() {
-            return Err(HoldRefused::Withheld);
-        }
-        let mut progress = self.progress();
-        if progress.read_only {
-            return Err(HoldRefused::Unreadable);
-        }
-        if progress.loading {
-            return Err(HoldRefused::Loading);
-        }
-        // Looked at above already; here it only keeps the reason right when two holds race for the lock. Safety is the gate check below.
-        if progress.held {
-            return Err(HoldRefused::AlreadyHeld);
-        }
-        if progress.gate.flatten().is_some() {
-            return Err(HoldRefused::Withheld);
-        }
-        progress.held = true;
-        progress.gate = Some(Some(Withheld::Pending));
-        Ok(RemovalHold { store: Arc::clone(self) })
+        hold(self, None)
     }
 
     /// `load`'s frame: the record taken, a hold's refusal (`Withheld(Pending)`: the reset of the store's state below would forget the hold), the state reset and
@@ -111,6 +96,43 @@ impl RecordStore {
         }
         drop(progress);
     }
+}
+
+/// The checks of both holds, written once. `ours` is `None` for a fresh walk, which wants no record at the name, and for a resume a look at whether the
+/// record held is this store's and still there (a look at the disk, so never under the progress lock), which then wants the gate to say `Pending`.
+fn hold(store: &Arc<RecordStore>, ours: Option<&dyn Fn() -> bool>) -> Result<RemovalHold, HoldRefused> {
+    // What the gate may say for the hold to be taken: nothing, or for a resume this walk's own record.
+    let allowed = |gate: Option<Withheld>| match ours {
+        None => gate.is_none(),
+        Some(_) => gate == Some(Withheld::Pending),
+    };
+    if !store.holds_the_record() {
+        return Err(HoldRefused::OtherInstance);
+    }
+    // A hold's own cached gate would read as a removal's record, so a second ask is told what it is.
+    if store.progress().held {
+        return Err(HoldRefused::AlreadyHeld);
+    }
+    if !allowed(store.gate()) || ours.is_some_and(|ours| !ours()) {
+        return Err(HoldRefused::Withheld);
+    }
+    let mut progress = store.progress();
+    if progress.read_only {
+        return Err(HoldRefused::Unreadable);
+    }
+    if progress.loading {
+        return Err(HoldRefused::Loading);
+    }
+    // Looked at above already; here it only keeps the reason right when two holds race for the lock. Safety is the gate check below.
+    if progress.held {
+        return Err(HoldRefused::AlreadyHeld);
+    }
+    if !allowed(progress.gate.flatten()) {
+        return Err(HoldRefused::Withheld);
+    }
+    progress.held = true;
+    progress.gate = Some(Some(Withheld::Pending));
+    Ok(RemovalHold { store: Arc::clone(store) })
 }
 
 impl Progress {

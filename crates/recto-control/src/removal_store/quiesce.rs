@@ -255,7 +255,32 @@ impl Quieting {
     pub fn caches(&self) -> Option<&CachesQuiet> {
         self.caches.as_ref()
     }
+
+    /// The record store's hold, once `Journals` is acknowledged: what the walk's session steps write through.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub fn store_hold(&self) -> Option<&RemovalHold> {
+        self.history.as_ref()
+    }
+
+    /// Lets everything go but the record store's hold, which is returned (the walk's `ReleaseLeases`): the caches' exclusive lock, the queues and the leases, in
+    /// the declared drop order with `history` taken out. The hold stays until the record is gone, since its drop lets the store read the disk again.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub fn into_history(self) -> Option<RemovalHold> {
+        let Self {
+            caches,
+            generating,
+            index,
+            history,
+            leases,
+            ..
+        } = self;
+        drop(caches);
+        drop(generating);
+        drop(index);
+        drop(leases);
+        history
+    }
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

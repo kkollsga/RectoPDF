@@ -210,3 +210,70 @@ fn a_pipe_with_a_reader_is_refused_at_once() {
     assert_eq!(answer, ("unopened", false), "a pipe was taken for the lock");
     drop(reader);
 }
+
+/// Failure: a lease gated at the launch, or by a quiet's drop while the record was still there, stays gated for the process's life after the removal has
+/// ended (no index, no contents text until a relaunch); or `look_again` gives the lease over a record that is still there, does nothing, holds a lock while
+/// gated, opens a descriptor each time it is asked once the lease is had, or waits on a lock another process holds.
+#[test]
+fn a_gated_lease_is_had_again_once_the_record_is_gone() {
+    let (_dir, paths) = state();
+    seed(&paths.root, Kind::Pending(1));
+    let lease = CachesLease::take(&paths);
+    assert_eq!((lease.report(), lease.have()), ("gated", false));
+
+    lease.look_again();
+    assert_eq!((lease.report(), lease.have()), ("gated", false), "the record is still there");
+    assert!(exclusive_is_free(&paths), "and a gated lease holds nothing");
+
+    std::fs::remove_file(paths.root.join("removal").join("pending.v1")).unwrap();
+    lease.look_again();
+    assert_eq!(lease.report(), "shared");
+    assert!(lease.have());
+    assert!(!exclusive_is_free(&paths), "had again, it holds the shared lock");
+
+    let before = recto_platform::open_handle_count().expect("this system counts handles");
+    lease.look_again();
+    assert_eq!(
+        (lease.report(), recto_platform::open_handle_count()),
+        ("shared", Some(before)),
+        "a lease that is had is left as it is"
+    );
+
+    // Another process holds the lock when the record goes: not had yet, and had once it lets go. Nothing waited.
+    let (_dir, paths) = state();
+    seed(&paths.root, Kind::Pending(1));
+    let lease = CachesLease::take(&paths);
+    assert_eq!(lease.report(), "gated");
+    let other = another_process_holds(&paths);
+    std::fs::remove_file(paths.root.join("removal").join("pending.v1")).unwrap();
+    lease.look_again();
+    assert_eq!(lease.report(), "not_had");
+    assert!(!lease.have());
+    other.unlock().unwrap();
+    assert!(lease.have());
+}
+
+/// Failure: `look_again` reaches a lease a removal's quiet holds exclusively (from `Shared`, or from `Gated`), re-opens the file and takes it for the
+/// shared lock, so the quiet's lock goes with the dropped descriptor while the removal is still purging.
+#[test]
+fn look_again_leaves_a_lease_the_quiet_holds_alone() {
+    for gated in [false, true] {
+        let (_dir, paths) = state();
+        if gated {
+            seed(&paths.root, Kind::Pending(1));
+        }
+        let lease = CachesLease::take(&paths);
+        assert_eq!(lease.report(), if gated { "gated" } else { "shared" });
+        lease.take_exclusive().expect("the quiet's exclusive lock");
+        assert!(!exclusive_is_free(&paths));
+        lease.look_again();
+        assert_eq!(lease.report(), "exclusive", "gated: {gated}");
+        assert!(!exclusive_is_free(&paths), "gated: {gated}: the quiet's lock is still held");
+        lease.release_exclusive();
+        assert_eq!(
+            lease.report(),
+            if gated { "gated" } else { "shared" },
+            "gated: {gated}: released as the quiet would"
+        );
+    }
+}

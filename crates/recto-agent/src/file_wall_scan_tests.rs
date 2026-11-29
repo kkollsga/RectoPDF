@@ -154,6 +154,13 @@ const OPENS_OUTSIDE_THE_WALL: &[(&str, usize, &str)] = &[
          survey. The copy's slots, `places.log`, `.whole` and every other entry are placed by name and never opened: never a document",
     ),
     (
+        "recto-control/src/removal_store/walk/survey.rs",
+        1,
+        "the four roots of a removal (state root, backups, corpus, contents) the caller of `volumes_of` names (`pub`, with no production caller yet), each opened \
+         through the folder helper (no link followed at its last part, a folder of this user's only) and `fstat`ed for its device, never listed or read; its \
+         volume's UUID is read from that folder's descriptor with one `fgetattrlist`: never a document",
+    ),
+    (
         "recto-control/src/removal_store/writer_temps.rs",
         1,
         "the folder of each target-side lineage path the caller of `survey_writer_temps` names (`pub`, with no production caller yet), and of every Save As or Replace destination ever recorded, from any lineage (landed or not): a person's folder, \

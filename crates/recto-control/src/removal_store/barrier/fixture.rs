@@ -112,31 +112,37 @@ fn rig_of(suffix: &str, limits: Limits, more_journals: u32) -> Rig {
     Rig { surveyed, limits, plan, facts }
 }
 
+/// A new walk of `plan`, confirmed and acknowledged up to the barrier: the one place the confirmation is made.
+pub fn walked_to_the_barrier(plan: &Plan) -> Progress {
+    let mut confirmations = Confirmations::new(CONFIRM_LIMITS);
+    let binding = Binding {
+        actor: 0u8,
+        version: Version {
+            epoch: 1,
+            source: recto_platform::FileStamp {
+                size: 1,
+                mtime_ns: 2,
+                device: 3,
+                inode: 4,
+            },
+        },
+        target: TargetKey::new(Path::new("/doc.pdf"), Target::Same),
+    };
+    let now = Instant::now();
+    let id = confirmations.offer(binding, plan, now, PlanId::from_raw(9).unwrap()).unwrap();
+    let confirmed = confirmations.take(id, &binding, plan, now).unwrap();
+    let mut progress = Progress::start(plan, confirmed).unwrap();
+    let base = plan.steps().iter().position(|s| s.effect() == Effect::PersistBarrier).unwrap() as u32;
+    for i in 0..base {
+        progress.acknowledge(plan, i, Ack::Done).unwrap();
+    }
+    progress
+}
+
 impl Rig {
     /// A new walk of the plan, confirmed and acknowledged up to the barrier.
     pub fn progress(&self) -> Progress {
-        let mut confirmations = Confirmations::new(CONFIRM_LIMITS);
-        let binding = Binding {
-            actor: 0u8,
-            version: Version {
-                epoch: 1,
-                source: recto_platform::FileStamp {
-                    size: 1,
-                    mtime_ns: 2,
-                    device: 3,
-                    inode: 4,
-                },
-            },
-            target: TargetKey::new(Path::new("/doc.pdf"), Target::Same),
-        };
-        let now = Instant::now();
-        let id = confirmations.offer(binding, &self.plan, now, PlanId::from_raw(9).unwrap()).unwrap();
-        let confirmed = confirmations.take(id, &binding, &self.plan, now).unwrap();
-        let mut progress = Progress::start(&self.plan, confirmed).unwrap();
-        for i in 0..self.base() {
-            progress.acknowledge(&self.plan, i, Ack::Done).unwrap();
-        }
-        progress
+        walked_to_the_barrier(&self.plan)
     }
 
     pub fn base(&self) -> u32 {
@@ -188,6 +194,15 @@ pub fn pending_at(root: &Path, acked_steps_after: u32) -> Rig {
         held.acknowledge(&r.plan, &mut progress, i, Ack::Done).unwrap();
     }
     r
+}
+
+/// The record a crash left at `root`, held again as a resumed walk holds it (`look`, then `reopen`). It takes the process's one token: drop it before the
+/// next `pending_at` or `reopened`.
+pub fn reopened(root: &Path) -> Held {
+    let Looked::Pending(recorded) = look(root) else {
+        panic!("a pending record at {root:?}")
+    };
+    reopen(root, &recorded).expect("reopened")
 }
 
 /// What a state root's `removal/` can hold, for a test of every answer the gate gives (and of every reader of it agreeing).

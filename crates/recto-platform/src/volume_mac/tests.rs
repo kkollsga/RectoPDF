@@ -23,6 +23,17 @@ fn the_same_folder_gives_the_same_answer_twice() {
     }
 }
 
+/// Failure: the descriptor's call is made wrongly (a wrong attribute list or a wrong reading of the reply) and the volume of a folder held reads as
+/// another from the volume of its path, so a pin's volume and its UUID disagree.
+#[test]
+fn the_descriptors_answer_is_the_paths() {
+    let here = std::env::temp_dir();
+    let held = std::fs::File::open(&here).unwrap();
+    assert_eq!(volume_identity_of(std::os::fd::AsFd::as_fd(&held)), volume_identity(&here));
+    let (path, fd) = (volume_of(&here).unwrap(), volume_of_fd(std::os::fd::AsFd::as_fd(&held)).unwrap());
+    assert_eq!((path.fs_type, path.uuid), (fd.fs_type, fd.uuid));
+}
+
 /// Failure: the type name is read from the wrong place in the one `getattrlist` reply (an offset taken from the wrong end), so APFS reads as
 /// no type and every file on it joins nothing, or a name is read past the reply.
 #[test]
@@ -31,6 +42,59 @@ fn the_one_call_names_the_type_statfs_names() {
     let (one, two) = (volume_of(&here).expect("getattrlist"), mount_of(&here).expect("statfs"));
     assert_eq!(one.fs_type, two.fs_type);
     assert!(!one.fs_type.is_empty() && one.fs_type.iter().all(u8::is_ascii_alphanumeric));
+}
+
+/// Failure: the mount table gives the device from the wrong field (`f_fsid.val[1]`) or the cap is read off by one, so a volume in use is not found among
+/// the mounts (`mounted_once` then sees a copy where there is none, or none where there is one), or a table over the cap is read as if it were whole.
+/// A temp folder's volume is listed with the `st_dev` a file on it has; a cap of the number of mounts lists, one fewer is `None`.
+#[test]
+fn the_mount_table_lists_the_volume_a_folder_is_on() {
+    let here = std::env::temp_dir().canonicalize().unwrap();
+    let Some(uuid) = volume_identity(&here) else {
+        eprintln!("skipped: the temp folder's volume has no UUID of its own");
+        return;
+    };
+    let mounted = real_volumes_mounted(128).expect("the mount table");
+    assert!(
+        mounted.contains(&(std::fs::metadata(&here).unwrap().dev(), uuid)),
+        "{mounted:?} lacks the temp folder's volume"
+    );
+    assert_eq!(real_volumes_mounted(0), None, "a mount is there, and the cap is 0");
+    let count = mount_count().expect("the count");
+    if mount_count() == Some(count) {
+        assert!(real_volumes_mounted(count).is_some(), "a cap equal to the mounts holds them");
+        assert_eq!(real_volumes_mounted(count - 1), None, "one fewer does not");
+    }
+}
+
+fn volume(fs_type: &str, uuid: [u8; 16]) -> impl FnOnce() -> Option<Volume> {
+    let fs_type = fs_type.as_bytes().to_vec();
+    move || Some(Volume { fs_type, uuid })
+}
+
+/// Failure: a mount whose UUID can't be read is left out of the table (so a disk and its copy, one of them unreadable, pass as one mounting), a snapshot of a
+/// volume is listed (so a Time Machine local snapshot, mounted under its volume's UUID, makes every removal refuse), or a type with no UUID of its own is asked
+/// about. The rule for one mount: listed, skipped (another type, a snapshot, an all-zero UUID) or unreadable.
+#[test]
+fn what_one_mount_adds_to_the_table() {
+    let snapshot = libc::MNT_SNAPSHOT as u32;
+    assert_eq!(listed(b"apfs", 0, 7, volume("apfs", [5; 16])), Ok(Some((7, [5; 16]))));
+    assert_eq!(listed(b"hfs", 0, 8, volume("hfs", [6; 16])), Ok(Some((8, [6; 16]))));
+    assert_eq!(
+        listed(b"apfs", snapshot, 9, volume("apfs", [5; 16])),
+        Ok(None),
+        "a snapshot is no second mounting"
+    );
+    assert_eq!(
+        listed(b"apfs", 0, 7, || None),
+        Err(Unreadable),
+        "an apfs mount that can't be read refuses the whole table"
+    );
+    assert_eq!(listed(b"hfs", 0, 7, || None), Err(Unreadable));
+    assert_eq!(listed(b"apfs", 0, 7, volume("apfs", [0; 16])), Ok(None), "an all-zero UUID is none");
+    for other in [&b"exfat"[..], b"msdos", b"nfs", b"smbfs", b"devfs"] {
+        assert_eq!(listed(other, 0, 7, || panic!("a mount of another type is never asked about")), Ok(None));
+    }
 }
 
 /// Every image this probe attached, detached on drop (a failed assertion or a panic included), by the mount folder it made. `-force` only

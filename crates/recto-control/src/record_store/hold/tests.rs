@@ -1,7 +1,7 @@
 //! The hold on real folders in a temp state root, in process: each test names the failure it catches.
 
 use super::*;
-use crate::removal_store::barrier::fixture::{pending_at, tree};
+use crate::removal_store::barrier::fixture::{pending_at, reopened, tree};
 use crate::state::StatePaths;
 use recto_session::TabId;
 use recto_session::record::{AppRecord, FindRecord, SessionRecord, ViewRecord, WithheldPlaces};
@@ -497,4 +497,63 @@ fn a_hold_asked_during_a_load_is_refused_and_a_load_during_a_hold_is_withheld() 
     let hold = w.store.hold_for_removal().expect("once the load has ended");
     assert!(matches!(w.store.load(), Loaded::Withheld(Withheld::Pending)));
     drop(hold);
+}
+
+/// A state root with a record a crash left at it, and a store on it that has not looked yet.
+fn crashed_store() -> (TempDir, Arc<RecordStore>) {
+    let dir = TempDir::new_in(&std::env::temp_dir().canonicalize().unwrap(), "recto-resume-");
+    let paths = StatePaths::overridden(&dir).unwrap();
+    paths.prepare().unwrap();
+    pending_at(dir.path(), 0);
+    let store = Arc::new(RecordStore::open(&paths, Flavor::App));
+    (dir, store)
+}
+
+/// Failure: a resumed walk is refused its own record (so it can never be finished), or a hold is given for a record that is another root's or is no
+/// longer there (the walk then claims a store it has no record of), or one that does not hold the store at all (writes land between the walk's
+/// acknowledgment and its purge).
+#[test]
+fn a_resume_holds_the_store_for_its_own_record_and_no_other() {
+    // (a) Its own record: held, nothing else can hold, every write refuses, and once the record is gone and the hold dropped writes go on.
+    let (dir, store) = crashed_store();
+    let record = reopened(dir.path());
+    let hold = RemovalHold::resuming(&store, &record).expect("a resume holds beside its own record");
+    assert_eq!(store.hold_for_removal().unwrap_err(), HoldRefused::AlreadyHeld);
+    assert_eq!(RemovalHold::resuming(&store, &record).unwrap_err(), HoldRefused::AlreadyHeld);
+    assert_eq!(
+        store.write_record(&empty_record(), &PlaceDelta::default(), false).unwrap_err().code,
+        "removal_pending"
+    );
+    std::fs::remove_file(dir.path().join("removal").join("pending.v1")).unwrap();
+    drop(hold);
+    assert!(
+        store.write_record(&empty_record(), &PlaceDelta::default(), false).is_ok(),
+        "the record is gone and the hold dropped"
+    );
+    drop(record);
+
+    // (b) Another root's record is not this store's.
+    let (dir_a, store_a) = crashed_store();
+    let (dir_b, _) = crashed_store();
+    let record_b = reopened(dir_b.path());
+    assert!(record_b.is_there());
+    assert_eq!(RemovalHold::resuming(&store_a, &record_b).unwrap_err(), HoldRefused::Withheld);
+    drop(record_b);
+    let record_a = reopened(dir_a.path());
+    assert!(RemovalHold::resuming(&store_a, &record_a).is_ok(), "and its own is");
+    drop(record_a);
+
+    // (c) The store's cached gate says `Pending`, but the record is gone: the cached gate alone is not a record.
+    let (dir, store) = crashed_store();
+    assert!(matches!(store.load(), Loaded::Withheld(Withheld::Pending)));
+    let record = reopened(dir.path());
+    std::fs::remove_file(dir.path().join("removal").join("pending.v1")).unwrap();
+    assert_eq!(RemovalHold::resuming(&store, &record).unwrap_err(), HoldRefused::Withheld);
+    drop(record);
+
+    // (d) A store with no record of its own, given another root's record, has nothing to resume.
+    let w = World::new();
+    let (dir, _) = crashed_store();
+    let stranger = reopened(dir.path());
+    assert_eq!(RemovalHold::resuming(&w.store, &stranger).unwrap_err(), HoldRefused::Withheld);
 }

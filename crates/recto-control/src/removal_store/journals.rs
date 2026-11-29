@@ -16,7 +16,7 @@
 mod names;
 
 use super::backups::{self, Finder};
-use super::placing::Maps;
+use super::placing::{self, Maps};
 use super::purge::Pins;
 use names::Kind;
 use recto_core::removal::{ArtifactKey, Format, Found, Lineage, Owner, Refusal, Sides, Store, Survey, TargetMode};
@@ -26,8 +26,6 @@ use recto_session::record::{MARKED_JOURNAL_VERSION, journal_header};
 use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::io::Read as _;
-#[cfg(unix)]
-use std::os::unix::fs::MetadataExt as _;
 use std::path::Path;
 #[cfg(test)]
 use std::path::PathBuf;
@@ -417,17 +415,10 @@ impl Run<'_> {
     }
 }
 
-/// Whether an opened file is the one that was listed: its device and inode are the entry's and it has one link. Where there is no device and inode to
-/// compare (the stand-in off the Mac) nothing is trusted, and the artifact is `Unknown`.
-#[cfg(unix)]
+/// Whether an opened file is the one that was listed and has one link (`placing::is_the_listed` with the one-link rule). Where there is no device and
+/// inode to compare (the stand-in off the Mac) nothing is trusted, and the artifact is `Unknown`.
 fn is_the_listed(file: &std::fs::File, entry: &Entry) -> bool {
-    file.metadata()
-        .is_ok_and(|opened| opened.dev() == entry.dev && opened.ino() == entry.ino && opened.nlink() == 1)
-}
-
-#[cfg(not(unix))]
-fn is_the_listed(_file: &std::fs::File, _entry: &Entry) -> bool {
-    false
+    entry.links == 1 && placing::is_the_listed(file, entry)
 }
 
 #[derive(PartialEq)]

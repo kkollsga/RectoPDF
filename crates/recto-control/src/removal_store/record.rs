@@ -5,6 +5,11 @@
 //! slots `record.a.json` and `record.b.json` are each opened with `open_private_in` (no link followed, no pipe waited on, a plain private file), read
 //! whole up to the record store's own cap and decoded by its own decoder. `places.log` is never opened. Nothing in a tab's path is opened.
 //!
+//! **Compare, then pin.** A slot that was opened is compared with the entry it was listed as (device, inode and link count: `placing::is_the_listed`); one
+//! that is not the same file is `Unknown`, so it is never placed by bytes that may be another file's. `survey_record_pinned` notes the identity of every
+//! artifact added as the target's in a `Pins`, for the record's barrier: a slot by the opened file's listing (`Pins::note`), `places.log`, which is never
+//! opened, only if the listed entry is this user's (`Pins::note_named`). Nothing else is pinned (a Save As source, `Unrelated`, `Shared`, `Unknown`).
+//!
 //! **Placing.** Each tab is placed by the journal rule (`Maps::place`): the version of its file and its path must both be found, and their sides
 //! are joined. A slot is `Unknown` if any tab is, else target-side if any tab is, else `Unrelated` (a slot with no tabs too); more than one hard link
 //! makes it `Shared`. A record from a newer build is `Unknown` and `Foreign`, since its tabs can't be read; one damaged, over the cap or not
@@ -13,11 +18,11 @@
 //! `went-back` marker and `journals` (the journals adapter's), so one nobody can place refuses the plan instead of being skipped.
 
 use super::backups::{self, Finder};
-use super::placing::Maps;
+use super::placing::{self, Maps};
+use super::purge::Pins;
 use recto_core::removal::{ArtifactKey, Format, Found, Lineage, Owner, Refusal, Store, Survey, TargetMode};
 use recto_platform::folder::{Entry, Folder, Opened};
 use recto_session::record::{CURRENT_VERSION, MAX_RECORD_BYTES, RecordError, decode_record};
-use std::ffi::OsStr;
 use std::io::Read as _;
 use std::path::Path;
 #[cfg(test)]
@@ -70,10 +75,22 @@ impl Default for RecordCaps {
 /// adapter does not check the lineage's gap: the plan's `HistoryIncomplete` gate (`Survey::history`) does. A folder of more than 8,192 entries is
 /// `TooLarge`. `add`'s refusal passes through.
 pub fn survey_record(root: &Path, lineage: &Lineage<'_>, mode: TargetMode, survey: &mut Survey) -> Result<(), Refusal> {
-    survey_record_with(root, lineage, mode, survey, &RecordCaps::default())
+    survey_record_with(root, lineage, mode, survey, &RecordCaps::default(), None)
 }
 
-pub(crate) fn survey_record_with(root: &Path, lineage: &Lineage<'_>, mode: TargetMode, survey: &mut Survey, caps: &RecordCaps) -> Result<(), Refusal> {
+/// `survey_record`, and the identity (device, inode, kind) of every slot and `places.log` added as the target's noted in `pins`, for the barrier's pins.
+pub fn survey_record_pinned(root: &Path, lineage: &Lineage<'_>, mode: TargetMode, survey: &mut Survey, pins: &mut Pins) -> Result<(), Refusal> {
+    survey_record_with(root, lineage, mode, survey, &RecordCaps::default(), Some(pins))
+}
+
+pub(crate) fn survey_record_with(
+    root: &Path,
+    lineage: &Lineage<'_>,
+    mode: TargetMode,
+    survey: &mut Survey,
+    caps: &RecordCaps,
+    mut pins: Option<&mut Pins>,
+) -> Result<(), Refusal> {
     let maps = Maps::of(lineage);
     let mut buffer = Vec::new();
     for flavor in FLAVORS {
@@ -92,7 +109,7 @@ pub(crate) fn survey_record_with(root: &Path, lineage: &Lineage<'_>, mode: Targe
             mode,
             caps,
         };
-        if !run.survey(survey, &mut buffer)? {
+        if !run.survey(survey, &mut buffer, pins.as_deref_mut())? {
             return Ok(());
         }
     }
@@ -141,7 +158,7 @@ struct Run<'a> {
 
 impl Run<'_> {
     /// Whether the folder was listed and every entry added; `false` leaves the store unmarked.
-    fn survey(&self, survey: &mut Survey, buffer: &mut Vec<u8>) -> Result<bool, Refusal> {
+    fn survey(&self, survey: &mut Survey, buffer: &mut Vec<u8>, mut pins: Option<&mut Pins>) -> Result<bool, Refusal> {
         let Some(listed) = self.list()? else { return Ok(false) };
         // The slots first: `places.log` takes the strictest of them.
         let mut strictest: Option<Owner> = None;
@@ -161,9 +178,9 @@ impl Run<'_> {
                         format: Format::Current,
                     },
                 }
-            } else if let Some(slot) = SLOTS.iter().find(|slot| slot.as_bytes() == name) {
+            } else if SLOTS.iter().any(|slot| slot.as_bytes() == name) {
                 let mut placed = if entry.is_file {
-                    match self.place(slot, buffer) {
+                    match self.place(entry, buffer) {
                         Ok(placed) => placed,
                         Err(Gone) => return Ok(false),
                     }
@@ -174,6 +191,12 @@ impl Run<'_> {
                     placed.owner = Owner::Shared;
                 }
                 strictest = Some(strictest.map_or(placed.owner, |s| if strictness(placed.owner) > strictness(s) { placed.owner } else { s }));
+                // Opened, and proved to be the listed file by `place`.
+                if placed.owner == Owner::Target
+                    && let Some(pins) = pins.as_deref_mut()
+                {
+                    pins.note(self.key(entry), entry.identity())?;
+                }
                 placed
             } else {
                 Placed::unknown()
@@ -187,6 +210,12 @@ impl Run<'_> {
                 Some(_) if entry.links != 1 && strictest != Some(Owner::Unknown) => Owner::Shared,
                 Some(owner) => owner,
             };
+            // Never opened, so pinned only if the listing says it is this user's.
+            if owner == Owner::Target
+                && let Some(pins) = pins
+            {
+                pins.note_named(self.key(entry), entry.identity(), entry)?;
+            }
             self.add(
                 survey,
                 entry,
@@ -199,12 +228,17 @@ impl Run<'_> {
         Ok(true)
     }
 
-    fn add(&self, survey: &mut Survey, entry: &Entry, placed: Placed) -> Result<(), Refusal> {
+    /// An entry's key: the flavor and its name.
+    fn key(&self, entry: &Entry) -> ArtifactKey {
         let mut name = format!("{}/", self.flavor).into_bytes();
         name.extend_from_slice(entry.name.as_encoded_bytes());
+        ArtifactKey::of(Store::SessionRecord, &name)
+    }
+
+    fn add(&self, survey: &mut Survey, entry: &Entry, placed: Placed) -> Result<(), Refusal> {
         survey.add(Found {
             store: Store::SessionRecord,
-            key: ArtifactKey::of(Store::SessionRecord, &name),
+            key: self.key(entry),
             owner: placed.owner,
             format: placed.format,
         })
@@ -228,17 +262,21 @@ impl Run<'_> {
         Ok(Some(listed))
     }
 
-    /// A slot by its tabs. `Gone` if it isn't there any more.
-    fn place(&self, name: &str, buffer: &mut Vec<u8>) -> Result<Placed, Gone> {
+    /// A slot by its tabs. `Gone` if it isn't there any more; `Unknown` if what was opened isn't the file that was listed (it was swapped, or
+    /// linked since), so nothing is placed or pinned by bytes that may be another file's.
+    fn place(&self, entry: &Entry, buffer: &mut Vec<u8>) -> Result<Placed, Gone> {
         #[cfg(test)]
         if let Some(hook) = &self.caps.before_open {
-            hook(&self.path.join(name));
+            hook(&self.path.join(&entry.name));
         }
-        let file = match self.folder.open_private_in(OsStr::new(name)) {
+        let file = match self.folder.open_private_in(&entry.name) {
             Ok(file) => file,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Err(Gone),
             Err(_) => return Ok(Placed::unknown()),
         };
+        if !placing::is_the_listed(&file, entry) {
+            return Ok(Placed::unknown());
+        }
         let cap = self.caps.record_bytes as u64;
         match file.metadata() {
             Ok(meta) if meta.len() <= cap => {}
@@ -282,4 +320,4 @@ impl Run<'_> {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
