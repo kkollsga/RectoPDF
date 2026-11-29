@@ -44,6 +44,29 @@ fn the_one_call_names_the_type_statfs_names() {
     assert!(!one.fs_type.is_empty() && one.fs_type.iter().all(u8::is_ascii_alphanumeric));
 }
 
+/// Failure: the mount table gives the device from the wrong field (`f_fsid.val[1]`) or the cap is read off by one, so a volume in use is not found among
+/// the mounts (`mounted_once` then sees a copy where there is none, or none where there is one), or a table over the cap is read as if it were whole.
+/// A temp folder's volume is listed with the `st_dev` a file on it has; a cap of the mount count lists and one fewer is `None`.
+#[test]
+fn the_mount_table_lists_the_volume_a_folder_is_on() {
+    let here = std::env::temp_dir().canonicalize().unwrap();
+    let Some(uuid) = volume_identity(&here) else {
+        eprintln!("skipped: the temp folder's volume has no UUID of its own");
+        return;
+    };
+    let mounted = real_volumes_mounted(MOUNT_CAP).expect("the mount table");
+    assert!(
+        mounted.contains(&(std::fs::metadata(&here).unwrap().dev(), uuid)),
+        "{mounted:?} lacks the temp folder's volume"
+    );
+    assert_eq!(real_volumes_mounted(0), None, "a mount is there, and the cap is 0");
+    let count = mount_count().expect("the count");
+    if mount_count() == Some(count) {
+        assert!(real_volumes_mounted(count).is_some(), "a cap equal to the mounts holds them");
+        assert_eq!(real_volumes_mounted(count - 1), None, "one fewer does not");
+    }
+}
+
 /// Every image this probe attached, detached on drop (a failed assertion or a panic included), by the mount folder it made. `-force` only
 /// after a plain detach is refused, and only of its own mount points.
 struct Attached(Vec<PathBuf>);

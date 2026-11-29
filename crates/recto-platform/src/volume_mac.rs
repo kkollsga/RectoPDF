@@ -135,6 +135,48 @@ fn real(seen: Volume) -> Option<[u8; 16]> {
     (TYPES_WITH_A_REAL_UUID.contains(&seen.fs_type.as_slice()) && seen.uuid != [0; 16]).then_some(seen.uuid)
 }
 
+/// How many mounts `real_volumes_mounted` reads at most: a design limit (`docs/design/removal.md` §10, "Command slice part 3 as built"). A Mac has a dozen. The buffer
+/// is `cap` `statfs` (about 2 KiB each), held for the call only.
+pub const MOUNT_CAP: usize = 128;
+
+/// How many mounts the kernel's table holds now (`getfsstat` with no buffer, `MNT_NOWAIT`: its cached table, so a stalled network mount can't hang it).
+pub(crate) fn mount_count() -> Option<usize> {
+    // SAFETY: a null buffer of size 0 asks only for the number of mounts.
+    let count = unsafe { libc::getfsstat(std::ptr::null_mut(), 0, libc::MNT_NOWAIT) };
+    usize::try_from(count).ok()
+}
+
+/// Every mounted volume that has a real UUID of its own (`apfs` and `hfs`), as its device number (`f_fsid.val[0]`, which is `st_dev` for a file on it, as
+/// `Folder::identity` reads it) and its UUID. A volume attached from a block copy of another has the other's UUID (see the table above), so two
+/// entries with one UUID are a disk and its copy mounted together. `None` when the table can't be read or has more than `cap` mounts: the caller must then
+/// not trust that nothing is mounted twice. Two `getfsstat`s, then one `getattrlist` (no open) for each mount of those two types only, so a mount of another
+/// type is never asked about. Off the UI thread: a mount's `getattrlist` can wait on the disk.
+pub fn real_volumes_mounted(cap: usize) -> Option<Vec<(u64, [u8; 16])>> {
+    if mount_count()? > cap {
+        return None;
+    }
+    // SAFETY: an all-zero `statfs` is plain data the kernel then fills.
+    let mut table: Vec<libc::statfs> = vec![unsafe { std::mem::zeroed() }; cap];
+    let bytes = libc::c_int::try_from(cap.checked_mul(std::mem::size_of::<libc::statfs>())?).ok()?;
+    // SAFETY: `table` holds `cap` `statfs`, which is `bytes` bytes; the kernel fills at most that many.
+    let filled = unsafe { libc::getfsstat(table.as_mut_ptr(), bytes, libc::MNT_NOWAIT) };
+    let filled = usize::try_from(filled).ok()?;
+    let mut found = Vec::new();
+    for mount in table.get(..filled)? {
+        let name = |field: &[libc::c_char]| field.iter().take_while(|c| **c != 0).map(|c| *c as u8).collect::<Vec<u8>>();
+        if !TYPES_WITH_A_REAL_UUID.contains(&name(&mount.f_fstypename).as_slice()) {
+            continue;
+        }
+        let at = std::ffi::OsStr::from_bytes(&name(&mount.f_mntonname)).to_owned();
+        let Some(uuid) = volume_identity(Path::new(&at)) else { continue };
+        // `st_dev`'s own conversion (`i32` to `u64`), so the two are equal for a file on the mount.
+        // SAFETY: `fsid_t` is `[i32; 2]` in memory.
+        let fsid = unsafe { std::mem::transmute::<libc::fsid_t, [i32; 2]>(mount.f_fsid) };
+        found.push((fsid[0] as u64, uuid));
+    }
+    Some(found)
+}
+
 #[cfg(test)]
 #[path = "volume_mac/tests.rs"]
 mod tests;
