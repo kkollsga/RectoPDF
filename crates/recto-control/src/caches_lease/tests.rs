@@ -48,7 +48,7 @@ fn the_caches_lease_is_shared_and_waits_for_no_one() {
 }
 
 /// Failure: a removal's record in the state folder at the take (in whatever shape, a damaged one as much as a good one) doesn't keep the lease from being had,
-/// so the sweep and the builds run and bring back the text the removal is about to take away; or a gated lease holds the lock, so a removal that resumes
+/// so the sweep and the builds run and bring back the text the removal is about to take away; or a gated lease holds the lock, so a removal
 /// can't have it; or the gate is looked at again at every use, a disk read where one look was meant.
 #[test]
 fn a_removals_record_at_the_take_keeps_the_lease_from_being_had() {

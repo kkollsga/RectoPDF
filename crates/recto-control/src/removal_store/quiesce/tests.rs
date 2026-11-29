@@ -6,11 +6,10 @@ use crate::caches_lease::state;
 use crate::record_store::Flavor;
 use crate::removal_store::gate;
 use crate::removal_store::leftovers::leases::Outside;
-use crate::removal_store::pending_fixture::{Rig, rig};
+use crate::removal_store::pending_fixture::{Rig, confirmed_walk, rig};
 use crate::state::StatePaths;
 use recto_agent::blocks::BlocksAsk;
-use recto_core::removal::{Ack, Binding, CONFIRM_LIMITS, Confirmations, Effect, Outcome, PlanId, Progress, TargetKey, Version};
-use recto_core::save::Target;
+use recto_core::removal::{Ack, Effect, Outcome, Progress};
 use recto_index::corpus::CorpusKey;
 use recto_session::record::{AppRecord, FindRecord, SessionRecord, ViewRecord, WithheldPlaces};
 use serde_json::{Value, json};
@@ -200,30 +199,9 @@ impl World {
     }
 }
 
-fn confirmed_walk(rig: &Rig) -> Progress {
-    let mut confirmations = Confirmations::new(CONFIRM_LIMITS);
-    let binding = Binding {
-        actor: 0u8,
-        version: Version {
-            epoch: 1,
-            source: recto_platform::FileStamp {
-                size: 1,
-                mtime_ns: 2,
-                device: 3,
-                inode: 4,
-            },
-        },
-        target: TargetKey::new(Path::new("/doc.pdf"), Target::Same),
-    };
-    let now = Instant::now();
-    let id = confirmations.offer(binding, &rig.plan, now, PlanId::from_raw(9).unwrap()).unwrap();
-    let confirmed = confirmations.take(id, &binding, &rig.plan, now).unwrap();
-    Progress::start(&rig.plan, confirmed).unwrap()
-}
-
 /// Walks the plan as the command slice will: `TakeLeases` is done, each `Quiesce` goes through `Quieting::ack`, and the walk stops at the first refusal or at `WriteCandidate`.
 fn walk(rig: &Rig, quieting: &mut Quieting, writers: &Writers<'_>) -> (Progress, Option<Refused>) {
-    let mut progress = confirmed_walk(rig);
+    let mut progress = confirmed_walk(&rig.plan);
     while let Some(step) = progress.next(&rig.plan) {
         let index = progress.acked();
         let ack = match step.effect() {
@@ -270,7 +248,7 @@ fn every_writer_is_held_from_its_step_until_the_walk_lets_go() {
     let rig = rig();
     let writers = world.writers();
     let mut quieting = world.quieting(Duration::from_secs(10));
-    let mut progress = confirmed_walk(&rig);
+    let mut progress = confirmed_walk(&rig.plan);
     let mut seen = 0;
     while let Some(step) = progress.next(&rig.plan) {
         let index = progress.acked();

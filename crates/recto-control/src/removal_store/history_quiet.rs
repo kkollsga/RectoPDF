@@ -9,7 +9,7 @@ use crate::record_store::RemovalHold;
 use crate::removal_store::leftovers::leases::Leases;
 use std::marker::PhantomData;
 
-/// What the history's writers being quiet looks like to the purge. Not `Clone`, no `Default`: it can only be had from a real hold and real leases of one state
+/// What the history's writers being quiet looks like to what is done in its name. Not `Clone`, no `Default`: it can only be had from a real hold and real leases of one state
 /// folder (or, in a test, assumed).
 #[derive(Debug)]
 pub struct HistoryQuiet<'a> {

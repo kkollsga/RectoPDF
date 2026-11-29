@@ -13,7 +13,7 @@
 pub enum Withheld {
     /// A removal began and wasn't finished: its record is there, whatever step it had reached.
     Pending,
-    /// Something is at the record's name that can't be read as one (damaged, from a newer RectoPDF, not ours, or on a disk this can't write to).
+    /// Something is at the record's name that isn't a plain file (a link, a pipe, a folder, `removal` itself not a folder), or the name can't be looked at.
     Unreadable,
 }
 

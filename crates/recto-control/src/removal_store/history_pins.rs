@@ -28,7 +28,7 @@ impl Pins {
     }
 
     /// Pins a target's artifact that was placed by its name alone, so never opened: only if the listed entry is this user's (the owner is read from the
-    /// listing, not by a second look at the path). One that isn't is not pinned, so the barrier's encode refuses it.
+    /// listing, not by a second look at the path). One that isn't is not pinned, so nothing acts on it.
     pub(super) fn note_named(&mut self, key: ArtifactKey, identity: Identity, entry: &Entry) -> Result<(), Refusal> {
         self.note_owned_by(key, identity, entry.uid)
     }

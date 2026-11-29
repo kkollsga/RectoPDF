@@ -13,7 +13,7 @@ use std::ffi::OsStr;
 use std::io::ErrorKind;
 use std::path::Path;
 
-/// The folder under the state root, and the record's name in it: `recto_control::removal_store::barrier`'s, held by a test.
+/// The folder under the state root, and the record's name in it: `recto_control::removal_store::gate`'s, held by a test.
 const DIR: &str = "removal";
 const NAME: &str = "pending.v1";
 

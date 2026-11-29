@@ -50,7 +50,7 @@ fn a_lease_that_is_not_had_is_refused_and_still_tried_again() {
     assert!(lease.have());
 }
 
-/// Failure: a gated lease (a removal's record was there at the take) holds no file, so it can't be quiesced for the removal that resumes; or it is quiesced while another
+/// Failure: a gated lease (a removal's record was there at the take) holds no file, so it can't be quiesced for a removal; or it is quiesced while another
 /// process holds the lock; or letting go clears the gate (that is 4d's), so the old file's text is built back before the removal finishes.
 #[test]
 fn a_gated_lease_opens_the_lock_and_goes_back_to_gated() {

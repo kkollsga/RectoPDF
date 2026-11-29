@@ -3,8 +3,8 @@
 //! a second copy of how it is made. Never in the app.
 
 use recto_core::removal::{
-    Ack, ArtifactKey, Binding, CONFIRM_LIMITS, Confirmations, Effect, Format, Found, Kinds, LEDGER_LIMITS, Limits, Owner, Plan, PlanId, Progress, Request,
-    Store, Survey, Surveyed, TargetKey, TargetMode, Version, encode_header, lineage, plan, read_ledger,
+    ArtifactKey, Binding, CONFIRM_LIMITS, Confirmations, Effect, Format, Found, Kinds, LEDGER_LIMITS, Limits, Owner, Plan, PlanId, Progress, Request, Store,
+    Survey, TargetKey, TargetMode, Version, encode_header, lineage, plan, read_ledger,
 };
 use recto_core::save::Target;
 use std::num::NonZeroU16;
@@ -37,22 +37,12 @@ fn found(store: Store, name: &str, owner: Owner) -> Found {
 }
 
 pub struct Rig {
-    pub surveyed: Surveyed,
-    pub limits: Limits,
     pub plan: Plan,
 }
 
 /// A removal of a journal, a writer's temporary and a session record, with another document's journal beside them.
 pub fn rig() -> Rig {
-    rig_named("")
-}
-
-/// The same shape of removal over other files: another plan.
-pub fn rig_named(suffix: &str) -> Rig {
-    rig_of(suffix, limits(8), 0)
-}
-
-fn rig_of(suffix: &str, limits: Limits, more_journals: u32) -> Rig {
+    let limits = limits(8);
     let mut survey = Survey::new(&limits);
     for store in Store::ALL.into_iter().filter(|s| s.enumerated()) {
         survey.mark_complete(store);
@@ -60,24 +50,22 @@ fn rig_of(suffix: &str, limits: Limits, more_journals: u32) -> Rig {
     let ledger = read_ledger(&encode_header(1_000), &LEDGER_LIMITS);
     survey.history(&lineage(&ledger, version(5), Path::new("/d/a.pdf"), &LEDGER_LIMITS).unwrap());
     for f in [
-        found(Store::Journal, &format!("j1{suffix}"), Owner::Target),
-        found(Store::WriterTemp, &format!("t1{suffix}"), Owner::Target),
-        found(Store::SessionRecord, &format!("s1{suffix}"), Owner::Target),
+        found(Store::Journal, "j1", Owner::Target),
+        found(Store::WriterTemp, "t1", Owner::Target),
+        found(Store::SessionRecord, "s1", Owner::Target),
         found(Store::Journal, "other", Owner::Unrelated),
     ] {
         survey.add(f).unwrap();
     }
-    for n in 0..more_journals {
-        survey.add(found(Store::Journal, &format!("more-{n}"), Owner::Target)).unwrap();
-    }
     let surveyed = survey.finish().unwrap();
     let request = Request::new(Kinds::from_bits(Kinds::METADATA).unwrap(), TargetMode::Save, false);
-    let plan = plan(&request, &surveyed.inventory(), &limits).unwrap();
-    Rig { surveyed, limits, plan }
+    Rig {
+        plan: plan(&request, &surveyed.inventory(), &limits).unwrap(),
+    }
 }
 
-/// A new walk of `plan`, confirmed and acknowledged up to the barrier: the one place the confirmation is made.
-pub fn walked_to_the_barrier(plan: &Plan) -> Progress {
+/// A new walk of `plan`, confirmed and not yet begun: the one place the confirmation is made.
+pub fn confirmed_walk(plan: &Plan) -> Progress {
     let mut confirmations = Confirmations::new(CONFIRM_LIMITS);
     let binding = Binding {
         actor: 0u8,
@@ -95,26 +83,13 @@ pub fn walked_to_the_barrier(plan: &Plan) -> Progress {
     let now = Instant::now();
     let id = confirmations.offer(binding, plan, now, PlanId::from_raw(9).unwrap()).unwrap();
     let confirmed = confirmations.take(id, &binding, plan, now).unwrap();
-    let mut progress = Progress::start(plan, confirmed).unwrap();
-    let base = plan.steps().iter().position(|s| s.effect() == Effect::PersistBarrier).unwrap() as u32;
-    for i in 0..base {
-        progress.acknowledge(plan, i, Ack::Done).unwrap();
-    }
-    progress
+    Progress::start(plan, confirmed).unwrap()
 }
 
 impl Rig {
-    /// A new walk of the plan, confirmed and acknowledged up to the barrier.
-    pub fn progress(&self) -> Progress {
-        walked_to_the_barrier(&self.plan)
-    }
-
+    /// The index of the plan's barrier step.
     pub fn base(&self) -> u32 {
         self.plan.steps().iter().position(|s| s.effect() == Effect::PersistBarrier).unwrap() as u32
-    }
-
-    pub fn last(&self) -> u32 {
-        self.plan.steps().len() as u32 - 1
     }
 }
 
@@ -142,6 +117,8 @@ pub enum Kind {
     Link,
     /// A pipe at the name.
     Fifo,
+    /// `removal/` is a folder that can't be searched (mode 0600): it opens, and the look at the name fails with something other than "not found".
+    FolderNotSearchable,
     /// `removal` is a link to a folder.
     FolderIsLink,
     /// `removal` is a file.
@@ -154,12 +131,21 @@ impl Kind {
         match self {
             Self::NoFolder | Self::LedgerOnly => "nothing",
             Self::Pending | Self::Garbage | Self::Mode0644 | Self::ReadOnly => "pending",
-            Self::Link | Self::Fifo | Self::FolderIsLink | Self::FolderIsFile => "unreadable",
+            Self::Link | Self::Fifo | Self::FolderNotSearchable | Self::FolderIsLink | Self::FolderIsFile => "unreadable",
+        }
+    }
+
+    /// What a test puts the mode of back before its folder is removed, for the kinds that take a mode away.
+    pub fn restore_path(self, root: &Path) -> Option<std::path::PathBuf> {
+        match self {
+            Self::ReadOnly => Some(root.join("removal").join("pending.v1")),
+            Self::FolderNotSearchable => Some(root.join("removal")),
+            _ => None,
         }
     }
 
     /// Every kind.
-    pub const ALL: [Self; 10] = [
+    pub const ALL: [Self; 11] = [
         Self::NoFolder,
         Self::LedgerOnly,
         Self::Pending,
@@ -168,6 +154,7 @@ impl Kind {
         Self::ReadOnly,
         Self::Link,
         Self::Fifo,
+        Self::FolderNotSearchable,
         Self::FolderIsLink,
         Self::FolderIsFile,
     ];
@@ -211,6 +198,10 @@ pub fn seed(root: &Path, kind: Kind) {
         Kind::Fifo => {
             make_dir();
             assert!(std::process::Command::new("mkfifo").arg(&file).status().unwrap().success());
+        }
+        Kind::FolderNotSearchable => {
+            plain(0o600);
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o600)).unwrap();
         }
         Kind::FolderIsLink => {
             let real = root.join("elsewhere");

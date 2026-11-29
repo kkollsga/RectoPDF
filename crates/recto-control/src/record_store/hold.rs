@@ -44,7 +44,7 @@ pub enum HoldRefused {
 }
 
 impl RemovalHold {
-    /// The state folder this hold is on, for a proof that pairs it with the leases of the same folder (`removal_store::purge::HistoryQuiet`).
+    /// The state folder this hold is on, for a proof that pairs it with the leases of the same folder (`removal_store::HistoryQuiet`).
     pub fn state_root(&self) -> &Path {
         self.store.state_root()
     }

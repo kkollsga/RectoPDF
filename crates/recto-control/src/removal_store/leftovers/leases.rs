@@ -121,7 +121,7 @@ impl Leases {
         })
     }
 
-    /// The state folder these leases are on, for a proof that pairs them with a hold on the same folder (`removal_store::purge::HistoryQuiet`).
+    /// The state folder these leases are on, for a proof that pairs them with a hold on the same folder (`removal_store::HistoryQuiet`).
     pub fn state_root(&self) -> &Path {
         &self.root
     }

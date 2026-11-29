@@ -44,7 +44,7 @@ fn every_reader_gives_the_same_answer_for_every_shape_of_the_removal_folder() {
     for kind in Kind::ALL {
         for flavor in [Flavor::App, Flavor::Windowless] {
             let dir = temp();
-            let _put_back = (kind == Kind::ReadOnly).then(|| Restore(dir.join("removal").join("pending.v1")));
+            let _put_back = kind.restore_path(dir.path()).map(Restore);
             seed(dir.path(), kind);
             let paths = paths(&dir);
             let expected = kind.answer();
@@ -79,7 +79,7 @@ fn every_reader_gives_the_same_answer_for_every_shape_of_the_removal_folder() {
 fn the_state_says_what_is_there_and_names_nothing() {
     for kind in Kind::ALL {
         let dir = temp();
-        let _put_back = (kind == Kind::ReadOnly).then(|| Restore(dir.join("removal").join("pending.v1")));
+        let _put_back = kind.restore_path(dir.path()).map(Restore);
         seed(dir.path(), kind);
         let state = state(dir.path());
         assert_eq!(state, serde_json::json!({ "state": kind.answer() }), "{kind:?}");
@@ -108,7 +108,7 @@ fn a_load_with_anything_at_the_name_reads_moves_writes_and_deletes_nothing() {
         };
         let dir = temp();
         let root = dir.path();
-        let _put_back = (kind == Kind::ReadOnly).then(|| Restore(root.join("removal").join("pending.v1")));
+        let _put_back = kind.restore_path(root).map(Restore);
         seed(root, kind);
         // What a load would act on: a session that went back (`session.v1`, marked), damaged slots with a temporary beside them, the journals' folder with
         // a journal of the document being purged, and the update's whole copy of an older session.
@@ -174,7 +174,7 @@ fn a_load_with_anything_at_the_name_reads_moves_writes_and_deletes_nothing() {
 }
 
 /// Failure: the record is looked at from somewhere that isn't the gate (a startup path that treats `Nothing` as it likes, or a command that gives it a path a
-/// document named), so what an unfinished removal does is decided twice. Outside tests and fixtures, only `gate.rs` spells the record's name; and only the
+/// document named), so what an unfinished removal does is decided twice. Outside tests and fixtures, only `gate.rs` spells the record's name (quoted or in a longer path); and only the
 /// record store, the leftovers' leases and check, and the app's QA verb name the gate. A line that is a comment, and a file's tests (from its
 /// `#[cfg(test)]` on, or in a `tests` folder or file), name them freely.
 #[test]
@@ -215,7 +215,7 @@ fn only_the_gate_looks_at_the_record_and_only_a_few_ask_the_gate() {
         found.sort();
         found
     };
-    assert_eq!(in_code(&["\"pending.v1\""]), ["removal_store/gate.rs"], "where the record's name is looked at");
+    assert_eq!(in_code(&["pending.v1"]), ["removal_store/gate.rs"], "where the record's name is looked at");
     assert_eq!(
         in_code(&[
             "gate::at(",
@@ -246,7 +246,7 @@ fn only_the_gate_looks_at_the_record_and_only_a_few_ask_the_gate() {
 fn backups_may_not_change_while_any_record_shape_is_there() {
     for kind in Kind::ALL {
         let dir = temp();
-        let _put_back = (kind == Kind::ReadOnly).then(|| Restore(dir.join("removal").join("pending.v1")));
+        let _put_back = kind.restore_path(dir.path()).map(Restore);
         seed(dir.path(), kind);
         let paths = paths(&dir);
         assert_eq!(backups_may_change(&paths.root), kind.answer() == "nothing", "{kind:?}");
