@@ -337,11 +337,17 @@ fn roots_fit(roots: &[[u8; 16]]) -> bool {
     roots.len() <= MAX_ROOTS && roots.iter().all(|r| *r != [0; 16]) && roots.iter().enumerate().all(|(i, r)| !roots[..i].contains(r))
 }
 
+/// Whether the record pins an artifact: it is the target's and its store is one the plan acts on by file (purged, rewritten or trashed). Stated
+/// once, so the encoder's check and whoever makes the pins agree.
+pub fn needs_pin(artifact: &Artifact) -> bool {
+    artifact.owner == Owner::Target && matches!(artifact.store.class(), Class::Purge | Class::Rewrite | Class::Trash)
+}
+
 /// Pins sit on exactly the target's artifacts that are acted on by file, and name a root that is there.
 fn pins_fit(artifacts: &[Artifact], pins: &[Option<Pin>], roots: usize) -> bool {
     artifacts.len() == pins.len()
         && artifacts.iter().zip(pins).all(|(a, pin)| {
-            let pinned = a.owner == Owner::Target && matches!(a.store.class(), Class::Purge | Class::Rewrite | Class::Trash);
+            let pinned = needs_pin(a);
             match pin {
                 Some(p) => pinned && usize::from(p.root) < roots && p.inode != 0,
                 None => !pinned,
