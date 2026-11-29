@@ -155,7 +155,7 @@ pub enum CandidateRefused {
     Failed,
 }
 
-/// D4's: writes and checks the cleaned copy. Part 4 adds install, read-back and classify. A port, so the walk is tested over a test writer and D4 fills it.
+/// D4's: writes and checks the cleaned copy. `after.rs`'s `Install` adds install and read-back, and part 5's classify the check a resume needs. A port, so the walk is tested over a test writer and D4 fills it.
 pub trait Candidate {
     /// Writes the cleaned copy of `source` (which is `stamp`) as a new file in `folder`, removing `kinds`. Never over a file; never the source.
     fn write(&mut self, source: &Path, stamp: FileStamp, folder: &Path, kinds: Kinds) -> Result<CandidateFile, CandidateRefused>;
@@ -171,10 +171,11 @@ const MOUNT_CAP: usize = 128;
 /// The mounted volumes with a real UUID: device and UUID, as `recto_platform::volume::real_volumes_mounted` gives them.
 type Mounted = Vec<(u64, [u8; 16])>;
 
-/// What a test sees of the walk, and may stop. `false` stops the walk where it is, as a crash would (but with everything let go).
+/// What a test sees of the walk, and may stop. Before the barrier `false` stops the walk where it is, as a crash would (but with everything let go). Past it
+/// `false` is a test's kill, and the walk hands everything back as `Stuck` (`after.rs`): it undoes nothing.
 pub trait Watch {
-    /// Called at each step before the barrier's: `step` is the step's index in the plan. [`Moment::Acknowledged`] is not asked for the barrier's own step: past
-    /// it nothing may stop.
+    /// Called at each step: `step` is the step's index in the plan. [`Moment::Acknowledged`] is not asked for the barrier's own step (`begin` ends there; the
+    /// steps after it are `after.rs`'s, which asks all three moments of each).
     fn at(&mut self, _step: u32, _moment: Moment) -> bool {
         true
     }
@@ -203,6 +204,8 @@ pub enum Moment {
     Leased,
     /// Before the step's act.
     Before,
+    /// The step's act is done and its slot not yet written. Only the steps after the barrier ask it (`begin` never does).
+    Acted,
     /// The step's acknowledgment is made.
     Acknowledged,
 }
