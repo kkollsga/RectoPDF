@@ -336,7 +336,7 @@ fn a_refused_writer_stops_the_walk_before_the_barrier_with_nothing_changed() {
         if writer == Writer::IndexJobs {
             world.indexer = Indexer::with_runner(&world.paths.corpus, Box::new(ParkedIndex(Arc::clone(&gate))));
             world.indexer.ask(crate::indexing::IndexJob {
-                path: "/nowhere/1.pdf".into(),
+                path: std::env::current_exe().unwrap(),
                 key: key(1),
             });
             wait_for(|| gate.entered.load(Ordering::SeqCst), "the build never started");

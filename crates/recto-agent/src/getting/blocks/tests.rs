@@ -245,7 +245,7 @@ fn a_cut_section_names_its_entry_and_going_on_with_it_continues_that_section() {
     build.finish(&BlocksTally::default()).unwrap();
     let world = Nested3 {
         session: Mutex::new(Session::new(Nested)),
-        indexing: crate::index::ReadOnlyCorpus(root.to_path_buf(), Some(FindKey::for_tests(5))),
+        indexing: crate::index::ReadOnlyCorpus::for_tests(root.to_path_buf(), 5),
     };
     world.with(|session| session.open(&file.0).unwrap());
     let tab = crate::reading::tab_file(&world, &TabRef::Active).unwrap();

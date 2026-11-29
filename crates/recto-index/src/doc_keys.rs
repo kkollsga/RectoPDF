@@ -187,6 +187,13 @@ impl Table {
         self.entries.is_empty()
     }
 
+    /// Every key and its id, for a test that reads what a state folder keeps of every document. Never built into a shipped program.
+    #[cfg(any(test, feature = "test-seams"))]
+    #[must_use]
+    pub fn keys_for_tests(&self) -> Vec<(KeyId, [u8; 32])> {
+        self.entries.iter().map(|entry| (entry.id, *entry.key)).collect()
+    }
+
     /// Where the document's entry is: by path hash, or failing that the first by (dev, ino).
     fn find(&self, doc: &Doc) -> Option<usize> {
         match self.entries.binary_search_by(|entry| entry.path.cmp(&doc.path)) {

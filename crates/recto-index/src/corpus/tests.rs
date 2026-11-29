@@ -1812,21 +1812,24 @@ fn text_from_before_it_was_sealed_goes_and_nothing_else_does() {
     assert!(!plain_corpora_may_be_there(&root), "a start would look again for nothing");
 }
 
-/// Failure: text sealed by a key that's gone stays on disk to its 90 days; or a run whose Keychain is locked, on a key in memory, throws away every corpus the Keychain's key made; or the sweep takes one this run can read.
+/// Failure (simple removal S4b, B3): text no key holds stays on disk to its 90 days (a corpus sealed before document keys, or by a key that was forgotten); or the sweep takes a corpus whose document's key is held; or a run on a key in memory, with the Keychain out of reach, throws away what the lasting key sealed.
 #[test]
-fn a_run_sweeps_what_it_can_never_read_and_nothing_it_might() {
+fn the_first_build_sweeps_what_no_key_holds() {
     let temp = Temp::new();
     let root = temp.0.join("corpus");
-    let lasting = FindKey::from_state_file(&temp.0.join("lasting.key")).unwrap();
-    let (other_lasting, old_memory, this_memory) = (
-        FindKey::from_state_file(&temp.0.join("other.key")).unwrap(),
-        FindKey::in_memory().unwrap(),
-        FindKey::in_memory().unwrap(),
-    );
+    let session = FindKey::from_state_file(&temp.0.join("lasting.key")).unwrap();
     let keys: Vec<CorpusKey> = (0..4).map(|n| key_of(&temp, format!("file {n}").as_bytes())).collect();
-    for (key, find_key) in keys.iter().zip([&lasting, &other_lasting, &old_memory, &this_memory]) {
+    let (held_id, gone_id) = ([7u8; 16], [8u8; 16]);
+    let document = |id: [u8; 16]| FindKey::for_document(&session, id, &[id[0]; 32]).unwrap();
+    // 0: a header of the first shape. 1: an id nobody holds. 2: an id held. 3: an id nobody holds, whose header says lasting.
+    for (key, sealed_by) in keys.iter().zip([
+        FindKey::from_state_file(&temp.0.join("lasting.key")).unwrap(),
+        document(gone_id),
+        document(held_id),
+        document(gone_id),
+    ]) {
         build(
-            find_key,
+            &sealed_by,
             &root,
             *key,
             &mut FakeFeed::new(&[PLAIN]),
@@ -1835,14 +1838,26 @@ fn a_run_sweeps_what_it_can_never_read_and_nothing_it_might() {
         )
         .unwrap();
     }
+    let old_header = |key: CorpusKey| {
+        let mut header = b"RECTOSL1".to_vec();
+        header.push(1);
+        header.resize(69, 0);
+        fs::write(CorpusPaths::new(&root, key).seal(), header).unwrap();
+    };
+    old_header(keys[0]);
     let there = |key: CorpusKey| root.join(key.hex()).exists();
-    // A run on a key in memory: another run's memory corpus goes; lasting ones stay, its own stays.
-    assert_eq!(remove_unreadable(&this_memory, &root), 1);
-    assert!(there(keys[0]) && there(keys[1]) && !there(keys[2]) && there(keys[3]));
-    // A run on a lasting key: everything it can't open goes, its own stays.
-    assert_eq!(remove_unreadable(&lasting, &root), 2);
-    assert!(there(keys[0]) && !there(keys[1]) && !there(keys[3]));
-    assert!(ReadyCorpus::open(&lasting, &root, keys[0]).unwrap().is_some());
+    let holds = |id: &[u8; 16]| *id == held_id;
+    // A run whose key is in memory for now leaves what a lasting key sealed, the first and the last two included.
+    assert_eq!(
+        remove_unheld(&root, false, holds),
+        0,
+        "a run on a key in memory swept what the lasting key sealed"
+    );
+    assert!(keys.iter().all(|key| there(*key)));
+    // A lasting run: the first shape and the id nobody holds go, the held one stays.
+    assert_eq!(remove_unheld(&root, true, holds), 3);
+    assert!(!there(keys[0]) && !there(keys[1]) && there(keys[2]) && !there(keys[3]));
+    assert!(ReadyCorpus::open(&document(held_id), &root, keys[2]).unwrap().is_some());
 }
 
 /// A finished corpus with an agent's folder, for the tests of the folder's life.
@@ -2120,7 +2135,7 @@ fn an_entry_that_cant_be_read_is_never_skipped() {
     );
 }
 
-/// Failure (the second security read's item 3): a key bound to one corpus, as a helper holds, is used where it opens nothing, and nothing reads as something to throw away: the sweep of unreadable corpora removes every other, or a build or a seal for another corpus clears its text before it fails. Each refuses before it touches anything.
+/// Failure (the second security read's item 3): a key bound to one corpus, as a helper holds, is used where it opens nothing, and nothing reads as something to throw away: a build or a seal for another corpus clears its text before it fails. Each refuses before it touches anything.
 #[test]
 fn a_bound_key_touches_no_other_corpus() {
     let temp = Temp::new();
@@ -2130,7 +2145,6 @@ fn a_bound_key_touches_no_other_corpus() {
         build(tk(), &root, key, &mut FakeFeed::new(&[PLAIN]), &DocMeta::default(), &BuildLimits::default()).unwrap();
     }
     let for_x = crate::seal::grant_for(tk(), x).unwrap();
-    assert_eq!(remove_unreadable(&for_x, &root), 0, "a key bound to X swept other corpora");
     assert!(ReadyCorpus::open(tk(), &root, y).unwrap().is_some(), "Y went in a sweep on X's key");
     assert!(seal_for_building(&for_x, &CorpusPaths::new(&root, y)).is_err(), "X's key made a seal for Y");
     assert!(

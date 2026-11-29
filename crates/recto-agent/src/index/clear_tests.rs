@@ -66,6 +66,9 @@ impl Indexing for Indexer {
     fn find_key(&self) -> Option<KeyUse<'_>> {
         (self.keyed || self.asked.fetch_add(1, Ordering::SeqCst) == 0).then(|| KeyUse::plain(&self.key))
     }
+    fn document_key(&self, _path: &Path) -> crate::index::DocKeyUse<'_> {
+        crate::index::DocKeyUse::session_for_tests(self.find_key())
+    }
     fn caches_refused(&self) -> Option<CachesRefused> {
         self.refused
     }

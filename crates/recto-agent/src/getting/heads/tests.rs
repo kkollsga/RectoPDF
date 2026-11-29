@@ -175,7 +175,7 @@ fn built(made: Made) -> Report {
     build.finish(&BlocksTally::default()).unwrap();
     let world = World {
         session: Mutex::new(Session::new(Outline)),
-        indexing: crate::index::ReadOnlyCorpus(root, Some(find_key)),
+        indexing: crate::index::ReadOnlyCorpus::for_tests(root, 5),
     };
     world.with(|session| session.open(&file.0).unwrap());
     Report { _folder: folder, file, world }
@@ -351,7 +351,7 @@ fn a_page_read_live_leaves_out_what_text_marks() {
     recto_platform::local::ensure_private_dir(&empty).unwrap();
     let world = World {
         session: Mutex::new(Session::new(Outline)),
-        indexing: crate::index::ReadOnlyCorpus(empty.to_path_buf(), Some(FindKey::for_tests(5))),
+        indexing: crate::index::ReadOnlyCorpus::for_tests(empty.to_path_buf(), 5),
     };
     world.with(|session| session.open(&live.file.0).unwrap());
     let live = Report { world, ..live };

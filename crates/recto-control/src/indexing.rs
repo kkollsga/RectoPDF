@@ -5,7 +5,7 @@
 use crate::caches_lease::CachesLease;
 use crate::find_keys::{self, Loaded, Plan};
 use recto_agent::Event;
-use recto_agent::index::{CacheUse, CachesRefused, Indexing, JobState, KeyUse};
+use recto_agent::index::{CacheUse, CachesRefused, DocKeyUse, Indexing, JobState, KeyUse};
 use recto_index::corpus::{self, BuildLimits, CorpusKey};
 use recto_platform::find_key::FindKey;
 use recto_platform::helper::{Priority, Spawned};
@@ -60,8 +60,8 @@ struct Inner {
     stopped: bool,
     /// Nobody's looked at what's past its time in this session yet.
     sweep_due: bool,
-    /// Corpora this session's key can't read have been looked for, once the key was taken for a build.
-    unreadable_swept: bool,
+    /// Corpora no key holds have been looked for, once the key was taken for a build.
+    unheld_swept: bool,
     /// A removal holds the indexer: every starter refuses, and nothing is built. Cleared when the hold is dropped or refused.
     on_hold: bool,
     /// Uses handed out and not yet ended: of the Find key ([`KeyUse`]), each an open of a corpus, which writes `app/used`, or an export that writes pages, or of the caches by something that only deletes ([`CacheUse`]).
@@ -78,6 +78,8 @@ struct Shared {
     /// Where the Find key comes from, and the key once it's been asked for: the first time an index is used, on whichever thread asks, never the UI's.
     key_plan: Plan,
     key: OnceLock<Loaded>,
+    /// Each document's key: read for every open of a corpus, made when a build starts, and the sweep's `holds`. Nothing is read when this is made.
+    doc_keys: crate::doc_keys::DocKeys,
     /// Find has started the key's taking without waiting for it ([`Indexer::find_key_in_hand`]).
     key_asked: std::sync::atomic::AtomicBool,
     limits: BuildLimits,
@@ -132,6 +134,7 @@ impl Indexer {
             root: root.to_path_buf(),
             key_plan,
             key: OnceLock::new(),
+            doc_keys: crate::doc_keys::DocKeys::beside(root),
             key_asked: std::sync::atomic::AtomicBool::new(false),
             limits,
             runner,
@@ -150,6 +153,15 @@ impl Indexer {
         self.0.begin_use()?;
         let key = self.0.find_key();
         self.0.counting(key)
+    }
+
+    /// A document's key from the session's, given as the use of it: [`DocKeyUse::NotYet`] where the document has none. **Makes none.** One `canonicalize` and a `stat` of the file, and an `lstat` and a `stat` of the key file.
+    pub(crate) fn document_key_with<'a>(&'a self, path: &Path, session: Option<KeyUse<'a>>) -> DocKeyUse<'a> {
+        let Some(session) = session else { return DocKeyUse::NoKey };
+        match self.0.doc_keys.key_of(&session, path) {
+            Some(key) => DocKeyUse::Key(session.with_key(key)),
+            None => DocKeyUse::NotYet,
+        }
     }
 
     /// **The key if it's in hand, never waiting for it:** for Find, which a person's search must never wait on the key for (the second review's item 5, 2026-11-15). Taking it checks this copy's whole bundle against its signature before the Keychain is asked: by `what_the_release_check_costs`, 578–652 ms in five runs on a 143 MB build of the app (2026-11-15, warm cache, the machine under load), as the review measured 0.62–0.71 s on the 141 MB release. The first ask while it isn't in hand starts its taking on its own thread and goes on without it, so that search reads its pages live and touches no corpus, and a later one has the key. Starts nothing on the UI thread.
@@ -293,13 +305,21 @@ impl Shared {
                 corpus: job.key.short(),
             });
             let report = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                let Some(find_key) = self.find_key() else {
+                let Some(wrap) = self.find_key() else {
                     return json!({ "state": "failed", "code": "no_find_key" });
                 };
-                if !std::mem::replace(&mut self.lock().unreadable_swept, true) {
-                    corpus::remove_unreadable(find_key, &self.root);
+                // The document's key is made here and nowhere else: a failure to make it is the same code as no key, which the failure pause already holds back.
+                let Some(doc_key) = self.doc_keys.make_key_of(wrap, &job.path) else {
+                    return json!({ "state": "failed", "code": "no_find_key" });
+                };
+                if !std::mem::replace(&mut self.lock().unheld_swept, true) {
+                    // Expiry first, so a key past its time and its text go together. A key out of reach or a lock busy leaves the keys as they are.
+                    let _ = self.doc_keys.expire(wrap, crate::doc_keys::today());
+                    corpus::remove_unheld(&self.root, wrap.source().lasts(), |id| {
+                        self.doc_keys.holds(wrap, recto_index::doc_keys::KeyId(*id))
+                    });
                 }
-                self.runner.run(&job, &self.root, find_key, &mut |stop| {
+                self.runner.run(&job, &self.root, &doc_key, &mut |stop| {
                     let mut inner = self.lock();
                     // Stopped while this was starting: not keeping it stops it now.
                     if !inner.stopped && !inner.cancelled {
@@ -370,6 +390,10 @@ impl Indexing for Indexer {
 
     fn find_key(&self) -> Option<KeyUse<'_>> {
         Indexer::find_key(self)
+    }
+
+    fn document_key(&self, path: &Path) -> DocKeyUse<'_> {
+        self.document_key_with(path, Indexer::find_key(self))
     }
 
     fn cache_use(&self) -> Option<CacheUse<'_>> {
@@ -571,13 +595,15 @@ pub fn read_report(said: &str) -> Value {
 }
 
 /// Runs one build here and now, blocking until it's over, for `budget index`.
-pub fn build_now(path: &Path, key: CorpusKey, root: &Path, find_key: &FindKey, priority: Priority) -> Value {
+pub fn build_now(path: &Path, key: CorpusKey, root: &Path, doc_key: &FindKey, priority: Priority) -> Value {
     let mut keep = None;
-    HelperProcess { priority }.run(&IndexJob { path: path.to_path_buf(), key }, root, find_key, &mut |stop| keep = Some(stop))
+    HelperProcess { priority }.run(&IndexJob { path: path.to_path_buf(), key }, root, doc_key, &mut |stop| keep = Some(stop))
 }
 
 #[cfg(test)]
 mod agent_folder_lock;
+#[cfg(test)]
+mod document_keys_tests;
 
 #[cfg(test)]
 mod tests {
@@ -619,7 +645,7 @@ mod tests {
 
     fn job(number: u8) -> IndexJob {
         IndexJob {
-            path: PathBuf::from(format!("/nowhere/{number}.pdf")),
+            path: std::env::current_exe().expect("the test program is a file that exists"),
             key: key(number),
         }
     }
@@ -872,15 +898,12 @@ mod tests {
         let temp = recto_testpdf::TempDir::new_in(&std::env::temp_dir().canonicalize().unwrap(), "recto-any-way-");
         recto_platform::local::ensure_private_dir(&temp).unwrap();
         let root = temp.join("corpus.noindex");
-        corpus::build(
-            &FindKey::from_state_file(&temp.join("find.key")).unwrap(),
-            &root,
-            key(1),
-            &mut OnePage,
-            &corpus::DocMeta::default(),
-            &BuildLimits::default(),
-        )
-        .unwrap();
+        // Under a document's key that is held, so the session's first sweep (what no key holds) leaves it.
+        let session = FindKey::from_state_file(&temp.join("find.key")).unwrap();
+        let held = crate::doc_keys::DocKeys::beside(&root)
+            .make_key_of(&session, &std::env::current_exe().unwrap())
+            .unwrap();
+        corpus::build(&held, &root, key(1), &mut OnePage, &corpus::DocMeta::default(), &BuildLimits::default()).unwrap();
         let indexer = Indexer::with_limits(
             &root,
             Box::new(Changed),

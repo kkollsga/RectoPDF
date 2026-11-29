@@ -116,7 +116,9 @@ fn recto_local_index_clear_during_a_removal_clears_nothing() {
     let key = recto_index::corpus::CorpusKey::of_file(&pdf).unwrap();
     let find_key = recto_platform::find_key::FindKey::from_state_file(&paths.root.join("find.key")).unwrap();
     recto_platform::local::ensure_private_dir(&paths.corpus).unwrap();
-    recto_index::corpus::build_text_corpus(&find_key, &paths.corpus, (key, Some(&pdf)), &[Some("words".to_string())]).unwrap();
+    // Sealed under the document's own key, as the app builds it.
+    let document = crate::doc_keys::DocKeys::new(&paths).make_key_of(&find_key, &pdf).expect("the document's key");
+    recto_index::corpus::build_text_corpus(&document, &paths.corpus, (key, Some(&pdf)), &[Some("words".to_string())]).unwrap();
     let folder = paths.corpus.join(key.hex());
     assert!(folder.exists(), "the corpus is built");
     let mut session = recto_session::Session::new(recto_agent::DrawableLoader);

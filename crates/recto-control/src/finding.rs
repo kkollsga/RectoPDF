@@ -167,6 +167,10 @@ impl Indexing for KeyInHand<'_> {
     fn find_key(&self) -> Option<recto_agent::index::KeyUse<'_>> {
         self.0.find_key_in_hand()
     }
+    /// The document's key if the session's key is in hand, and **never made, never waited for:** a document with none yet reads page by page.
+    fn document_key(&self, path: &std::path::Path) -> recto_agent::index::DocKeyUse<'_> {
+        self.0.document_key_with(path, self.0.find_key_in_hand())
+    }
     fn cache_use(&self) -> Option<recto_agent::index::CacheUse<'_>> {
         Indexing::cache_use(self.0)
     }
@@ -275,6 +279,9 @@ impl Finding for Finder {
         }
     }
 }
+
+#[cfg(test)]
+mod key_in_hand_tests;
 
 #[cfg(test)]
 mod tests {

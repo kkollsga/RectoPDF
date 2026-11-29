@@ -37,21 +37,19 @@ pub fn remove_plain_corpora(root: &Path) -> u32 {
     removed
 }
 
-/// **Corpora this run can't open go,** at its first sweep, so text sealed by a key that's gone doesn't wait out its 90 days. A run on a lasting key removes every corpus it can't open; a run on a key in memory removes only those sealed by another run's key in memory, and leaves those of a lasting key it hasn't got just now, such as the Keychain's while it's locked. Never one being built. One small read and a key derivation per corpus. Returns how many went.
-pub fn remove_unreadable(find_key: &recto_platform::find_key::FindKey, root: &Path) -> u32 {
-    // A key bound to one corpus opens no other, so every other would look unreadable: only a session's key sweeps.
-    if find_key.binding().is_some() {
-        return 0;
-    }
+/// **Corpora no key holds go,** at the session's first build, so text sealed by a key that's gone doesn't wait out its 90 days. One small header read for each corpus, and no key derived. A corpus sealed under a document's key that `holds` says is held stays; every other goes (a session's key made it, as before document keys; or it names a document whose key was forgotten), except that a run on a key in memory (`this_run_lasts` false) leaves one whose header says a lasting key sealed it, such as the Keychain's while it's locked. Never one being built (`clear` refuses a held `build.lock`). Returns how many went.
+pub fn remove_unheld(root: &Path, this_run_lasts: bool, holds: impl Fn(&[u8; 16]) -> bool) -> u32 {
+    use crate::seal::{CorpusSeal, Owner};
     let mut removed = 0;
     for (key, _) in super::key_folders(root) {
+        // No header, or one that can't be read, is left: it may be one being made.
         let Ok(Some(header)) = local::read_private_file(&super::CorpusPaths::new(root, key).seal(), crate::seal::HEADER_BYTES as u64) else {
             continue;
         };
-        if crate::seal::CorpusSeal::open(find_key, key, &header).is_ok() {
+        if matches!(CorpusSeal::owner(&header), Some(Owner::Document(id)) if holds(&id)) {
             continue;
         }
-        let sweep = find_key.source().lasts() || crate::seal::CorpusSeal::lasting(&header) != Some(true);
+        let sweep = this_run_lasts || CorpusSeal::lasting(&header) != Some(true);
         if sweep && super::clear(root, key).is_ok() {
             removed += 1;
         }

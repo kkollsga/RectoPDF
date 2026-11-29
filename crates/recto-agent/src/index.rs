@@ -32,12 +32,45 @@ pub enum CachesRefused {
     Unopened,
 }
 
+/// What a document's corpus is sealed with, for one use.
+#[derive(Debug)]
+pub enum DocKeyUse<'a> {
+    /// This host keeps no index here (what `find_key()` being `None` says).
+    NoKey,
+    /// The session's key is there and the document has no key yet. Its corpus is treated as absent: never read, never thrown away, and asked for where a missing one is.
+    NotYet,
+    /// The document's own key, counted as a use of the key is.
+    Key(KeyUse<'a>),
+}
+
+#[cfg(test)]
+impl<'a> DocKeyUse<'a> {
+    /// What a test's `Indexing` gives for a plain key: the key itself, as a document's.
+    pub fn session_for_tests(key: Option<KeyUse<'a>>) -> Self {
+        key.map_or(Self::NoKey, Self::Key)
+    }
+}
+
+/// Whoever can say a document's key without making one: `recto-control`'s `DocKeys` is the one in production.
+pub trait DocumentKeys: Send + Sync {
+    /// The key of the document at `path`, as a Find key that is that document's, or `None` when it has none (or the file can't be looked at). Never makes one.
+    fn read(&self, wrap: &FindKey, path: &Path) -> Option<FindKey>;
+}
+
+impl<F: Fn(&FindKey, &Path) -> Option<FindKey> + Send + Sync> DocumentKeys for F {
+    fn read(&self, wrap: &FindKey, path: &Path) -> Option<FindKey> {
+        self(wrap, path)
+    }
+}
+
 /// How a session gets its documents indexed. Asking mustn't block: this is called from a command, and building is someone else's thread.
 pub trait Indexing: Send + Sync {
     /// Where corpora live.
     fn root(&self) -> &Path;
     /// The key the text there is sealed with. `None` where this host keeps no index, and then nothing is read or built. **Hold the use for as long as what's opened with it can write:** a removal waits for every use to end.
     fn find_key(&self) -> Option<KeyUse<'_>>;
+    /// The key this document's corpus is sealed with. Never makes one. `find_key` stays for what isn't one document's (the sweep, the report).
+    fn document_key(&self, path: &Path) -> DocKeyUse<'_>;
     /// A use of the caches for something that only deletes. It takes no key. `None` at once while a removal holds the caches. Hold it until the last delete.
     fn cache_use(&self) -> Option<CacheUse<'_>>;
     /// Why [`find_key`](Self::find_key) and [`cache_use`](Self::cache_use) are `None`, if it is the caches that are refused. Looks and takes nothing. `Removal` while a removal holds the caches, the lease is gated, or another process holds the lock exclusively; `Unopened` when the lease couldn't be opened; `None` when a use would be had.
@@ -67,15 +100,44 @@ pub trait Indexing: Send + Sync {
 }
 
 /// For a route that lives no longer than one command, such as `recto local`: it reads what's been built and starts nothing. With no key, it reads nothing either.
-#[derive(Debug)]
-pub struct ReadOnlyCorpus(pub PathBuf, pub Option<FindKey>);
+pub struct ReadOnlyCorpus {
+    pub root: PathBuf,
+    pub key: Option<FindKey>,
+    /// Where a document's key is read. With none, no document has one: every corpus is "not yet", never the session's key.
+    pub documents: Option<std::sync::Arc<dyn DocumentKeys>>,
+}
+
+impl std::fmt::Debug for ReadOnlyCorpus {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        out.debug_struct("ReadOnlyCorpus").field("root", &self.root).finish_non_exhaustive()
+    }
+}
+
+#[cfg(test)]
+impl ReadOnlyCorpus {
+    /// A test's: the corpus under `root`, read with `FindKey::for_tests(byte)` as every document's key, the key a test builds its corpus with.
+    pub(crate) fn for_tests(root: PathBuf, byte: u8) -> Self {
+        Self {
+            root,
+            key: Some(FindKey::for_tests(byte)),
+            documents: Some(std::sync::Arc::new(move |_: &FindKey, _: &Path| Some(FindKey::for_tests(byte)))),
+        }
+    }
+}
 
 impl Indexing for ReadOnlyCorpus {
     fn root(&self) -> &Path {
-        &self.0
+        &self.root
     }
     fn find_key(&self) -> Option<KeyUse<'_>> {
-        self.1.as_ref().map(KeyUse::plain)
+        self.key.as_ref().map(KeyUse::plain)
+    }
+    fn document_key(&self, path: &Path) -> DocKeyUse<'_> {
+        let Some(wrap) = self.key.as_ref() else { return DocKeyUse::NoKey };
+        match self.documents.as_ref().and_then(|documents| documents.read(wrap, path)) {
+            Some(key) => DocKeyUse::Key(KeyUse::plain(wrap).with_key(key)),
+            None => DocKeyUse::NotYet,
+        }
     }
     fn cache_use(&self) -> Option<CacheUse<'_>> {
         Some(CacheUse::plain())
@@ -218,10 +280,15 @@ pub(crate) fn file_index(indexing: &dyn Indexing, path: &Path, want: bool) -> (O
     if !corpus::can_be_indexed(path) {
         return (Some(key), FileIndex::Refused("coarse_file_times".to_string()));
     }
-    let Some(find_key) = indexing.find_key() else {
-        return (Some(key), FileIndex::Refused("no_find_key".to_string()));
+    let (find_key, disk) = match indexing.document_key(path) {
+        DocKeyUse::NoKey => return (Some(key), FileIndex::Refused("no_find_key".to_string())),
+        // No key yet means no corpus to read: it is asked for below, as a missing one is.
+        DocKeyUse::NotYet => (None, DiskState::Nothing),
+        DocKeyUse::Key(find_key) => {
+            let disk = corpus::disk_state(&find_key, indexing.root(), key);
+            (Some(find_key), disk)
+        }
     };
-    let disk = corpus::disk_state(&find_key, indexing.root(), key);
     let pages_done = match &disk {
         DiskState::Ready(summary) => {
             // What it holds is good to use meanwhile: this only reads again pages that failed for a temporary reason.
@@ -232,7 +299,9 @@ pub(crate) fn file_index(indexing: &dyn Indexing, path: &Path, want: bool) -> (O
         }
         DiskState::Refused(code) => return (Some(key), FileIndex::Refused(code.clone())),
         // Sealed by the lasting key, which this run can't have just now: left as it is, and this file's search reads its pages.
-        DiskState::SealedElsewhere { lasting: true } if !find_key.source().may_replace_lasting() => return (Some(key), FileIndex::NotNow),
+        DiskState::SealedElsewhere { lasting: true } if find_key.as_ref().is_some_and(|key| !key.source().may_replace_lasting()) => {
+            return (Some(key), FileIndex::NotNow);
+        }
         DiskState::SealedElsewhere { .. } => 0,
         DiskState::Partial { pages_done } => *pages_done,
         DiskState::Nothing => 0,
@@ -344,7 +413,7 @@ fn make_agent_folder(indexing: &dyn Indexing, file: &TabFile) -> Result<(), Agen
     let (Some(key), FileIndex::Ready(_), true) = (CorpusKey::of_file(&file.path).ok(), file_index(indexing, &file.path, true).1, current) else {
         return Ok(());
     };
-    let Some(find_key) = indexing.find_key() else {
+    let DocKeyUse::Key(find_key) = indexing.document_key(&file.path) else {
         return Err(match indexing.caches_refused() {
             Some(CachesRefused::Unopened) => caches_unopened_folder(),
             Some(CachesRefused::Removal) => removal_under_way_folder(),

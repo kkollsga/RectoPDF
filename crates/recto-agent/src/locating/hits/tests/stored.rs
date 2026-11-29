@@ -54,7 +54,7 @@ fn build(file: &TempPdf, pages: u32, with_identities: bool) -> Built {
     recto_index::corpus::build(&find_key, &root, key, &mut Feed { ids, pages }, &DocMeta::default(), &BuildLimits::default()).unwrap();
     Built {
         _folder: folder,
-        indexing: ReadOnlyCorpus(root.clone(), Some(find_key)),
+        indexing: ReadOnlyCorpus::for_tests(root.clone(), 1),
         root,
         key,
     }

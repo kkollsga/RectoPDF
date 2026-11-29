@@ -13,7 +13,11 @@ use recto_agent::index::ReadOnlyCorpus;
 fn the_leased_corpus_answers_what_the_read_only_one_does() {
     let (_dir, paths) = state();
     let leased = LeasedCorpus::new(&paths);
-    let plain = ReadOnlyCorpus(paths.corpus.clone(), Some(recto_platform::find_key::FindKey::for_tests(1)));
+    let plain = ReadOnlyCorpus {
+        root: paths.corpus.clone(),
+        key: Some(recto_platform::find_key::FindKey::for_tests(1)),
+        documents: None,
+    };
     assert!(leased.had(), "the lease is had on a clean state folder");
     assert_eq!(leased.root(), plain.root());
     assert_eq!(leased.cache_use().is_some(), plain.cache_use().is_some());
@@ -40,7 +44,11 @@ fn the_leased_corpus_without_the_lease_refuses_what_uses_the_caches_and_answers_
     let (_dir, paths) = state();
     let _other = another_process_holds(&paths);
     let leased = LeasedCorpus::new(&paths);
-    let plain = ReadOnlyCorpus(paths.corpus.clone(), Some(recto_platform::find_key::FindKey::for_tests(1)));
+    let plain = ReadOnlyCorpus {
+        root: paths.corpus.clone(),
+        key: Some(recto_platform::find_key::FindKey::for_tests(1)),
+        documents: None,
+    };
     let key = CorpusKey::from_hex(&"01".repeat(32)).unwrap();
     assert!(leased.find_key().is_none(), "a read of the caches was allowed without the lease");
     assert!(leased.cache_use().is_none(), "a delete was allowed without the lease");

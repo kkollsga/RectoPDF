@@ -104,7 +104,7 @@ fn a_world(indexed: bool) -> World {
     session.with(|session| session.open(&file.0).unwrap());
     World {
         session,
-        indexing: ReadOnlyCorpus(root.to_path_buf(), Some(FindKey::for_tests(5))),
+        indexing: ReadOnlyCorpus::for_tests(root.to_path_buf(), 5),
         host: Host {
             state: Mutex::new(GenState::Idle),
             wants: AtomicU32::new(0),
@@ -289,6 +289,9 @@ impl crate::index::Indexing for HeldIndexer<'_> {
     }
     fn find_key(&self) -> Option<crate::index::KeyUse<'_>> {
         None
+    }
+    fn document_key(&self, _path: &Path) -> crate::index::DocKeyUse<'_> {
+        crate::index::DocKeyUse::NoKey
     }
     fn caches_refused(&self) -> Option<crate::index::CachesRefused> {
         Some(crate::index::CachesRefused::Removal)

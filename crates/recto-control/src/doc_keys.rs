@@ -1,6 +1,6 @@
 //! **The store for each document's speed-copy key** (the simpler removal, S3): reads and writes the one file `recto_index::doc_keys` describes, checks it is fresh, and takes the lock for a write.
 //!
-//! **Not wired yet** (the simpler removal, S4a): S4b puts the page text under these keys and S5 the contents and sleep files. Nothing calls this in production.
+//! **Wired for the page text** (the simpler removal, S4b): the indexer makes a document's key when it builds, and every read of a corpus goes through [`doc_of`] and [`DocKeys::key_of`], which never make one. S5 puts the contents and sleep files under these keys too.
 //!
 //! **A call may wait on the disk and is never made on the UI thread.** A read costs one `stat` and, when the file has changed, a read of at most 86,086 bytes; a write waits for the lock for at most [`LOCK_PATIENCE`], then syncs the file to the drive.
 //!
@@ -410,6 +410,34 @@ impl DocKeys {
         cached.table = table;
         cached.unread = None;
         Ok(())
+    }
+}
+
+/// The document at `path` as the table knows it: its canonical path and the file's device and inode. `None` when the file can't be canonicalized or stamped, which is no document. One `canonicalize` and one `stat`.
+#[must_use]
+pub fn doc_of(path: &Path) -> Option<Doc> {
+    let canonical = std::fs::canonicalize(path).ok()?;
+    let stamp = file_stamp(&canonical).ok()?;
+    Some(Doc::of(&canonical, &stamp))
+}
+
+impl DocKeys {
+    /// The key of the document at `path`, as a Find key that is that document's. **Never makes one:** `None` when it has none, or the file can't be looked at.
+    pub fn key_of(&self, wrap: &FindKey, path: &Path) -> Option<FindKey> {
+        let doc = doc_of(path)?;
+        self.read(wrap, &doc, |id, key| FindKey::for_document(wrap, id.0, key)).flatten()
+    }
+
+    /// The key of the document at `path`: the one there is, or a new one, written before this returns when the Find key lasts. `None` for any reason it isn't had (no such file, the lock busy, the drive failing).
+    pub fn make_key_of(&self, wrap: &FindKey, path: &Path) -> Option<FindKey> {
+        let doc = doc_of(path)?;
+        self.make(wrap, &doc, today(), |id, key| FindKey::for_document(wrap, id.0, key)).ok().flatten()
+    }
+}
+
+impl recto_agent::index::DocumentKeys for DocKeys {
+    fn read(&self, wrap: &FindKey, path: &Path) -> Option<FindKey> {
+        self.key_of(wrap, path)
     }
 }
 
