@@ -158,10 +158,8 @@ impl Indexer {
     /// A document's key from the session's, given as the use of it: [`DocKeyUse::NotYet`] where the document has none. **Makes none.** One `canonicalize` and a `stat` of the file, and an `lstat` and a `stat` of the key file.
     pub(crate) fn document_key_with<'a>(&'a self, path: &Path, session: Option<KeyUse<'a>>) -> DocKeyUse<'a> {
         let Some(session) = session else { return DocKeyUse::NoKey };
-        match self.0.doc_keys.key_of(&session, path) {
-            Some(key) => DocKeyUse::Key(session.with_key(key)),
-            None => DocKeyUse::NotYet,
-        }
+        let document = self.0.doc_keys.key_of(&session, path);
+        DocKeyUse::of_document(session, document)
     }
 
     /// **The key if it's in hand, never waiting for it:** for Find, which a person's search must never wait on the key for (the second review's item 5, 2026-11-15). Taking it checks this copy's whole bundle against its signature before the Keychain is asked: by `what_the_release_check_costs`, 578–652 ms in five runs on a 143 MB build of the app (2026-11-15, warm cache, the machine under load), as the review measured 0.62–0.71 s on the 141 MB release. The first ask while it isn't in hand starts its taking on its own thread and goes on without it, so that search reads its pages live and touches no corpus, and a later one has the key. Starts nothing on the UI thread.

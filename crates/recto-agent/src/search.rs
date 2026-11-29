@@ -1886,9 +1886,8 @@ mod tests {
         let for_now = crate::index::ReadOnlyCorpus {
             root: root.clone(),
             key: Some(recto_platform::find_key::FindKey::in_memory_for_now().unwrap()),
-            documents: Some(std::sync::Arc::new(|_: &recto_platform::find_key::FindKey, _: &std::path::Path| {
-                recto_platform::find_key::FindKey::in_memory_for_now().ok()
-            })),
+            // As `DocKeys` answers a run whose lasting key is out of reach: the file holds the document's key, and none is handed out (`a_run_whose_lasting_key_is_out_of_reach_has_no_document_keys`, in `recto-control`).
+            documents: Some(std::sync::Arc::new(|_: &recto_platform::find_key::FindKey, _: &std::path::Path| None)),
         };
         let (_, state) = crate::index::file_index(&for_now, &path, true);
         assert_eq!(state, crate::index::FileIndex::NotNow);

@@ -29,7 +29,7 @@ impl Indexing for NoKeyYet {
         Some(crate::index::KeyUse::plain(&self.key))
     }
     fn document_key(&self, _path: &std::path::Path) -> DocKeyUse<'_> {
-        DocKeyUse::NotYet
+        DocKeyUse::NotYet(recto_platform::find_key::Source::StateFile)
     }
     fn caches_refused(&self) -> Option<crate::index::CachesRefused> {
         None
@@ -134,5 +134,5 @@ fn recto_local_reads_what_the_app_built_and_keeps_it() {
         recto_index::corpus::ReadyCorpus::open(&FindKey::for_tests(1), &root, CorpusKey::of_file(&path).unwrap()).is_ok_and(|opened| opened.is_some()),
         "a read that had no key for the document threw its corpus away"
     );
-    assert!(matches!(without.document_key(&path), DocKeyUse::NotYet));
+    assert!(matches!(without.document_key(&path), DocKeyUse::NotYet(_)));
 }

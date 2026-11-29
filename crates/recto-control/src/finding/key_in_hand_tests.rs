@@ -25,7 +25,7 @@ fn find_never_makes_a_key_and_never_waits_for_one() {
     drop(indexer.find_key().expect("the session's key"));
     let keys = crate::state::doc_keys_beside(&root);
     assert!(
-        matches!(in_hand.document_key(&file), recto_agent::index::DocKeyUse::NotYet),
+        matches!(in_hand.document_key(&file), recto_agent::index::DocKeyUse::NotYet(_)),
         "a document with no key must read as having none"
     );
     assert!(!keys.exists(), "Find made the key file");

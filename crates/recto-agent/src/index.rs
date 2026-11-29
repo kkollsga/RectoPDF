@@ -5,7 +5,7 @@ use crate::TabRef;
 use crate::{AgentError, ConditionState, SessionAccess, exit, select};
 use recto_index::corpus::{self, CorpusKey, DiskState, Summary};
 use recto_platform::FileStamp;
-use recto_platform::find_key::FindKey;
+use recto_platform::find_key::{FindKey, Source};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 
@@ -37,10 +37,20 @@ pub enum CachesRefused {
 pub enum DocKeyUse<'a> {
     /// This host keeps no index here (what `find_key()` being `None` says).
     NoKey,
-    /// The session's key is there and the document has no key yet. Its corpus is treated as absent: never read, never thrown away, and asked for where a missing one is.
-    NotYet,
+    /// The session's key is there, of this source, and the document has no key yet. Its corpus is treated as absent: never read, never thrown away, and asked for where a missing one is, unless a lasting key sealed it and this run's is only out of reach for now (`file_index` says `NotNow`).
+    NotYet(Source),
     /// The document's own key, counted as a use of the key is.
     Key(KeyUse<'a>),
+}
+
+impl<'a> DocKeyUse<'a> {
+    /// The one way a document's key becomes a use: `session` is the use of the session's key, which ends here if the document has no key.
+    pub fn of_document(session: KeyUse<'a>, document: Option<FindKey>) -> Self {
+        match document {
+            Some(key) => Self::Key(session.with_key(key)),
+            None => Self::NotYet(session.source()),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -134,10 +144,7 @@ impl Indexing for ReadOnlyCorpus {
     }
     fn document_key(&self, path: &Path) -> DocKeyUse<'_> {
         let Some(wrap) = self.key.as_ref() else { return DocKeyUse::NoKey };
-        match self.documents.as_ref().and_then(|documents| documents.read(wrap, path)) {
-            Some(key) => DocKeyUse::Key(KeyUse::plain(wrap).with_key(key)),
-            None => DocKeyUse::NotYet,
-        }
+        DocKeyUse::of_document(KeyUse::plain(wrap), self.documents.as_ref().and_then(|documents| documents.read(wrap, path)))
     }
     fn cache_use(&self) -> Option<CacheUse<'_>> {
         Some(CacheUse::plain())
@@ -282,8 +289,11 @@ pub(crate) fn file_index(indexing: &dyn Indexing, path: &Path, want: bool) -> (O
     }
     let (find_key, disk) = match indexing.document_key(path) {
         DocKeyUse::NoKey => return (Some(key), FileIndex::Refused("no_find_key".to_string())),
-        // No key yet means no corpus to read: it is asked for below, as a missing one is.
-        DocKeyUse::NotYet => (None, DiskState::Nothing),
+        // No key yet means no corpus to read: it is asked for below, as a missing one is. But what a lasting key sealed while this run's is out of reach for now is left, as it is when it can't be opened: no build is asked for over it.
+        DocKeyUse::NotYet(source) if !source.may_replace_lasting() && corpus::sealed_by_a_lasting_key(indexing.root(), key) => {
+            return (Some(key), FileIndex::NotNow);
+        }
+        DocKeyUse::NotYet(_) => (None, DiskState::Nothing),
         DocKeyUse::Key(find_key) => {
             let disk = corpus::disk_state(&find_key, indexing.root(), key);
             (Some(find_key), disk)

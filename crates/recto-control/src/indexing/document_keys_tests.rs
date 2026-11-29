@@ -146,7 +146,7 @@ fn a_forgotten_key_leaves_its_corpus_unread_and_swept() {
     drop(wrap);
     assert!(!opens(&first, &world.root, &gone, gone_key), "the text is still readable by a forgotten key");
     assert!(
-        matches!(Indexing::document_key(&first, &gone), DocKeyUse::NotYet),
+        matches!(Indexing::document_key(&first, &gone), DocKeyUse::NotYet(_)),
         "a forgotten key is a document with none"
     );
     assert!(
@@ -160,4 +160,32 @@ fn a_forgotten_key_leaves_its_corpus_unread_and_swept() {
     assert!(!world.root.join(gone_key.hex()).exists(), "the folder of a forgotten key is still on the disk");
     assert!(opens(&second, &world.root, &kept, kept_key), "the sweep took a document whose key is held");
     assert!(opens(&second, &world.root, &other, other_key));
+}
+
+/// Failure (review round 1, item 1): a run whose lasting key is only out of reach for now (the Keychain locked) is handed the file's document key, or reads a lasting corpus as one to be built again, so it asks for a helper over the person's index, or throws it away. The document has no key in this run, `NotYet` says whose key is missing, and its first build, and the sweep it starts, leave what a lasting key sealed.
+#[test]
+fn a_run_whose_lasting_key_is_out_of_reach_has_no_document_keys() {
+    fn out_of_reach(_app: recto_platform::find_key::App) -> Option<(FindKey, Option<&'static str>)> {
+        Some((FindKey::in_memory_for_now().ok()?, Some("test")))
+    }
+    let world = World::new();
+    let lasting = world.indexer();
+    let (path, key) = world.file("one", "a.pdf", "kept by the lasting key");
+    world.built(&lasting, &path, key);
+    assert!(corpus::sealed_by_a_lasting_key(&world.root, key));
+    let for_now = Indexer::with_limits(
+        &world.root,
+        Box::new(BuildsHere),
+        BuildLimits::default(),
+        Plan::AppKeychain(crate::find_keys::AppKey::standing_in(out_of_reach)),
+        crate::caches_lease::CachesLease::assumed_for_tests(),
+    );
+    match Indexing::document_key(&for_now, &path) {
+        DocKeyUse::NotYet(source) => assert_eq!(source, recto_platform::find_key::Source::MemoryForNow),
+        other => panic!("a run with no lasting key was given {other:?}"),
+    }
+    let (other, other_key) = world.file("two", "b.pdf", "another");
+    world.built(&for_now, &other, other_key);
+    assert!(world.root.join(key.hex()).is_dir(), "the first build of a run on a key in memory swept a lasting corpus");
+    assert!(opens(&lasting, &world.root, &path, key), "the lasting corpus no longer opens");
 }
