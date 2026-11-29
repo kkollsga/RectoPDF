@@ -221,6 +221,28 @@ fn a_slot_swapped_for_a_pipe_or_a_link_before_it_is_opened_is_unknown() {
     }
 }
 
+/// Failure: a slot swapped for another file of the same name between the listing and the opening is placed by the new file's tabs while the
+/// listing's inode is what would be pinned (a record of someone else's tabs read as the target's, or the reverse). The new file here is a record of
+/// the target's tab, so without the comparison of the opened file with the listed one the slot reads as the target's and the plan goes on.
+#[test]
+fn a_slot_swapped_for_another_file_between_listing_and_opening_is_unknown_and_unpinned() {
+    let dir = root();
+    put(&folder(&dir), "record.a.json", &record(vec![theirs()], 1));
+    let hook: Hook = Arc::new(|path| {
+        // Written beside the slot and renamed over it, so its inode is never the old one's.
+        let new = path.with_file_name("new.tmp");
+        std::fs::write(&new, record(vec![mine()], 2)).unwrap();
+        std::fs::rename(&new, path).unwrap();
+    });
+    let caps = RecordCaps {
+        before_open: Some(hook),
+        ..RecordCaps::default()
+    };
+    let s = survey_with(&dir, TargetMode::Save, 64, &caps).unwrap();
+    assert_eq!(count(&s, Owner::Unknown), 1, "the swapped slot is unknown");
+    assert_eq!(plan_of(&s, TargetMode::Save).unwrap_err(), INCOMPLETE);
+}
+
 /// Failure: another document's record is rewritten (a record of only other documents' tabs read as the target's), or the target's references
 /// are left (one tab among several not looked at, a Save As source read as the target).
 #[test]

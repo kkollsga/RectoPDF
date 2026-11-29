@@ -13,11 +13,10 @@
 //! `went-back` marker and `journals` (the journals adapter's), so one nobody can place refuses the plan instead of being skipped.
 
 use super::backups::{self, Finder};
-use super::placing::Maps;
+use super::placing::{self, Maps};
 use recto_core::removal::{ArtifactKey, Format, Found, Lineage, Owner, Refusal, Store, Survey, TargetMode};
 use recto_platform::folder::{Entry, Folder, Opened};
 use recto_session::record::{CURRENT_VERSION, MAX_RECORD_BYTES, RecordError, decode_record};
-use std::ffi::OsStr;
 use std::io::Read as _;
 use std::path::Path;
 #[cfg(test)]
@@ -161,9 +160,9 @@ impl Run<'_> {
                         format: Format::Current,
                     },
                 }
-            } else if let Some(slot) = SLOTS.iter().find(|slot| slot.as_bytes() == name) {
+            } else if SLOTS.iter().any(|slot| slot.as_bytes() == name) {
                 let mut placed = if entry.is_file {
-                    match self.place(slot, buffer) {
+                    match self.place(entry, buffer) {
                         Ok(placed) => placed,
                         Err(Gone) => return Ok(false),
                     }
@@ -228,17 +227,21 @@ impl Run<'_> {
         Ok(Some(listed))
     }
 
-    /// A slot by its tabs. `Gone` if it isn't there any more.
-    fn place(&self, name: &str, buffer: &mut Vec<u8>) -> Result<Placed, Gone> {
+    /// A slot by its tabs. `Gone` if it isn't there any more; `Unknown` if what was opened isn't the file that was listed (it was swapped, or
+    /// linked since), so nothing is placed or pinned by bytes that may be another file's.
+    fn place(&self, entry: &Entry, buffer: &mut Vec<u8>) -> Result<Placed, Gone> {
         #[cfg(test)]
         if let Some(hook) = &self.caps.before_open {
-            hook(&self.path.join(name));
+            hook(&self.path.join(&entry.name));
         }
-        let file = match self.folder.open_private_in(OsStr::new(name)) {
+        let file = match self.folder.open_private_in(&entry.name) {
             Ok(file) => file,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Err(Gone),
             Err(_) => return Ok(Placed::unknown()),
         };
+        if !placing::is_the_listed(&file, entry) {
+            return Ok(Placed::unknown());
+        }
         let cap = self.caps.record_bytes as u64;
         match file.metadata() {
             Ok(meta) if meta.len() <= cap => {}
