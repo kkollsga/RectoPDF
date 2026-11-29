@@ -43,16 +43,25 @@ mod mac {
         }
     }
 
-    /// The record at the name if it is the plan `digest`'s own: how the walk finds the record its own cut-short `begin` left (a rename that reached the drive
-    /// and a first slot that did not), so that it takes away that one and no other (`abandon`). `Ok(None)` is nothing there; `Err` is something else there (the
-    /// gate's own words for it, as `at` gives them), which is not the walk's to take away. A look and a digest compare, nothing else. On the disk, may wait: not
-    /// for the UI thread.
-    pub(crate) fn pending_of(root: &Path, digest: recto_core::removal::PlanDigest) -> Result<Option<Box<recto_core::removal::Recorded>>, Withheld> {
+    /// The record at the name, if it is a readable pending one: how a resume and an abandon find the record they act on. `Ok(None)` is nothing there; `Err` is something
+    /// else there (the gate's own words for it, as `at` gives them: damaged, too new or not ours is never a record to act on). A look, nothing else. On the disk, may
+    /// wait: not for the UI thread.
+    pub(crate) fn pending(root: &Path) -> Result<Option<Box<recto_core::removal::Recorded>>, Withheld> {
         match barrier::look(root) {
             Looked::Nothing => Ok(None),
-            Looked::Pending(recorded) if recorded.plan().digest() == digest => Ok(Some(recorded)),
-            Looked::Pending(_) => Err(Withheld::Pending),
+            Looked::Pending(recorded) => Ok(Some(recorded)),
             Looked::Damaged | Looked::TooNew | Looked::NotOurs => Err(Withheld::Unreadable),
+        }
+    }
+
+    /// The record at the name if it is the plan `digest`'s own: how the walk finds the record its own cut-short `begin` left (a rename that reached the drive
+    /// and a first slot that did not), so that it takes away that one and no other (`abandon`). `Ok(None)` is nothing there; `Err` is something else there (the
+    /// gate's own words for it, as `at` gives them: another plan's record is `Pending`), which is not the walk's to take away. A look and a digest compare, nothing
+    /// else. On the disk, may wait: not for the UI thread.
+    pub(crate) fn pending_of(root: &Path, digest: recto_core::removal::PlanDigest) -> Result<Option<Box<recto_core::removal::Recorded>>, Withheld> {
+        match pending(root)? {
+            Some(recorded) if recorded.plan().digest() != digest => Err(Withheld::Pending),
+            found => Ok(found),
         }
     }
 
@@ -87,7 +96,7 @@ mod mac {
 #[cfg(target_os = "macos")]
 pub use mac::state;
 #[cfg(target_os = "macos")]
-pub(crate) use mac::{at, pending_of};
+pub(crate) use mac::{at, pending, pending_of};
 
 /// Nothing writes a record on any other system, and nothing is withheld there.
 #[cfg(not(target_os = "macos"))]

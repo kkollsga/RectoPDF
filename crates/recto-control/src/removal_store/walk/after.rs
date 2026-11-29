@@ -9,8 +9,8 @@
 //! Find text and the session made clean, each written through the record store's hold. The tests fill both with fakes.
 //!
 //! **Past the barrier the walk only goes forward or stops where it is.** A stop never undoes anything: no purge is retried, no file put back, no hold let go. It
-//! hands everything it holds back as a [`Stuck`], for the process's life (part 7); resume, and the classify a resume needs, are part 5's. Nothing in production
-//! calls [`walk_on`] yet: there is no command, QA verb, word or event here, and a stop is a typed [`Failed`] whose words are part 7's.
+//! hands everything it holds back as a [`Stuck`], for the process's life (part 7); `resume.rs` walks on from one, or from the record in a new process. Nothing in
+//! production calls [`walk_on`] yet: there is no command, QA verb, word or event here, and a stop is a typed [`Failed`] whose words are part 7's.
 //!
 //! **What is let go, and when.** `ReleaseLeases` lets go of everything but the record store's hold ([`Quieting::into_history`]): the queues, the caches' exclusive
 //! lock and the leases. The hold stays until the record is gone (`RetireBarrier`), since its drop lets the store read the disk again and a store that read it while the
@@ -157,8 +157,22 @@ pub fn walk_on(
     session: &mut dyn InSession,
     watch: &mut dyn Watch,
 ) -> Result<Finished, Box<Stuck>> {
+    walk_resumed(begun, None, at, writers, install, session, watch)
+}
+
+/// [`walk_on`] for a [`Begun`] made from a record (a resume, `resume.rs`): `installed` is what the install did if it was done already (the target is the candidate),
+/// so `InstallTarget` doesn't put it there twice. A fresh walk passes `None`.
+pub fn walk_resumed(
+    begun: Begun,
+    installed: Option<Installed>,
+    at: &Where<'_>,
+    writers: &Writers<'_>,
+    install: &mut dyn Install,
+    session: &mut dyn InSession,
+    watch: &mut dyn Watch,
+) -> Result<Finished, Box<Stuck>> {
     let mut ctx = Ctx { at, writers, install, session };
-    let mut walk = Walk::new(begun);
+    let mut walk = Walk::new(begun, installed);
     loop {
         match walk.progress.next(&walk.plan).map(|step| step.effect()) {
             Some(Effect::RetireBarrier) => return walk.retire(&ctx, watch),
@@ -173,8 +187,10 @@ fn order() -> Failed {
 }
 
 impl Walk {
-    fn new(begun: Begun) -> Self {
-        Self {
+    fn new(begun: Begun, installed: Option<Installed>) -> Self {
+        // A resume whose record has `ReleaseLeases` acknowledged holds only the record store's hold from the start, as a walk that got there does.
+        let released = begun.progress.past(&begun.plan, Effect::ReleaseLeases);
+        let walk = Self {
             plan: begun.plan,
             progress: begun.progress,
             held: Some(begun.held),
@@ -183,8 +199,9 @@ impl Walk {
             facts: begun.facts,
             candidate: begun.candidate,
             folder: begun.folder,
-            installed: None,
-        }
+            installed,
+        };
+        if released { walk.release() } else { walk }
     }
 
     /// Hands everything back, at `at`: the one place a [`Stuck`] is made. Nothing is let go.
@@ -363,6 +380,10 @@ impl Walk {
 
     /// `InstallTarget`: the candidate goes in place through the port (D4/D5's), checked against the source and the candidate the record names.
     fn install_step(&mut self, install: &mut dyn Install) -> Result<Ack, Failed> {
+        // Only a resume sets it before this step: the target was seen to be the candidate already, and what is installed is not installed twice.
+        if self.installed.is_some() {
+            return Ok(Ack::Done);
+        }
         let installed = install
             .install(&self.folder, &self.candidate, &self.facts.target, self.facts.source)
             .map_err(Failed::Install)?;
@@ -463,4 +484,4 @@ fn settled(store: Store, result: Result<Purged, PurgeStop>) -> Result<Ack, Faile
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

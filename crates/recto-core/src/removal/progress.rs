@@ -205,4 +205,10 @@ impl Progress {
     pub fn acked(&self) -> u32 {
         self.acked
     }
+
+    /// Whether the step with `effect` is acknowledged: the one place a walk asks "is this step done" (a resume asks it of the record's progress). `false` for an
+    /// effect the plan doesn't have.
+    pub fn past(&self, plan: &Plan, effect: Effect) -> bool {
+        index_of(plan, effect) < self.acked
+    }
 }

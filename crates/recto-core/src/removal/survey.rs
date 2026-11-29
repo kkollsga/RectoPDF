@@ -149,6 +149,16 @@ pub struct Surveyed {
 }
 
 impl Surveyed {
+    /// A survey a record gives back (`Recorded::surveyed`): the history is whole, since a record is only made of a removal's whole one.
+    pub(super) const fn recorded(complete: StoreSet, artifacts: Vec<Artifact>, keys: Vec<ArtifactKey>) -> Self {
+        Self {
+            complete,
+            artifacts,
+            keys,
+            history: true,
+        }
+    }
+
     pub fn inventory(&self) -> Inventory<'_> {
         Inventory::with_history(self.complete, &self.artifacts, &self.keys, self.history)
     }

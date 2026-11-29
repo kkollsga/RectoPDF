@@ -362,7 +362,7 @@ fn quiesce_all(plan: &Plan, progress: &mut Progress, quieting: &mut Quieting, wr
 }
 
 /// The mounts as the walk reads them: the Mac's table, or a test's.
-fn mounts(_watch: &dyn Watch) -> Option<Mounted> {
+pub(super) fn mounts(_watch: &dyn Watch) -> Option<Mounted> {
     #[cfg(test)]
     if let Some(given) = _watch.mounts() {
         return given;
