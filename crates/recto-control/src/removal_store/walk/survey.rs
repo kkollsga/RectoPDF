@@ -125,9 +125,12 @@ pub enum PinsRefused {
     SameVolumeTwice,
 }
 
+/// What `barrier_pins` makes: the pins in plan order and the volume UUIDs they refer to by position.
+pub type BarrierPins = (Vec<Option<Pin>>, Vec<[u8; 16]>);
+
 /// One pin per artifact in plan order (`Some` exactly where `needs_pin`), and the UUIDs those pins' roots are, in `volumes`' order, only the used ones.
 /// This is the one place an identity becomes a `Pin`.
-pub fn barrier_pins(surveyed: &Surveyed, pins: &Pins, volumes: &[Volume]) -> Result<(Vec<Option<Pin>>, Vec<[u8; 16]>), PinsRefused> {
+pub fn barrier_pins(surveyed: &Surveyed, pins: &Pins, volumes: &[Volume]) -> Result<BarrierPins, PinsRefused> {
     let artifacts = surveyed.inventory().artifacts();
     // Each pin as (position in `volumes`, inode, kind), and which volumes are used.
     let mut found: Vec<Option<(usize, u64, PinKind)>> = Vec::with_capacity(artifacts.len());

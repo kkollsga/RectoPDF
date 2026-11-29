@@ -212,7 +212,7 @@ impl Run<'_> {
             };
             // Never opened, so pinned only if the listing says it is this user's.
             if owner == Owner::Target
-                && let Some(pins) = pins.as_deref_mut()
+                && let Some(pins) = pins
             {
                 pins.note_named(self.key(entry), entry.identity(), entry)?;
             }
