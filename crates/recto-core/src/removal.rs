@@ -21,7 +21,7 @@ mod survey;
 
 pub use barrier::{
     Actor, BarrierFacts, BarrierRefusal, Checkpoint, Decoded, Encoded, Layout, MAX_BARRIER_BYTES, Pin, PinKind, Recorded, decode_barrier,
-    decode_barrier_within, encode_barrier, encode_barrier_within,
+    decode_barrier_within, encode_barrier, encode_barrier_within, wanted,
 };
 pub use confirm::{Binding, CONFIRM_LIMITS, ConfirmLimits, ConfirmRefusal, Confirmations, Confirmed, PlanId, TargetKey, Version};
 pub use digest::PlanDigest;

@@ -430,3 +430,62 @@ fn a_record_at_the_design_limits_is_under_the_cap() {
     assert!(e.bytes.len() < MAX_BARRIER_BYTES / 2, "{} bytes", e.bytes.len());
     assert!(matches!(decode_barrier(&e.bytes), Decoded::Pending(_)));
 }
+
+/// Catches a resumed walk purging the wrong thing or nothing: for every step of a decoded record, `Recorded::wanted` is what `wanted` gives from the
+/// survey the record was made from, and for the target's own steps each entry is that artifact's key and its pin (so a key list read off by one,
+/// reversed or empty is seen).
+#[test]
+fn a_record_gives_back_what_each_step_acts_on() {
+    let r = rig();
+    let e = r.encode().unwrap();
+    let rec = pending(&e.bytes);
+    let mut with_artifacts = 0;
+    for step in r.plan.steps() {
+        let fresh = wanted(&r.plan, step, &|id| r.surveyed.key(id).map(|(_, k)| k), &r.facts.pins);
+        let resumed = rec.wanted(step);
+        assert!(fresh.is_some(), "{:?} has keys and pins in a fresh walk", step.effect());
+        assert_eq!(resumed, fresh, "{:?}", step.effect());
+        for (id, (key, pin)) in r.plan.artifacts(step).iter().zip(resumed.unwrap()) {
+            with_artifacts += 1;
+            assert_eq!(Some(key), r.surveyed.key(*id).map(|(_, k)| k));
+            assert_eq!(Some(pin), r.facts.pins[id.0 as usize - 1]);
+            assert_eq!(rec.key(*id), Some(key));
+        }
+    }
+    assert!(
+        with_artifacts >= 3,
+        "the target's journal, temp and session record are each acted on: {with_artifacts}"
+    );
+    assert_eq!(rec.key(ArtifactId(0)), None);
+    assert_eq!(rec.key(ArtifactId(99)), None);
+}
+
+/// Catches a purge cut short and said to be finished: a step whose artifact has no pin or no key has no list at all, and a step with nothing to act
+/// on has an empty one.
+#[test]
+fn a_step_with_an_artifact_that_has_no_pin_or_key_has_no_list() {
+    let r = rig_of(&[found(Store::Journal, "j1", Owner::Target), found(Store::Journal, "j2", Owner::Target)]);
+    let key_of = |id: ArtifactId| r.surveyed.key(id).map(|(_, k)| k);
+    let step = r
+        .plan
+        .steps()
+        .iter()
+        .find(|s| r.plan.artifacts(s).len() == 2)
+        .expect("two journals of the target are one step of two");
+    assert_eq!(wanted(&r.plan, step, &key_of, &r.facts.pins).map(|v| v.len()), Some(2));
+
+    let second = r.plan.artifacts(step)[1].0 as usize - 1;
+    let mut pins = r.facts.pins.clone();
+    pins[second] = None;
+    assert_eq!(wanted(&r.plan, step, &key_of, &pins), None, "the second has no pin");
+
+    let missing = r.plan.artifacts(step)[1];
+    assert_eq!(
+        wanted(&r.plan, step, &|id| (id != missing).then(|| key_of(id)).flatten(), &r.facts.pins),
+        None,
+        "the second has no key"
+    );
+
+    let empty = r.plan.steps().iter().find(|s| r.plan.artifacts(s).is_empty()).unwrap();
+    assert_eq!(wanted(&r.plan, empty, &key_of, &r.facts.pins), Some(vec![]));
+}
