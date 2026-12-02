@@ -221,6 +221,7 @@ def version_of(app):
 
 
 def main():
+    since = time.time()  # Before the first launch: a process that started earlier is not one of this check's own.
     os.makedirs(evidence, exist_ok=True)
     work = tempfile.mkdtemp(prefix="check-carry.")
     os.chmod(work, 0o700)
@@ -439,7 +440,7 @@ def main():
             check(*what)
     finally:
         primary = sys.exc_info()[1]
-        cleanup = clean_up(work, bundles, started_runs)
+        cleanup = clean_up(work, bundles, started_runs, since)
         if primary is not None:
             cleanup['primary_error'] = type(primary).__name__ + ': ' + str(primary)[:1024]
         try:
