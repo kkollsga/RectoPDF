@@ -126,7 +126,7 @@ fn a_forged_kept_file_is_not_believed() {
         .unwrap()
         .flatten()
         .map(|entry| entry.path())
-        .filter(|path| path.extension().is_some_and(|ext| ext == "json"))
+        .filter(|path| path.extension().is_some_and(|ext| ext == "sealed"))
         .collect();
     assert_eq!(kept.len(), 1, "{kept:?}");
     let key = CorpusKey::of_file(&file.0).unwrap();
@@ -178,7 +178,7 @@ fn kept_files(state: &State) -> usize {
         .map(|listing| {
             listing
                 .flatten()
-                .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "json"))
+                .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "sealed"))
                 .count()
         })
         .unwrap_or(0)
