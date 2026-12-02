@@ -556,6 +556,12 @@ pub enum Gone {
 
 /// Waits until one of these processes ends, one of these paths goes, or the time's up. Asleep in one `kevent` the whole time, with no wake-ups and no polling: a process by `NOTE_EXIT`, a path by `NOTE_DELETE`, `NOTE_RENAME` or `NOTE_REVOKE` on a descriptor opened only to watch it. Whatever's gone before it's watched counts at once. For a quiet run to end with what started it.
 pub fn wait_until_gone(pids: &[u32], paths: &[&Path], limit: Duration) -> Gone {
+    wait_until_gone_watching(pids, paths, limit, &|_| {})
+}
+
+/// [`wait_until_gone`], with `opened(at)` called for each path between its descriptor's opening and its watch being added: where a removal lands unseen by
+/// the watch, which a test makes happen there every time.
+fn wait_until_gone_watching(pids: &[u32], paths: &[&Path], limit: Duration, opened: &dyn Fn(usize)) -> Gone {
     let began = std::time::Instant::now();
     // SAFETY: no arguments, and the result is checked.
     let queue = unsafe { libc::kqueue() };
@@ -563,7 +569,7 @@ pub fn wait_until_gone(pids: &[u32], paths: &[&Path], limit: Duration) -> Gone {
         std::thread::sleep(limit);
         return Gone::TimeUp;
     }
-    let mut opened: Vec<RawFd> = Vec::new();
+    let mut descriptors: Vec<RawFd> = Vec::new();
     let gone = (|| {
         let add = |ident: usize, filter: i16, fflags: u32, udata: usize| {
             let event = libc::kevent {
@@ -591,8 +597,13 @@ pub fn wait_until_gone(pids: &[u32], paths: &[&Path], limit: Duration) -> Gone {
             if fd < 0 {
                 return Some(Gone::Path(at));
             }
-            opened.push(fd);
+            descriptors.push(fd);
+            opened(at);
             if !add(fd as usize, libc::EVFILT_VNODE, libc::NOTE_DELETE | libc::NOTE_RENAME | libc::NOTE_REVOKE, at) {
+                return Some(Gone::Path(at));
+            }
+            // A removal or a move between the opening and the watch came before the watch, which never hears of it: the path is looked at again now it's watched.
+            if !still_names(&name, fd) {
                 return Some(Gone::Path(at));
             }
         }
@@ -625,7 +636,7 @@ pub fn wait_until_gone(pids: &[u32], paths: &[&Path], limit: Duration) -> Gone {
             });
         }
     })();
-    for fd in opened {
+    for fd in descriptors {
         // SAFETY: each was opened above and is closed once.
         unsafe { libc::close(fd) };
     }
@@ -636,6 +647,18 @@ pub fn wait_until_gone(pids: &[u32], paths: &[&Path], limit: Duration) -> Gone {
         std::thread::sleep(limit.saturating_sub(began.elapsed()));
         Gone::TimeUp
     })
+}
+
+/// Whether `name` is still the file or folder `fd` was opened on: there, and the same one, not gone, moved away or put back as another.
+fn still_names(name: &CStr, fd: RawFd) -> bool {
+    // SAFETY: zeroed `stat`s are valid buffers for the calls to fill; the descriptor is open and the string ends where it should.
+    unsafe {
+        let mut by_descriptor: libc::stat = std::mem::zeroed();
+        let mut by_name: libc::stat = std::mem::zeroed();
+        libc::fstat(fd, &raw mut by_descriptor) == 0
+            && libc::stat(name.as_ptr(), &raw mut by_name) == 0
+            && (by_descriptor.st_dev, by_descriptor.st_ino) == (by_name.st_dev, by_name.st_ino)
+    }
 }
 
 /// Asks a process to end, or tells it to. Says whether it was there to be told.
@@ -1130,6 +1153,33 @@ mod tests {
         let began = std::time::Instant::now();
         assert_eq!(wait_until_gone(&[me], &[], Duration::from_millis(200)), Gone::TimeUp);
         assert!(began.elapsed() >= Duration::from_millis(200));
+    }
+
+    /// Failure: a path removed between its descriptor's opening and its watch being added is never seen to go, as the removal came before the watch, and the wait runs
+    /// to its limit (`a_removed_fixture_lease_ends_its_observer_then_restores`, a full check under load, 2026-12-02: `TimeUp` after 60 s). A quiet run whose state folder
+    /// or program went in that moment ran on to its time limit. Here the removal lands in that moment every time.
+    #[test]
+    fn a_path_removed_as_its_watch_is_added_still_ends_the_wait() {
+        let dir = temp("gone-between");
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("app");
+        std::fs::write(&file, "x").unwrap();
+        let me = std::process::id();
+        let remove = |_: usize| std::fs::remove_file(&file).unwrap();
+        assert_eq!(
+            wait_until_gone_watching(&[me], &[&file], Duration::from_secs(2), &remove),
+            Gone::Path(0),
+            "removed"
+        );
+        std::fs::write(&file, "x").unwrap();
+        let moved = dir.join("moved");
+        let rename = |_: usize| std::fs::rename(&file, &moved).unwrap();
+        assert_eq!(
+            wait_until_gone_watching(&[me], &[&file], Duration::from_secs(2), &rename),
+            Gone::Path(0),
+            "moved away"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Failure: the wait spins or misses a closed peer, so a dead client holds its slot until a deadline, or an idle server burns CPU.
