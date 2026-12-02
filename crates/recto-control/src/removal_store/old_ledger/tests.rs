@@ -175,7 +175,7 @@ fn a_load_withheld_by_an_unfinished_removal_deletes_nothing() {
 }
 
 /// Failure: the delete follows a link at `removal/` itself and unlinks `ledger.v1` and `ledger.gap` in whatever folder it leads to. With `removal` a link to an
-/// outside folder holding both names, the load leaves both there.
+/// outside folder holding both names, `remove` leaves both there.
 #[test]
 fn a_link_at_the_removal_folder_is_not_followed() {
     let dir = folder();
@@ -186,7 +186,8 @@ fn a_link_at_the_removal_folder_is_not_followed() {
         std::fs::write(outside.join(name), name).unwrap();
     }
     std::os::unix::fs::symlink(&outside, paths.root.join("removal")).unwrap();
-    RecordStore::open(&paths, Flavor::App).load();
+    // The gate withholds a load past a link at the name, so the delete is called itself, as a load whose gate had passed would.
+    super::remove(&paths.root);
     for name in ["ledger.v1", "ledger.gap"] {
         assert_eq!(std::fs::read(outside.join(name)).unwrap(), name.as_bytes(), "{name} outside is intact");
     }
