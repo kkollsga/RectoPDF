@@ -237,3 +237,47 @@ fn an_expired_keys_contents_go_at_the_daily_sweep() {
     );
     assert_eq!(left.len(), 1, "the new one is written: {left:?}");
 }
+
+/// Waits, up to 10 s, for `gone` to stop being in `root`.
+fn waited_for_removal(root: &Path, gone: &str) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while root.join(gone).exists() {
+        assert!(Instant::now() < deadline, "{gone} was still there");
+        std::thread::park_timeout(Duration::from_millis(1));
+    }
+}
+
+/// Failure (0.1.4 release): a person who never asks for contents again keeps the plain files of 0.1.3 readable for good, though the policy says they're encrypted, since they went only at a first job. Building the generator removes the plain file, with no job asked, and a sealed file beside it is untouched byte for byte. Seed: the construction doesn't start the cleanup.
+#[test]
+fn building_the_generator_removes_plain_contents_with_no_job_asked() {
+    let temp = recto_testpdf::TempDir::new_in(&std::env::temp_dir().canonicalize().unwrap(), "recto-s5-launch-");
+    let root = temp.join("contents.noindex");
+    recto_platform::local::ensure_private_dir(&temp).unwrap();
+    recto_platform::local::ensure_private_dir(&root).unwrap();
+    let stranger = FindKey::for_document(&FindKey::for_tests(1), [9; 16], &[9; 32]).unwrap();
+    let other = temp.join("other.pdf");
+    std::fs::write(&other, recto_testpdf::text_lines(&["Other"])).unwrap();
+    let other_key = CorpusKey::of_file(&other).unwrap();
+    generated::write(&root, &other, other_key, &stranger, &marked()).unwrap();
+    let sealed_name = names(&root).remove(0);
+    let sealed_bytes = std::fs::read(root.join(&sealed_name)).unwrap();
+    let plain = format!("{}.{}.json", "ab".repeat(8), other_key.hex());
+    std::fs::write(root.join(&plain), b"{}").unwrap();
+    let generator = Generator::with_runner(&root, Box::new(Makes));
+    waited_for_removal(&root, &plain);
+    settled(&generator);
+    assert_eq!(names(&root), vec![sealed_name.clone()]);
+    assert_eq!(std::fs::read(root.join(&sealed_name)).unwrap(), sealed_bytes, "the sealed file changed");
+}
+
+/// Failure: every ordinary start pays a thread for a cleanup with nothing to clean. With no plain file the generator starts no thread. Seed: the construction starts one always.
+#[test]
+fn building_the_generator_with_no_plain_contents_starts_no_thread() {
+    let temp = recto_testpdf::TempDir::new_in(&std::env::temp_dir().canonicalize().unwrap(), "recto-s5-nothread-");
+    let root = temp.join("contents.noindex");
+    recto_platform::local::ensure_private_dir(&temp).unwrap();
+    recto_platform::local::ensure_private_dir(&root).unwrap();
+    let generator = Generator::with_runner(&root, Box::new(Makes));
+    assert_eq!(generator.0.lock().threads_started, 0);
+    assert!(!generator.0.lock().working);
+}

@@ -144,6 +144,9 @@ struct Inner {
     swept_on: Option<u32>,
     /// Whether the plain files of earlier versions have been looked for this run ([`Shared::remove_plain_once`]).
     plain_checked: bool,
+    /// How many times a queue thread was started, for the test that an ordinary start starts none. Absent from a shipping build.
+    #[cfg(test)]
+    threads_started: usize,
 }
 
 struct Shared {
@@ -212,6 +215,16 @@ impl Generator {
             #[cfg(test)]
             between_end_and_write: OnceLock::new(),
         }))
+        .cleaning_if_needed()
+    }
+
+    /// **Only if there's something to do** (as the indexer's start is): when plain contents of an earlier version may be in the folder, and with the caches lease, the queue's thread starts for that cleanup alone and ends at once, so a person who never asks for contents again
+    /// doesn't keep them readable. An ordinary start has none. Built on the host's thread (the session's start, `SessionHost::with_generating`): one listing here, the unlinks on the queue's own thread.
+    fn cleaning_if_needed(self) -> Self {
+        if generated::plain_may_be_there(&self.0.root) && self.0.caches.have() {
+            self.start_working(&mut self.0.lock());
+        }
+        self
     }
 
     pub fn attach(&self, notify: Notifier) {
@@ -238,7 +251,13 @@ impl Generator {
             .stack_size(256 * 1024)
             .spawn(move || shared.work());
         match spawned {
-            Ok(_) => inner.working = true,
+            Ok(_) => {
+                inner.working = true;
+                #[cfg(test)]
+                {
+                    inner.threads_started += 1;
+                }
+            }
             Err(_) => inner.waiting.clear(),
         }
     }
@@ -403,6 +422,8 @@ impl Shared {
 
     fn work(self: Arc<Self>) {
         let _if_it_dies = IfItDies(&self);
+        // A start for the cleanup alone has no job: the plain files go here, and the loop ends at the empty queue.
+        self.remove_plain_once();
         loop {
             let (job, stop) = {
                 let mut inner = self.lock();
@@ -486,7 +507,7 @@ impl Shared {
         doc_key.source().lasts() && generated::write(&self.root, &job.path, job.key, &doc_key, made).is_ok()
     }
 
-    /// The plain contents files an earlier version left, removed once a run at the generator's first job of any kind: a listing and unlinks, no key and so no Keychain, on the queue's own thread, never the window's or the session's. Sealed files are untouched.
+    /// The plain contents files an earlier version left, removed once a run, at the queue thread's start (at the generator's construction when they may be there, else at its first job): a listing and unlinks, no key and so no Keychain, on the queue's own thread, never the window's or the session's. Sealed files are untouched.
     fn remove_plain_once(&self) {
         if !std::mem::replace(&mut self.lock().plain_checked, true) {
             generated::remove_unheld(&self.root, |_| None);
