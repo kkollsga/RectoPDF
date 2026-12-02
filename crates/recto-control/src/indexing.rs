@@ -185,6 +185,33 @@ impl Indexer {
         DocKeyUse::of_document(session, found.map(|(key, _)| key))
     }
 
+    /// **A document's key for a writer of a speed copy** (generated contents; S5a): the one there is, said used again when it's over a month old, or a new one made. **May wait for the session's key, so never on the window's thread or the session's.** `None` when there's no key, the file can't be looked at, or the key file can't be written. The use is counted, as [`Self::document_key`]'s is. This and the build's are the two places a key is made.
+    pub fn key_for_writing(&self, path: &Path) -> Option<KeyUse<'_>> {
+        let session = self.find_key()?;
+        let keys = &self.0.doc_keys;
+        let today = crate::doc_keys::today();
+        if let Some((key, made)) = keys.key_and_age_of(&session, path) {
+            if crate::doc_keys::DocKeys::is_old(made, today)
+                && let Some(doc) = crate::doc_keys::doc_of(path)
+            {
+                keys.use_again_if_old(&session, &doc, today);
+            }
+            return Some(session.with_key(key));
+        }
+        let key = keys.make_key_of(&session, path)?;
+        Some(session.with_key(key))
+    }
+
+    /// **What a sweep of speed copies asks, after the keys past their time are expired** (the indexer's own sweep does the same first, [`Shared::work`]): [`KeyHolder::holds`] says whether a document's key is held. `None` when there is no key to ask with. Like the corpus sweep, a run whose key doesn't last says nothing of the lasting keys' documents, so what they sealed stays.
+    pub fn holder_after_expiry(&self) -> Option<KeyHolder<'_>> {
+        let session = self.find_key()?;
+        let _ = self.0.doc_keys.expire(&session, crate::doc_keys::today());
+        Some(KeyHolder {
+            keys: &self.0.doc_keys,
+            session,
+        })
+    }
+
     /// **The key if it's in hand, never waiting for it:** for Find, which a person's search must never wait on the key for (the second review's item 5, 2026-11-15). Taking it checks this copy's whole bundle against its signature before the Keychain is asked: by `what_the_release_check_costs`, 578–652 ms in five runs on a 143 MB build of the app (2026-11-15, warm cache, the machine under load), as the review measured 0.62–0.71 s on the 141 MB release. The first ask while it isn't in hand starts its taking on its own thread and goes on without it, so that search reads its pages live and touches no corpus, and a later one has the key. Starts nothing on the UI thread.
     pub fn find_key_in_hand(&self) -> Option<KeyUse<'_>> {
         self.0.begin_use()?;
@@ -370,7 +397,7 @@ impl Shared {
                         self.doc_keys.holds(wrap, recto_index::doc_keys::KeyId(*id)).unwrap_or(true)
                     });
                 }
-                // The document's key is made here and nowhere else: a failure to make it is the same code as no key, which the failure pause already holds back.
+                // The document's key is made here, and by a writer of a speed copy through `key_for_writing`, and nowhere else: a failure to make it is the same code as no key, which the failure pause already holds back.
                 let Some(doc_key) = self.doc_keys.make_key_of(wrap, &job.path) else {
                     return json!({ "state": "failed", "code": "no_find_key" });
                 };
@@ -533,6 +560,22 @@ impl Indexing for Indexer {
         if inner.sweep_due && !inner.stopped && !inner.on_hold && self.0.caches.have() {
             self.start_working(&mut inner);
         }
+    }
+}
+
+/// The session's key, in use, and the table of documents' keys: what [`Indexer::holder_after_expiry`] gives a sweep.
+pub struct KeyHolder<'a> {
+    keys: &'a crate::doc_keys::DocKeys,
+    session: KeyUse<'a>,
+}
+
+impl KeyHolder<'_> {
+    /// Whether a key of this id is held: `None` when that can't be said (a run whose key doesn't last, or a key file that couldn't be looked at), and a sweep keeps what it can't say.
+    pub fn holds(&self, id: &[u8; 16]) -> Option<bool> {
+        if !self.session.source().lasts() {
+            return None;
+        }
+        self.keys.holds(&self.session, recto_index::doc_keys::KeyId(*id))
     }
 }
 

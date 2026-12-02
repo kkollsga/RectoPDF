@@ -343,3 +343,27 @@ fn an_old_key_a_search_reads_is_said_used_again_by_the_indexer() {
         "the indexer never said the key used again"
     );
 }
+
+/// Failure (S5a review, F8): a writer of a speed copy that finds a key over a month old leaves it to expire 90 days after it was made, though it is in use; or one found past its time is kept, so contents are sealed under a key a sweep takes a moment later. It says the old one used (the same id, today) and makes a new id over an expired one.
+#[test]
+fn a_writer_renews_an_old_key_and_replaces_an_expired_one() {
+    let world = World::new();
+    let indexer = world.indexer();
+    let today = crate::doc_keys::today();
+    let (old, _) = world.file("one", "a.pdf", "a document written every month");
+    let old_id = *key_made_days_ago(&world, &old, 40).document().unwrap();
+    let used = indexer.key_for_writing(&old).expect("a key for writing");
+    assert_eq!(used.document(), Some(&old_id), "an old key is the same key");
+    drop(used);
+    let wrap = indexer.find_key().unwrap();
+    assert_eq!(
+        DocKeys::beside(&world.root).key_and_age_of(&wrap, &old).map(|(_, made)| made),
+        Some(today),
+        "said used again"
+    );
+    let (gone, _) = world.file("two", "b.pdf", "a document last written long ago");
+    let gone_id = *key_made_days_ago(&world, &gone, 100).document().unwrap();
+    let made = indexer.key_for_writing(&gone).expect("a key for writing");
+    assert_ne!(made.document(), Some(&gone_id), "a key past its time was kept");
+    assert_eq!(DocKeys::beside(&world.root).key_and_age_of(&wrap, &gone).map(|(_, made)| made), Some(today));
+}

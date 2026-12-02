@@ -164,6 +164,10 @@ impl Cmd for Contents {
     const PROTECTED_OK: bool = false;
     const ABOUT: super::About = super::About::Its;
     const WAITS: bool = false;
+    /// The generated ones are read through the document's key, which may wait for the session's (the Keychain's): not on the window's session thread.
+    fn waits_as_asked(&self) -> bool {
+        self.generated
+    }
     fn starts_from(&self) -> super::FromPlace {
         super::FromPlace::No
     }

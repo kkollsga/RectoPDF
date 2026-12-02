@@ -20,6 +20,21 @@ fn wait_for(what: impl Fn() -> bool, saw: impl Fn() -> String) {
     }
 }
 
+/// An indexer that builds nothing, for its keys.
+struct NeverBuilds;
+
+impl crate::indexing::Runner for NeverBuilds {
+    fn run(
+        &self,
+        _job: &crate::indexing::IndexJob,
+        _root: &Path,
+        _key: &recto_platform::find_key::FindKey,
+        _started: &mut dyn FnMut(Box<dyn std::any::Any + Send>),
+    ) -> Value {
+        Value::Null
+    }
+}
+
 /// Counts how many contents jobs it was given, and makes nothing.
 struct Counts(Arc<AtomicU32>);
 
@@ -146,12 +161,21 @@ fn a_contents_job_between_its_end_and_its_write_keeps_the_hold() {
     let (pdf, folder) = (temp.0.clone(), temp.folder().join("generated"));
     let job_key = CorpusKey::of_file(&pdf).unwrap();
     let generator = Generator::with_runner(&folder, Box::new(MakesContents));
+    let corpus = temp.folder().join("corpus.noindex");
+    recto_platform::local::ensure_private_dir(&corpus).unwrap();
+    generator.set_keys(Indexer::with_limits(
+        &corpus,
+        Box::new(NeverBuilds),
+        recto_index::corpus::BuildLimits::default(),
+        crate::find_keys::Plan::StateFile(temp.folder().join("find.key")),
+        CachesLease::assumed_for_tests(),
+    ));
     let gate = Arc::new(Gate::default());
     let parked = Arc::clone(&gate);
     generator.between_end_and_write(move || parked.wait());
     generator.want(&pdf, job_key, 1);
     wait_for(|| gate.entered.load(Ordering::SeqCst), || "the job never reached its write".into());
-    assert!(generated::read(&folder, &pdf, job_key).is_none(), "written already, so this proves nothing");
+    assert!(generator.read_kept(&pdf, job_key).is_none(), "written already, so this proves nothing");
 
     assert_eq!(
         generator.hold_for_removal(Instant::now()).unwrap_err(),
@@ -160,7 +184,7 @@ fn a_contents_job_between_its_end_and_its_write_keeps_the_hold() {
     gate.let_through();
     let hold = generator.hold_for_removal(must_succeed()).expect("quiet once the job has written");
     assert!(
-        generated::read(&folder, &pdf, job_key).is_some(),
+        generator.read_kept(&pdf, job_key).is_some(),
         "the hold returned before the contents were on disk"
     );
     drop(hold);

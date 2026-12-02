@@ -3,7 +3,7 @@
 //! The helper `recto-headings` makes them and says them as one line in [`Generated::encode`]'s form. The session reads that line with [`Generated::decode`], the same reader as for the file kept on disk, so there's one parser to fuzz, and it treats both as hostile: what's in them came from a PDF, and the file sits in a folder something else may have touched.
 //!
 //! ```text
-//! <root>/<path hash>.<key>.json   One document's, written once, small and capped
+//! <root>/<path hash>.<key>.<owner>.sealed   One document's, written once, small and capped, sealed under that document's own key ([`crate::doc_seal`]); the owner is the key's id, in the clear, so a sweep lists and never reads. Older versions kept `<path hash>.<key>.json` in plain: they are never read, only removed.
 //! ```
 //!
 //! **Keyed to what the file is,** by [`CorpusKey`], the same identity a search corpus has, so a replaced file never gets its old headings. The path's hash in the name is only so that a new version's write takes the old version's headings away. Nothing else in the name or the file says which file it was.
@@ -13,7 +13,9 @@
 pub mod visible;
 
 use crate::corpus::{Cleared, CorpusKey};
+use crate::doc_seal;
 use recto_core::{NONE, Toc, TocLine, clean_line};
+use recto_platform::find_key::FindKey;
 use recto_platform::local;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -21,6 +23,7 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
+use zeroize::Zeroizing;
 
 /// What the file says it is.
 pub const FORMAT: &str = "recto-generated-contents";
@@ -203,36 +206,80 @@ fn path_tag(path: &Path) -> String {
     digest[..8].iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
-fn file_name(path: &Path, key: CorpusKey) -> String {
-    format!("{}.{}.json", path_tag(path), key.hex())
+/// What a kept file's name says. The old plain `<tag>.<key>.json` has no owner; the sealed `<tag>.<key>.<owner>.sealed` has the document's key id, in the clear, so a sweep lists and never reads.
+struct Named<'a> {
+    tag: &'a str,
+    key: CorpusKey,
+    owner: Option<[u8; 16]>,
 }
 
-/// Whether a name in the folder is one of ours, so nothing else is ever removed.
+fn hex_of(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+fn owner_from_hex(text: &str) -> Option<[u8; 16]> {
+    if text.len() != 32 || !text.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return None;
+    }
+    let mut owner = [0u8; 16];
+    for (at, byte) in owner.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&text[at * 2..at * 2 + 2], 16).ok()?;
+    }
+    Some(owner)
+}
+
+/// A name in the folder, if it's one of ours: either shape.
+fn parse_name(name: &str) -> Option<Named<'_>> {
+    let (stem, sealed) = match (name.strip_suffix(".json"), name.strip_suffix(".sealed")) {
+        (Some(stem), _) => (stem, false),
+        (_, Some(stem)) => (stem, true),
+        _ => return None,
+    };
+    let mut parts = stem.split('.');
+    let tag = parts.next()?;
+    let key = CorpusKey::from_hex(parts.next()?)?;
+    let owner = if sealed { Some(owner_from_hex(parts.next()?)?) } else { None };
+    if parts.next().is_some() || tag.len() != 16 || !tag.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return None;
+    }
+    Some(Named { tag, key, owner })
+}
+
+fn sealed_name(path: &Path, key: CorpusKey, owner: &[u8; 16]) -> String {
+    format!("{}.{}.{}.sealed", path_tag(path), key.hex(), hex_of(owner))
+}
+
+/// Whether a name in the folder is one of ours, so nothing else is ever removed. Both the old plain names (which are only ever removed) and the sealed ones.
 fn is_ours(name: &str) -> bool {
-    let Some(stem) = name.strip_suffix(".json") else { return false };
-    let Some((tag, key)) = stem.split_once('.') else { return false };
-    tag.len() == 16 && tag.bytes().all(|byte| byte.is_ascii_hexdigit()) && CorpusKey::from_hex(key).is_some()
+    parse_name(name).is_some()
 }
 
-/// The kept contents for this version of this file, if they're there and hold up. One that doesn't is removed, which only costs making it again.
+/// The kept contents for this version of this file, if they're there and hold up under this document's key. One that doesn't is removed, which only costs making it again. Only sealed names are read: an old plain one is never believed.
 ///
-/// **An accepted deleter, not counted by a removal's quiescence** (`docs/design/removal.md` §10, "Step 4b-2b as built"). It only unlinks a file of its own name that failed to read or
+/// **An accepted deleter, not counted by a removal's quiescence** (`docs/design/removal.md` §10, "Step 4b-2b as built"). It only unlinks a file of its own name that failed to read, open or
 /// decode, in a folder it checked private, and never writes. The purge counts a name already gone as `already_gone` (held by
 /// `a_contents_name_gone_by_pass_two_is_already_gone_and_the_step_is_ok`), and the last listing only gets easier. Counting it would put an `Indexing` and a `CacheUse` into
 /// `Generating::find`'s callers for no change in what the purge can see. In another process, the caches lease already excludes it.
-pub fn read(root: &Path, path: &Path, key: CorpusKey) -> Option<Generated> {
+pub fn read(root: &Path, path: &Path, key: CorpusKey, doc: &FindKey) -> Option<Generated> {
+    let owner = doc.document()?;
     if local::check_private_dir(root).is_err() {
         return None;
     }
-    let file = root.join(file_name(path, key));
-    match local::read_private_file(&file, MAX_FILE_BYTES) {
-        Ok(Some(bytes)) => match Generated::decode(&bytes, key) {
-            Ok(generated) => Some(generated),
-            Err(_) => {
-                let _ = fs::remove_file(&file);
-                None
+    let file = root.join(sealed_name(path, key, owner));
+    match local::read_private_file(&file, MAX_FILE_BYTES + doc_seal::OVERHEAD as u64) {
+        Ok(Some(bytes)) => {
+            let mut blob = Zeroizing::new(bytes);
+            let plain = doc_seal::open(doc, doc_seal::Purpose::Contents, key.as_bytes(), &mut blob)
+                .ok()
+                .map(|range| &blob[range]);
+            match plain.map(|plain| Generated::decode(plain, key)) {
+                Some(Ok(generated)) => Some(generated),
+                _ => {
+                    let _ = fs::remove_file(&file);
+                    None
+                }
             }
-        },
+        }
         Ok(None) => None,
         Err(_) => {
             let _ = fs::remove_file(&file);
@@ -241,22 +288,28 @@ pub fn read(root: &Path, path: &Path, key: CorpusKey) -> Option<Generated> {
     }
 }
 
-/// Keeps a document's contents, in one step, and takes away any kept for an older version of the same file. Then the folder's held to its limits.
-pub fn write(root: &Path, path: &Path, key: CorpusKey, generated: &Generated) -> io::Result<()> {
+/// Keeps a document's contents sealed under its key, in one step, and takes away any kept for an older version of the same file, old names and new. Then the folder's held to its limits.
+///
+/// # Errors
+///
+/// When the line is over [`MAX_FILE_BYTES`], the key has no document, or the file can't be written.
+pub fn write(root: &Path, path: &Path, key: CorpusKey, doc: &FindKey, generated: &Generated) -> io::Result<()> {
     local::ensure_private_dir(root)?;
     let _ = local::exclude_from_backups(root);
-    let line = generated.encode(key);
+    let line = Zeroizing::new(generated.encode(key).into_bytes());
     if line.len() as u64 > MAX_FILE_BYTES {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "larger than it may be"));
     }
-    let name = file_name(path, key);
-    local::write_private_file(&root.join(&name), line.as_bytes())?;
+    let owner = doc.document().ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "no document's key"))?;
+    let name = sealed_name(path, key, owner);
+    let blob = doc_seal::seal(doc, doc_seal::Purpose::Contents, key.as_bytes(), &line)?;
+    local::write_private_file(&root.join(&name), &blob)?;
     let tag = path_tag(path);
     for entry in fs::read_dir(root)?.flatten() {
         let Some(other) = entry.file_name().to_str().map(str::to_string) else {
             continue;
         };
-        if other != name && is_ours(&other) && other.starts_with(&format!("{tag}.")) {
+        if other != name && parse_name(&other).is_some_and(|named| named.tag == tag) {
             let _ = fs::remove_file(entry.path());
         }
     }
@@ -264,14 +317,34 @@ pub fn write(root: &Path, path: &Path, key: CorpusKey, generated: &Generated) ->
     Ok(())
 }
 
+/// One listing, no reads: every plain `.json` of ours, and every `.sealed` whose owner `holds` says isn't held (`Some(false)`). `None` keeps it. Says how many went.
+pub fn remove_unheld(root: &Path, holds: impl Fn(&[u8; 16]) -> Option<bool>) -> u32 {
+    let Ok(listing) = fs::read_dir(root) else { return 0 };
+    let mut removed = 0;
+    // A folder past any sane count is looked at no further, as `evict` does: the rest goes at a later sweep.
+    for entry in listing.flatten().take(MAX_FILES * 8) {
+        let Some(name) = entry.file_name().to_str().map(str::to_string) else {
+            continue;
+        };
+        let Some(named) = parse_name(&name) else { continue };
+        let go = match named.owner {
+            None => true,
+            Some(owner) => holds(&owner) == Some(false),
+        };
+        if go && fs::remove_file(entry.path()).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
+}
+
 /// Takes away everything kept for a file, every version that's still there, and says how many went and how many couldn't be removed, whose headings are still on disk.
 ///
 /// Kept under this path's tag, or under any `keys` (the versions the file is known to have had, as the search index finds them), whatever tag: contents kept while the file was somewhere else are still its own. Decided by the name alone, no file is opened.
 pub fn clear(root: &Path, path: &Path, keys: &[CorpusKey]) -> Cleared {
     let tag = format!("{}.", path_tag(path));
-    let suffixes: Vec<String> = keys.iter().map(|key| format!(".{}.json", key.hex())).collect();
     remove_ours(root, |name| {
-        name.starts_with(&tag) || suffixes.iter().any(|suffix| name.ends_with(suffix.as_str()))
+        name.starts_with(&tag) || parse_name(name).is_some_and(|named| keys.contains(&named.key))
     })
 }
 
@@ -346,6 +419,11 @@ mod tests {
 
     fn key(byte: u8) -> CorpusKey {
         CorpusKey::from_hex(&format!("{byte:02x}").repeat(32)).unwrap()
+    }
+
+    /// A document's key, of id `[7; 16]`.
+    fn doc() -> FindKey {
+        FindKey::for_document(&FindKey::for_tests(1), [7; 16], &[9; 32]).unwrap()
     }
 
     fn sample() -> Generated {
@@ -455,15 +533,15 @@ mod tests {
         let root = temp.join("contents.noindex");
         let pdf = temp.join("a.pdf");
         fs::write(&pdf, b"%PDF-1.7").unwrap();
-        write(&root, &pdf, key(1), &sample()).unwrap();
-        assert_eq!(read(&root, &pdf, key(1)), Some(sample()));
-        write(&root, &pdf, key(2), &sample()).unwrap();
-        assert_eq!(read(&root, &pdf, key(1)), None, "the old version's headings went");
-        assert_eq!(read(&root, &pdf, key(2)), Some(sample()));
+        write(&root, &pdf, key(1), &doc(), &sample()).unwrap();
+        assert_eq!(read(&root, &pdf, key(1), &doc()), Some(sample()));
+        write(&root, &pdf, key(2), &doc(), &sample()).unwrap();
+        assert_eq!(read(&root, &pdf, key(1), &doc()), None, "the old version's headings went");
+        assert_eq!(read(&root, &pdf, key(2), &doc()), Some(sample()));
         // Forged in place: thrown away, and not believed.
-        let name = root.join(file_name(&pdf, key(2)));
+        let name = root.join(sealed_name(&pdf, key(2), &[7; 16]));
         local::write_private_file(&name, b"{\"format\":\"recto-generated-contents\"}").unwrap();
-        assert_eq!(read(&root, &pdf, key(2)), None);
+        assert_eq!(read(&root, &pdf, key(2), &doc()), None);
         assert!(!name.exists());
         // Something of someone else's is never looked at. The folder's filled past its count by placing files as `write` names them, oldest first, so the
         // one `write` after that holds it to its limit: a `write` for each cost 517 listings of a growing folder (3.7 s on CI).
@@ -471,14 +549,14 @@ mod tests {
         let line = sample().encode(key(3));
         let placed: Vec<PathBuf> = (0..(MAX_FILES + 5))
             .map(|n| {
-                let placed = root.join(file_name(&temp.join(format!("{n}.pdf")), key((n % 250) as u8)));
+                let placed = root.join(sealed_name(&temp.join(format!("{n}.pdf")), key((n % 250) as u8), &[7; 16]));
                 fs::write(&placed, line.as_bytes()).unwrap();
                 placed
             })
             .collect();
         let newest = temp.join("newest.pdf");
         fs::write(&newest, b"%PDF").unwrap();
-        write(&root, &newest, key(4), &sample()).unwrap();
+        write(&root, &newest, key(4), &doc(), &sample()).unwrap();
         let ours = fs::read_dir(&root)
             .unwrap()
             .flatten()
@@ -486,7 +564,7 @@ mod tests {
             .count();
         assert!(ours <= MAX_FILES, "{ours} kept");
         assert!(!placed[0].exists(), "the oldest goes first");
-        assert_eq!(read(&root, &newest, key(4)), Some(sample()), "and never the one just written");
+        assert_eq!(read(&root, &newest, key(4), &doc()), Some(sample()), "and never the one just written");
         assert!(root.join("notes.txt").exists());
         let _ = fs::remove_dir_all(&temp);
     }
@@ -500,16 +578,16 @@ mod tests {
         local::ensure_private_dir(&temp).unwrap();
         fs::write(&one, b"%PDF").unwrap();
         fs::write(&two, b"%PDF").unwrap();
-        write(&root, &one, key(1), &sample()).unwrap();
-        write(&root, &two, key(2), &sample()).unwrap();
+        write(&root, &one, key(1), &doc(), &sample()).unwrap();
+        write(&root, &two, key(2), &doc(), &sample()).unwrap();
         fs::write(root.join("notes.txt"), b"not ours").unwrap();
         assert_eq!(clear(&root, &one, &[]).cleared, 1);
-        assert!(read(&root, &one, key(1)).is_none());
-        assert!(read(&root, &two, key(2)).is_some(), "another file's stay");
+        assert!(read(&root, &one, key(1), &doc()).is_none());
+        assert!(read(&root, &two, key(2), &doc()).is_some(), "another file's stay");
         assert_eq!(clear(&root, &one, &[]), Cleared::default(), "nothing left to take");
         let all = clear_all(&root);
         assert_eq!((all.cleared, all.failed), (1, 0));
-        assert!(read(&root, &two, key(2)).is_none());
+        assert!(read(&root, &two, key(2), &doc()).is_none());
         assert!(root.join("notes.txt").exists(), "only ours are removed");
         assert_eq!(clear_all(&temp.join("never made")), Cleared::default());
         let _ = fs::remove_dir_all(&temp);
@@ -525,14 +603,62 @@ mod tests {
             local::ensure_private_dir(&temp).unwrap();
             fs::write(path, b"%PDF").unwrap();
         }
-        write(&root, &old, key(1), &sample()).unwrap();
-        write(&root, &now, key(3), &sample()).unwrap();
-        write(&root, &other, key(9), &sample()).unwrap();
+        write(&root, &old, key(1), &doc(), &sample()).unwrap();
+        write(&root, &now, key(3), &doc(), &sample()).unwrap();
+        write(&root, &other, key(9), &doc(), &sample()).unwrap();
         let report = clear(&root, &now, &[key(1), key(3)]);
         assert_eq!((report.cleared, report.failed), (2, 0), "key 1 under the old path, key 3 under this one");
-        assert!(read(&root, &old, key(1)).is_none(), "the older path's contents for a known key are gone");
-        assert!(read(&root, &now, key(3)).is_none());
-        assert!(read(&root, &other, key(9)).is_some(), "another document's stay");
+        assert!(
+            read(&root, &old, key(1), &doc()).is_none(),
+            "the older path's contents for a known key are gone"
+        );
+        assert!(read(&root, &now, key(3), &doc()).is_none());
+        assert!(read(&root, &other, key(9), &doc()).is_some(), "another document's stay");
         let _ = fs::remove_dir_all(&temp);
+    }
+
+    /// Failure: a kept file copied to another version's name (another corpus key) is believed there, so one version of a file shows another's headings. Seed: `bind` empty.
+    #[test]
+    fn contents_copied_to_another_versions_name_dont_open() {
+        let temp = recto_testpdf::TempDir::new("recto-generated-bind-");
+        let root = temp.join("contents.noindex");
+        let pdf = temp.join("a.pdf");
+        fs::write(&pdf, b"%PDF").unwrap();
+        write(&root, &pdf, key(1), &doc(), &sample()).unwrap();
+        let (from, to) = (root.join(sealed_name(&pdf, key(1), &[7; 16])), root.join(sealed_name(&pdf, key(2), &[7; 16])));
+        assert!(!fs::read(&from).unwrap().windows(12).any(|w| w == b"Introduction"), "kept sealed");
+        // The seal alone refuses it: `decode` also checks the corpus key, so the seal's own bind is asked directly.
+        let mut moved = fs::read(&from).unwrap();
+        assert!(doc_seal::open(&doc(), doc_seal::Purpose::Contents, key(2).as_bytes(), &mut moved.clone()).is_err());
+        assert!(
+            doc_seal::open(&doc(), doc_seal::Purpose::Contents, key(1).as_bytes(), &mut moved).is_ok(),
+            "bound to its own corpus key"
+        );
+        fs::rename(&from, &to).unwrap();
+        assert_eq!(read(&root, &pdf, key(2), &doc()), None);
+        assert!(!to.exists(), "and the copy that doesn't open is removed");
+    }
+
+    /// Failure: the sweep keeps a plain file of an earlier version, removes a document's contents whose key is held or unknown, or takes something that isn't ours. (That it only lists and never reads can't be seen from here: the files hold one byte, so a reader would find nothing to refuse.) Seed: `holds` not asked.
+    #[test]
+    fn remove_unheld_takes_plain_and_unheld_and_keeps_the_rest() {
+        let temp = recto_testpdf::TempDir::new("recto-generated-unheld-");
+        let root = temp.join("contents.noindex");
+        local::ensure_private_dir(&temp).unwrap();
+        local::ensure_private_dir(&root).unwrap();
+        let name = |n: u8, owner: u8| root.join(sealed_name(&temp.join(format!("{n}.pdf")), key(n), &[owner; 16]));
+        let plain = root.join(format!("{}.{}.json", path_tag(&temp.join("p.pdf")), key(5).hex()));
+        for file in [&plain, &name(1, 1), &name(2, 2), &name(3, 3)] {
+            fs::write(file, b"x").unwrap();
+        }
+        fs::write(root.join("notes.txt"), b"not ours").unwrap();
+        let holds = |id: &[u8; 16]| match id[0] {
+            1 => Some(true),
+            2 => Some(false),
+            _ => None,
+        };
+        assert_eq!(remove_unheld(&root, holds), 2);
+        assert!(!plain.exists() && !name(2, 2).exists());
+        assert!(name(1, 1).exists() && name(3, 3).exists() && root.join("notes.txt").exists());
     }
 }

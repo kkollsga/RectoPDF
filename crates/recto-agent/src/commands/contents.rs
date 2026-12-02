@@ -405,6 +405,15 @@ mod tests {
         assert_eq!(refused.code, "permission_denied");
     }
 
+    /// Failure (S5a review, F3): `contents --generated` reads the kept contents through the document's key, which may wait for the Keychain, on the window's session thread; or the plain `contents` is moved off it for nothing. Only the generated one says it waits.
+    #[test]
+    fn only_the_generated_contents_say_they_wait() {
+        let generated = crate::parse(r#"{"cmd":"contents","generated":true}"#).expect("generated contents");
+        let own = crate::parse(r#"{"cmd":"contents"}"#).expect("the file's own");
+        assert!(generated.waits(), "reads through a key that may wait");
+        assert!(!own.waits(), "the file's own contents read nothing that waits");
+    }
+
     /// Failure (R2.3, C5f): with nothing to make generated contents (a session in one process), `contents show generated` changes what's shown and leaves
     /// the note waiting for them for good; or `own` and `stop` need a helper to go back to the file's own; or a word other than own or generated is taken.
     #[test]
@@ -444,6 +453,9 @@ mod tests {
             crate::generated::GenState::Idle
         }
         fn held(&self, _: recto_index::corpus::CorpusKey) -> Option<std::sync::Arc<recto_index::generated::Generated>> {
+            None
+        }
+        fn read_kept(&self, _: &Path, _: recto_index::corpus::CorpusKey) -> Option<recto_index::generated::Generated> {
             None
         }
         fn cancel(&self, _: Option<recto_index::corpus::CorpusKey>) {}

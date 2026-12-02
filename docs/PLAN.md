@@ -233,6 +233,7 @@ Open follow-ups recorded today (not done):
   - Simple removal S4 (2026-11-29, from S3's review): `DocKeys` holds its `Mutex` through the file lock's wait and two full syncs; wait for the file lock without holding the mutex, before any read could sit on a path a person waits on. Done (S4a).
   - Simple removal S4a: the seal header names its document, `FindKey` may be one document's, `DocKeys` writes outside its mutex (`build/simple-removal-4a`)
   - Simple removal S4b: the page text under each document's key, and the sweep of what no key holds (`build/simple-removal-4b`)
+  - Simple removal S5a: generated contents under each document's key (`build/simple-removal-5a`)
   - 2026-11-29, from S4b's review (before S9 wires the forget): **two documents under one key.** A file moved A to `archive/` and a new file C made at A's old path and searched first re-point A's entry to C (`Table::make` finds by path), so a later forget of A misses A's old corpus. Settle it before the forget is wired.
   - 2026-11-29, from S4b's review (round 2, F2): a forget after a refusal also takes a re-pointed key (`Table::forget` removes by path and by file, so it can take another document's entry that was re-pointed to the same file). Settle it with "two documents under one key", before S9.
   - 2026-11-29, from S4b's review (round 2): checked, a refused file is NOT asked for again each session: the marker has no seal header, so the sweep leaves it (`a_refusal_marker_survives_the_sweep`). Nothing to do.
