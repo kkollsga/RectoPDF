@@ -517,16 +517,29 @@ mod tests {
     use super::*;
     use recto_testpdf::{Object, Page, TempPdf, first_extra_object, pages, pages_with, text_lines};
 
+    /// [`page_effects`] with the clock taken out of the look: the same walk, with the production deadlines (1 s a look, 500 ms for the drawing) lifted. Failure it
+    /// avoids: a test of what a built page uses fails on a starved machine, where the look ends at its deadline with `None` and the `unwrap` panics (2026-12-02: three
+    /// tests took 6.5 to 8.8 s each at load 10). A test of a bound being reached builds its own [`Bounds`].
+    fn effects_without_a_clock(path: &Path, page: u32) -> Option<PageEffects> {
+        let unhurried = Duration::from_secs(3600);
+        let bounds = Bounds {
+            drawing_bytes: MAX_DRAWING_BYTES,
+            drawing_time: unhurried,
+            look_time: unhurried,
+        };
+        effects_within(&open_reader(path).ok()?, page, bounds)
+    }
+
     fn effects(resources: &str, objects: Vec<Object>) -> PageEffects {
         let file = TempPdf::new("doc.pdf", &pages_with(&[Page::new(text_lines(&["Words"]))], resources, objects));
-        page_effects(&file.0, 0).unwrap()
+        effects_without_a_clock(&file.0, 0).unwrap()
     }
 
     /// Failure: a plain page reads as using effects, so everything on it with a transparency group turns into a picture for no reason.
     #[test]
     fn a_plain_page_uses_nothing() {
         let file = TempPdf::new("doc.pdf", &pages(&[Page::new(text_lines(&["Words"]))]));
-        assert_eq!(page_effects(&file.0, 0), Some(PageEffects::default()));
+        assert_eq!(effects_without_a_clock(&file.0, 0), Some(PageEffects::default()));
         assert_eq!(
             effects("/ExtGState << /G << /BM /Normal /SMask /None /ca 0.5 >> >>", vec![]),
             PageEffects::default()
@@ -564,7 +577,7 @@ mod tests {
     fn layered(listed: &str, properties: &str, objects: Vec<Object>) -> PageEffects {
         let bytes = pages_with(&[Page::new(text_lines(&["Words"]))], &format!("/Properties << {properties} >>"), objects);
         let bytes = String::from_utf8_lossy(&bytes).replace("/Type /Catalog", &format!("/Type /Catalog /OCProperties << /OCGs [{listed}] /D << >> >>"));
-        page_effects(&TempPdf::new("doc.pdf", bytes.as_bytes()).0, 0).unwrap()
+        effects_without_a_clock(&TempPdf::new("doc.pdf", bytes.as_bytes()).0, 0).unwrap()
     }
 
     /// Failure: only layers that start off get looked at, so a membership with a rule, or a layer whose usage says it's off, goes out as though it were on. Having layers at all, or a form or image naming one, is what makes it worth looking.
@@ -574,7 +587,7 @@ mod tests {
         let found = layered(&format!("{group} 0 R"), "", vec![Object::Dict("<< /Type /OCG /Name (L) >>".into())]);
         assert!(found.optional_content, "with nothing off and no rule");
         assert!(
-            !page_effects(&TempPdf::new("doc.pdf", &pages(&[Page::new(text_lines(&["Words"]))])).0, 0)
+            !effects_without_a_clock(&TempPdf::new("doc.pdf", &pages(&[Page::new(text_lines(&["Words"]))])).0, 0)
                 .unwrap()
                 .optional_content,
             "and none costs nothing"
@@ -660,7 +673,9 @@ mod tests {
         );
         let bytes = String::from_utf8_lossy(&bytes).replace("/Type /Catalog", &format!("/Type /Catalog /OCProperties << /OCGs [{both}] /D << >> >>"));
         assert!(
-            page_effects(&TempPdf::new("doc.pdf", bytes.as_bytes()).0, 0).unwrap().layer_names_unsafe,
+            effects_without_a_clock(&TempPdf::new("doc.pdf", bytes.as_bytes()).0, 0)
+                .unwrap()
+                .layer_names_unsafe,
             "inside a form"
         );
     }
@@ -729,7 +744,7 @@ mod tests {
     fn a_jpeg_written_in_place_is_noticed() {
         let inline = b"BI /W 1 /H 1 /CS /RGB /BPC 8 /F /DCT /D [1 0 1 0 1 0] ID ab EI\n".to_vec();
         let file = TempPdf::new("doc.pdf", &pages(&[Page::new(inline.clone())]));
-        assert!(page_effects(&file.0, 0).unwrap().jpeg_read_differently, "plain");
+        assert!(effects_without_a_clock(&file.0, 0).unwrap().jpeg_read_differently, "plain");
         assert!(!effects("", vec![]).jpeg_read_differently, "a page without one");
         let form = first_extra_object(1);
         let inside = Object::Stream {
@@ -755,7 +770,9 @@ mod tests {
         );
         let mentioned = pages(&[Page::new(text_lines(&["the DCT coefficients of a JPEG"]))]);
         assert!(
-            !page_effects(&TempPdf::new("doc.pdf", &mentioned).0, 0).unwrap().jpeg_read_differently,
+            !effects_without_a_clock(&TempPdf::new("doc.pdf", &mentioned).0, 0)
+                .unwrap()
+                .jpeg_read_differently,
             "a page that's only talking about it"
         );
         let unread = Object::Stream {
@@ -800,6 +817,19 @@ mod tests {
         assert!(within(LIMIT, MAX_DRAWING_TIME), "past the limit");
         assert!(!within(4 * LIMIT, unhurried), "the same drawing within a limit is read through");
         assert!(within(4 * LIMIT, Duration::ZERO), "past the deadline");
+    }
+
+    /// Failure: a look that runs past its deadline gives an answer anyway, which would be a claim about what it hasn't finished seeing. With no time at all the
+    /// look has no answer.
+    #[test]
+    fn a_look_past_its_deadline_has_no_answer() {
+        let file = TempPdf::new("doc.pdf", &pages(&[Page::new(text_lines(&["Words"]))]));
+        let bounds = Bounds {
+            drawing_bytes: MAX_DRAWING_BYTES,
+            drawing_time: Duration::from_secs(3600),
+            look_time: Duration::ZERO,
+        };
+        assert_eq!(effects_within(&open_reader(&file.0).unwrap(), 0, bounds), None);
     }
 
     /// Failure: something that can't be read reads as "uses nothing", which would be a claim about what it hasn't seen. There's no answer, and the caller assumes anything.
