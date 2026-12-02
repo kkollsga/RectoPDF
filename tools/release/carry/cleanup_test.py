@@ -153,6 +153,14 @@ class CleanupTests(unittest.TestCase):
         self.assertFalse(scenario.finish()['complete'])
         self.assertNotIn('remove', scenario.events)
 
+    def test_unreadable_process_is_unknown_only_if_it_could_be_ours(self):
+        """An unrelated app's helper (replaced executable, path unreadable) must not keep cleanup from ever finishing."""
+        since = 1000.0
+        self.assertFalse(cleanup.unreadable_is_unknown(7, since, lambda pid: 500.0), 'started before the check')
+        self.assertTrue(cleanup.unreadable_is_unknown(7, since, lambda pid: 1000.5), 'started after the check began')
+        self.assertTrue(cleanup.unreadable_is_unknown(7, since, lambda pid: None), 'start time unreadable')
+        self.assertTrue(cleanup.unreadable_is_unknown(7, None, lambda pid: 500.0), 'no start of the check given')
+
     def test_nonzero_unregister_is_accepted_only_when_exact_url_is_absent(self):
         """lsregister's already-absent error is not a failed cleanup when CF proves absence."""
         scenario = Scenario(unregister_code=1)

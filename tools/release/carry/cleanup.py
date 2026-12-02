@@ -50,13 +50,40 @@ def process_vanished(code):
     return code == errno.ESRCH
 
 
-def observe(bundles, known_pids):
+class ProcBsdInfo(ctypes.Structure):
+    """sys/proc_info.h struct proc_bsdinfo (136 bytes); only the start time is read."""
+    _fields_ = [('flags_status_ids', ctypes.c_uint32 * 12), ('comm', ctypes.c_char * 16), ('name', ctypes.c_char * 32),
+                ('nfiles', ctypes.c_uint32), ('pgid', ctypes.c_uint32), ('pjobc', ctypes.c_uint32), ('tdev', ctypes.c_uint32),
+                ('tpgid', ctypes.c_uint32), ('nice', ctypes.c_int32), ('start_tvsec', ctypes.c_uint64), ('start_tvusec', ctypes.c_uint64)]
+
+
+def process_start(lib, pid):
+    """The wall-clock time a process started, or None when the OS won't say."""
+    info = ProcBsdInfo()
+    if lib.proc_pidinfo(pid, 3, 0, ctypes.byref(info), ctypes.sizeof(info)) != ctypes.sizeof(info):  # PROC_PIDTBSDINFO
+        return None
+    return info.start_tvsec + info.start_tvusec / 1e6
+
+
+def unreadable_is_unknown(pid, since, start_of):
+    """A process whose path can't be read might be this check's own, unless it started before the check did (an unrelated app's helper).
+
+    If its start can't be read either, or no `since` was given, it stays unknown: the strict stance."""
+    if since is None:
+        return True
+    started = start_of(pid)
+    return started is None or started >= since
+
+
+def observe(bundles, known_pids, since=None):
     # SDK libproc.h / sys/proc_info.h: PROC_UID_ONLY=4; proc_listpids returns bytes.
     lib = ctypes.CDLL('/usr/lib/libproc.dylib', use_errno=True)
     lib.proc_listpids.argtypes = [ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p, ctypes.c_int]
     lib.proc_listpids.restype = ctypes.c_int
     lib.proc_pidpath.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.c_uint32]
     lib.proc_pidpath.restype = ctypes.c_int
+    lib.proc_pidinfo.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_uint64, ctypes.c_void_p, ctypes.c_int]
+    lib.proc_pidinfo.restype = ctypes.c_int
     pids = (ctypes.c_int * MAX_PIDS)()
     size = lib.proc_listpids(4, os.getuid(), pids, ctypes.sizeof(pids))
     if size <= 0 or size >= ctypes.sizeof(pids) or size % ctypes.sizeof(ctypes.c_int):
@@ -70,7 +97,7 @@ def observe(bundles, known_pids):
         ctypes.set_errno(0)
         length = lib.proc_pidpath(pid, buffer, len(buffer))
         if length <= 0:
-            if not process_vanished(ctypes.get_errno()):
+            if not process_vanished(ctypes.get_errno()) and unreadable_is_unknown(pid, since, lambda p: process_start(lib, p)):
                 unknown.append(pid)
             continue
         if length >= len(buffer):
@@ -256,7 +283,7 @@ def finish(work, bundles, runs, probe, quit_run, forget, query, remove, now=time
     return report
 
 
-def clean_up(work, bundles, runs):
+def clean_up(work, bundles, runs, since=None):
     try:
         root = Path(work).resolve()
         paths = {bundle['path'] for bundle in bundles}
@@ -269,7 +296,7 @@ def clean_up(work, bundles, runs):
         known = {run.pid for run in runs if run.pid is not None}
         return finish(
             work, bundles, runs,
-            probe=lambda: observe(bundles, known),
+            probe=lambda: observe(bundles, known, since),
             quit_run=lambda run: run.raw('qa', 'quit', 'now', timeout=5),
             forget=lambda bundle: bounded_command([LSREGISTER, '-u', bundle['path']])[0],
             query=registered,
