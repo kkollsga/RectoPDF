@@ -196,10 +196,10 @@ fn doc_key() -> &'static FindKey {
 /// The kept file's seal: any bytes either don't open, or open to what's decoded as hostile as any other file; and what's sealed opens to what was put in. A short input never panics.
 fn sealed(data: &[u8], shaped: &[u8]) {
     let mut blob = data.to_vec();
-    if let Ok(plain) = doc_seal::open(doc_key(), doc_seal::Purpose::Contents, key().as_bytes(), &mut blob) {
-        if let Ok(generated) = Generated::decode(&blob[plain], key()) {
-            holds(&generated);
-        }
+    if let Ok(plain) = doc_seal::open(doc_key(), doc_seal::Purpose::Contents, key().as_bytes(), &mut blob)
+        && let Ok(generated) = Generated::decode(&blob[plain], key())
+    {
+        holds(&generated);
     }
     // Bytes that start as a blob does, however short, and a real blob cut short where the input says: neither may panic, or open.
     let mut headed = doc_seal::MAGIC.to_vec();
