@@ -3,7 +3,7 @@
 use crate::caches_lease::LeasedCorpus;
 use crate::log::ActivityLog;
 use crate::{levels, state::StatePaths};
-use recto_agent::{AgentError, Command, Level, Refused, acted_tab, allowed, refusal, run_supported, table, with_acted_tab};
+use recto_agent::{AgentError, Command, Level, Refused, acted_tab, allowed, refusal, run_indexed, table, with_acted_tab};
 use recto_session::{DocLoader, Session};
 use serde_json::Value;
 
@@ -16,7 +16,7 @@ pub fn run_here<L: DocLoader + Clone>(session: &mut Session<L>, paths: &StatePat
     // What's been built gets read. Nothing lives long enough here to build one. The caches lock is taken at the command's first use of the index, and let go when it ends.
     let corpus = LeasedCorpus::new(paths);
     let result = if allowed(level, command.access()) {
-        run_supported(session, level, command, Some(&corpus), &crate::removal_store::ledger::ProvenanceOnly::of(paths))
+        run_indexed(session, level, command, Some(&corpus))
     } else {
         Err(refusal(table::display_name(command.tag()), level, command.access()))
     };

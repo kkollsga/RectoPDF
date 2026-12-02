@@ -1,13 +1,15 @@
-//! Nothing writes the provenance ledger now (simple removal S2a): a save through the windowless host or `recto local` leaves `removal/` as it was, and a ledger
-//! that has begun is never rewritten.
+//! Nothing writes the provenance ledger now, and a load deletes its two files (simple removal S2a): a save through the windowless host or `recto local` leaves
+//! `removal/` as it was, a ledger that has begun is never rewritten, and the record store's load unlinks what an earlier build left.
 
 use crate::host::{Host as _, SessionHost};
+use crate::record_store::{Flavor, Loaded, RecordStore};
+use crate::removal_store::pending_fixture::{Kind, seed};
 use crate::state::StatePaths;
 use recto_agent::commands::{editing, saving, tabs};
 use recto_agent::{Actor, Command, DrawableLoader, Level, TabRef};
 use recto_testpdf::TempDir;
 use std::os::unix::fs::PermissionsExt as _;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 fn folder() -> TempDir {
     TempDir::new_in(&std::env::temp_dir().canonicalize().unwrap(), "recto-old-ledger-")
@@ -93,4 +95,81 @@ fn a_save_as_through_local_leaves_a_ledger_that_has_begun_as_it_was() {
     assert!(out.exists(), "the Save As went through");
     assert_eq!(std::fs::read(removal.join("ledger.v1")).unwrap(), begun, "the ledger is as it was");
     assert!(!removal.join("ledger.gap").exists(), "no gap is written");
+}
+
+/// Both ledger files, a note of another kind and an outside file, as an earlier build left them: `removal/` is the owner's alone, as the ledger made it.
+fn left_by_an_earlier_build(paths: &StatePaths) -> PathBuf {
+    let folder = paths.root.join("removal");
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o700)).unwrap();
+    for name in ["ledger.v1", "ledger.gap", "other"] {
+        std::fs::write(folder.join(name), name).unwrap();
+    }
+    folder
+}
+
+/// Failure: a state folder an earlier build wrote the ledger in keeps it for good (a file of paths nothing reads and nothing deletes, which the privacy
+/// statement no longer lists), or the delete takes more than the two names (the unfinished removal's note, or the folder itself, which S9's note write
+/// meets). A load of either flavor leaves neither ledger file, `removal/other` byte for byte, and `removal/`.
+#[test]
+fn a_load_deletes_the_ledgers_two_files_and_nothing_else() {
+    for flavor in [Flavor::App, Flavor::Windowless] {
+        let dir = folder();
+        let paths = state(&dir);
+        let folder = left_by_an_earlier_build(&paths);
+        let outside = dir.join("elsewhere.txt");
+        std::fs::write(&outside, b"mine").unwrap();
+        RecordStore::open(&paths, flavor).load();
+        assert!(
+            !folder.join("ledger.v1").exists() && !folder.join("ledger.gap").exists(),
+            "{flavor:?}: the ledger's files are gone"
+        );
+        assert_eq!(std::fs::read(folder.join("other")).unwrap(), b"other", "{flavor:?}: another name is as it was");
+        assert!(folder.is_dir(), "{flavor:?}: the folder stays");
+        assert_eq!(std::fs::read(&outside).unwrap(), b"mine");
+    }
+}
+
+/// Failure: the delete follows a link at the ledger's name and removes what it points at (a person's file outside the state folder), or fails to remove the
+/// link itself. With `ledger.v1` a link to `elsewhere.txt`, the link goes and the file is intact.
+#[test]
+fn a_link_at_the_ledgers_name_is_unlinked_and_never_followed() {
+    let dir = folder();
+    let paths = state(&dir);
+    let folder = left_by_an_earlier_build(&paths);
+    let outside = dir.join("elsewhere.txt");
+    std::fs::write(&outside, b"mine").unwrap();
+    std::fs::remove_file(folder.join("ledger.v1")).unwrap();
+    std::os::unix::fs::symlink(&outside, folder.join("ledger.v1")).unwrap();
+    RecordStore::open(&paths, Flavor::App).load();
+    assert!(std::fs::symlink_metadata(folder.join("ledger.v1")).is_err(), "the link is gone");
+    assert_eq!(std::fs::read(&outside).unwrap(), b"mine", "what it pointed at is intact");
+}
+
+/// Failure: the delete treats a folder at the ledger's name as a ledger and removes the folder and what is in it (a recursive delete as a fallback). With
+/// `ledger.v1` a folder holding a file, the load leaves it whole.
+#[test]
+fn a_folder_at_the_ledgers_name_is_left_whole() {
+    let dir = folder();
+    let paths = state(&dir);
+    let folder = left_by_an_earlier_build(&paths);
+    std::fs::remove_file(folder.join("ledger.v1")).unwrap();
+    std::fs::create_dir(folder.join("ledger.v1")).unwrap();
+    std::fs::write(folder.join("ledger.v1").join("inside"), b"kept").unwrap();
+    RecordStore::open(&paths, Flavor::App).load();
+    assert_eq!(std::fs::read(folder.join("ledger.v1").join("inside")).unwrap(), b"kept");
+    assert!(!folder.join("ledger.gap").exists(), "the other name, a plain file, still goes");
+}
+
+/// Failure: the delete runs before the gate has looked, so while an unfinished removal's record is there (something is purging the state folder) the launch
+/// changes a name in `removal/`. With the record there, the load is withheld and both ledger files are still where they were.
+#[test]
+fn a_load_withheld_by_an_unfinished_removal_deletes_nothing() {
+    let dir = folder();
+    let paths = state(&dir);
+    seed(&paths.root, Kind::Pending);
+    let folder = left_by_an_earlier_build(&paths);
+    let loaded = RecordStore::open(&paths, Flavor::App).load();
+    assert!(matches!(loaded, Loaded::Withheld(_)), "the gate withholds the load");
+    assert!(folder.join("ledger.v1").exists() && folder.join("ledger.gap").exists(), "nothing was touched");
 }

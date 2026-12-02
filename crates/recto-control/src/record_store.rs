@@ -428,6 +428,7 @@ impl RecordStore {
         if let Some(withheld) = self.gate() {
             return Loaded::Withheld(withheld);
         }
+        crate::removal_store::old_ledger::remove(&self.root);
         let main = self.fold_root();
         *self.dir.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = main.clone();
         let own = self.version_folder(&main, self.version);
@@ -867,7 +868,6 @@ impl RecordStore {
         progress.wrote_bytes += bytes.len() as u64;
         progress.writes += 1;
         drop(progress);
-        crate::removal_store::ledger::note_tabs(&self.root, &record.tabs);
         Ok(bytes.len() as u64)
     }
 
