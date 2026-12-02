@@ -309,19 +309,34 @@ fn a_quiet_run_that_ends_before_its_launch_is_looked_at_forgets_its_copy() {
     ends_with_its_starter_and_is_forgotten();
 }
 
-/// A copy of its own, started for a process of the test's with its launch held until a file that's never made, seen registered, its starter ended, and the copy forgotten. The waits are bounds only a hang reaches: a registry's dump takes seconds on a busy machine, and the forgetting runs in the background.
+/// A copy of its own, started for a process of the test's with its launch held until a file that's never made, seen registered, its starter ended, and the copy forgotten.
+///
+/// **The waits are bounded by looks at the registry, not by the clock** (the rule `registry_mac::Settling` states): each look is a whole dump, about 3 s here, 14 s under
+/// `--like-ci`'s clamp and up to 30 s on CI's runner, so a bound of 60 s was two to four looks there, and CI run 46319177689 failed at it once in five, the run having said it
+/// ended (asking for the forgetting is that thread's next step, `qa::end_with_starter`). A failure says what every look found and how long it took, and what the run said.
 fn ends_with_its_starter_and_is_forgotten() {
+    /// Looks a wait may take: a forgetting asked for before the first is long served by the sixth, and six of CI's slowest end well inside nextest's five minutes, so
+    /// a failure is this test's own message and not a stop from outside.
+    const LOOKS: u32 = 6;
     let Some(copy) = OwnCopy::new() else { return };
-    let registered = || recto_platform::registry::registered().iter().any(|found| found.path.starts_with(&copy.bundle));
-    let within = |limit: Duration, holds: &dyn Fn() -> bool| {
-        let began = std::time::Instant::now();
-        while !holds() {
-            if began.elapsed() > limit {
-                return false;
+    let mut looks: Vec<String> = Vec::new();
+    // Looks until one finds the copy registered or not, as `registered_wanted` says, at most `LOOKS` of them, and keeps what each found for a failure's message.
+    let look_until = |registered_wanted: bool, looks: &mut Vec<String>| {
+        for _ in 0..LOOKS {
+            let began = std::time::Instant::now();
+            let found: Vec<String> = recto_platform::registry::registered()
+                .into_iter()
+                .filter(|found| found.path.starts_with(&copy.bundle))
+                .map(|found| format!("{} ({})", found.path.display(), found.identifier))
+                .collect();
+            let registered = !found.is_empty();
+            looks.push(format!("a look of {} ms found {found:?}", began.elapsed().as_millis()));
+            if registered == registered_wanted {
+                return true;
             }
             std::thread::sleep(Duration::from_millis(250)); // ratchet: poll
         }
-        true
+        false
     };
     let mut owner = std::process::Command::new("/bin/sleep").arg("120").spawn().unwrap();
     let state = super::common::State::new();
@@ -345,16 +360,25 @@ fn ends_with_its_starter_and_is_forgotten() {
     assert_eq!(output.status.code(), Some(0), "{reply}");
     let pid = reply["data"]["pid"].as_u64().unwrap() as u32;
     assert!(
-        within(Duration::from_secs(60), &registered),
-        "the system never registered the running copy, so this shows nothing"
+        look_until(true, &mut looks),
+        "the system never registered the running copy, so this shows nothing: {looks:#?}"
     );
     owner.kill().unwrap();
     owner.wait().unwrap();
     ends(pid, "the process it was started for was killed");
+    let mut after_end = Vec::new();
+    let forgotten = look_until(false, &mut after_end);
+    let messages = std::fs::read_to_string(&state.paths.server_messages).unwrap_or_default();
     assert!(
-        within(Duration::from_secs(60), &|| !registered()),
-        "{} is still registered 60 s after its quiet run ended with its starter",
-        copy.bundle.display()
+        forgotten,
+        "{} is still registered after {} looks once its quiet run ended with its starter.\nThe looks after the end: {after_end:#?}\nThe run said: {messages}",
+        copy.bundle.display(),
+        after_end.len()
+    );
+    // The run says it asked: a copy forgotten by something else, such as another test's cleanup, isn't this run's forgetting.
+    assert!(
+        messages.contains("was given to Launch Services to forget"),
+        "the run didn't say it asked for its copy to be forgotten: {messages}"
     );
 }
 

@@ -571,7 +571,15 @@ pub(crate) fn forget_a_quiet_copy(qa: Option<&super::qa::QaBridge>, updates: &re
     if let Some(app) = own.or_else(|| updates.app())
         && recto_update::rules::forgets_itself(qa.is_some(), &app)
     {
-        recto_platform::registry::forget_soon(&app);
+        // Said in the run's messages, the evidence a test keeps: whether the forgetting was asked for is what a copy left registered turns on.
+        if recto_platform::registry::forget_soon(&app) {
+            eprintln!("recto: this quiet run's copy, {}, was given to Launch Services to forget.", app.display());
+        } else {
+            eprintln!(
+                "recto: this quiet run's copy, {}, couldn't be given to Launch Services to forget: lsregister didn't start.",
+                app.display()
+            );
+        }
     }
 }
 
