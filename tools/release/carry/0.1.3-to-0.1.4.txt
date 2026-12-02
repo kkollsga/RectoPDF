@@ -2,3 +2,5 @@
 # Existing restore exceptions also apply. No fault waiver is permitted here.
 # New-only QA diagnostics are not persisted session changes; check_carry's normal comparison handles them.
 permission.set_at_ms Each private quiet launch sets its access level, so the time belongs to that run.
+app.context_menu Copy Link (edit.copy_link) is new in 0.1.4 in a page's context menu, so the entries after it move down one; this is the build's menu, not session state.
+app.menu_bar Copy Link (edit.copy_link) is new in 0.1.4 in the Edit menu, so the entries after it move down one; the AutoFill items at its end (Passwords… for Credit Card…) are the system's own for the SDK each build was made with; this is the build's menu, not session state.
