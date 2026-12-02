@@ -1,0 +1,96 @@
+//! Nothing writes the provenance ledger now (simple removal S2a): a save through the windowless host or `recto local` leaves `removal/` as it was, and a ledger
+//! that has begun is never rewritten.
+
+use crate::host::{Host as _, SessionHost};
+use crate::state::StatePaths;
+use recto_agent::commands::{editing, saving, tabs};
+use recto_agent::{Actor, Command, DrawableLoader, Level, TabRef};
+use recto_testpdf::TempDir;
+use std::os::unix::fs::PermissionsExt as _;
+use std::path::Path;
+
+fn folder() -> TempDir {
+    TempDir::new_in(&std::env::temp_dir().canonicalize().unwrap(), "recto-old-ledger-")
+}
+
+fn one_page() -> Vec<u8> {
+    recto_testpdf::pages(&[recto_testpdf::Page::new(recto_testpdf::text_lines(&["words"]))])
+}
+
+fn state(dir: &Path) -> StatePaths {
+    let paths = StatePaths::overridden(&dir.join("state")).unwrap();
+    paths.prepare().unwrap();
+    crate::levels::store(&paths, Level::Full).unwrap();
+    paths
+}
+
+/// Failure: the windowless host's save (`recto serve`, `recto session`) still notes its steps in the provenance ledger, so a state folder that never had one grows
+/// a `removal/` folder, and with it a file nothing reads and nothing deletes. A rotate and a Save on a fresh state, at Full, leaves no `removal/` at all.
+#[test]
+fn a_save_through_the_windowless_host_leaves_no_removal_folder() {
+    let dir = folder();
+    let paths = state(&dir);
+    let file = dir.join("doc.pdf");
+    std::fs::write(&file, one_page()).unwrap();
+    let host = SessionHost::serving(&paths);
+    let run = |command: Command| {
+        host.run(Actor::Agent(Level::Full), &command, &mut Vec::new())
+            .unwrap_or_else(|e| panic!("{}", e.message))
+    };
+    run(tabs::Open {
+        path: file.clone(),
+        page: None,
+    }
+    .into());
+    run(editing::PageRotate {
+        tab: TabRef::default(),
+        pages: "1".into(),
+        degrees: 90,
+    }
+    .into());
+    run(saving::Save {
+        tab: TabRef::default(),
+        out: None,
+        replace: false,
+    }
+    .into());
+    assert!(paths.root.join("backups.noindex").exists(), "the save went through and made its backup");
+    assert!(!paths.root.join("removal").exists(), "a save notes nothing in a ledger");
+}
+
+/// Failure: `recto local`'s save still notes its steps in a ledger that has begun, which is a write by a route that ought to write nothing. With
+/// `removal/ledger.v1` holding a header and no entries (a ledger that has begun; a header cut short never began, and a writer leaves it alone), a Save As
+/// through [`crate::local::run_here`] leaves it exactly as it was and writes no `ledger.gap`.
+#[test]
+fn a_save_as_through_local_leaves_a_ledger_that_has_begun_as_it_was() {
+    let dir = folder();
+    let paths = state(&dir);
+    let file = dir.join("doc.pdf");
+    std::fs::write(&file, one_page()).unwrap();
+    let removal = paths.root.join("removal");
+    // As the ledger made them: the folder and the file the owner's alone, which is what a writer of the ledger insists on before it writes.
+    std::fs::create_dir_all(&removal).unwrap();
+    std::fs::set_permissions(&removal, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let begun = recto_core::removal::encode_header(1_000);
+    std::fs::write(removal.join("ledger.v1"), &begun).unwrap();
+    std::fs::set_permissions(removal.join("ledger.v1"), std::fs::Permissions::from_mode(0o600)).unwrap();
+    let mut session = recto_session::Session::new(DrawableLoader);
+    let mut log = crate::log::ActivityLog::new(&paths);
+    let out = dir.join("copy.pdf");
+    for command in [
+        Command::from(tabs::Open {
+            path: file.clone(),
+            page: None,
+        }),
+        Command::from(saving::Save {
+            tab: TabRef::Active,
+            out: Some(out.clone()),
+            replace: false,
+        }),
+    ] {
+        crate::local::run_here(&mut session, &paths, &mut log, &command).unwrap_or_else(|e| panic!("{}", e.message));
+    }
+    assert!(out.exists(), "the Save As went through");
+    assert_eq!(std::fs::read(removal.join("ledger.v1")).unwrap(), begun, "the ledger is as it was");
+    assert!(!removal.join("ledger.gap").exists(), "no gap is written");
+}
