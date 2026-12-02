@@ -142,6 +142,8 @@ struct Inner {
     on_hold: bool,
     /// The day (`doc_keys::today`) the contents folder was last swept of what no key holds, at a first contents job of a day.
     swept_on: Option<u32>,
+    /// Whether the plain files of earlier versions have been looked for this run ([`Shared::remove_plain_once`]).
+    plain_checked: bool,
 }
 
 struct Shared {
@@ -414,6 +416,7 @@ impl Shared {
                 inner.running = Some((job.what(), job.key(), Arc::clone(&stop), job.path().to_path_buf()));
                 (job, stop)
             };
+            self.remove_plain_once();
             match job {
                 Job::Contents(job) => self.run_contents(&job, &stop),
                 Job::Blocks(ask) => self.run_blocks(&ask, &stop),
@@ -469,15 +472,25 @@ impl Shared {
         });
     }
 
-    /// Writes the contents sealed under the document's own key: `false` when there are no keys, no key for the document, or the write failed, and then they're held in memory. At a day's first job, with the key had, what no key holds goes ([`generated::remove_unheld`]): every plain file of an earlier version, and a sealed one whose key is forgotten. A key out of reach for now says nothing of the lasting ones, which stay.
+    /// Writes the contents sealed under the document's own key: `false` when there are no keys, no key for the document, the key doesn't last, or the write failed, and then they're held in memory. **A run whose key doesn't last writes nothing:** a file sealed under it can't be read by a later run, and its write would take away the lasting key's file for the same document (search text forbids the same, [`recto_platform::find_key::Source::may_replace_lasting`]). At a day's first job with a key, the keys past their time are expired and what no key holds goes ([`generated::remove_unheld`]): every plain file of an earlier version, and a sealed one whose key is forgotten.
     fn keep_sealed(&self, job: &GenJob, made: &Generated) -> bool {
         let Some(keys) = self.keys.get() else { return false };
-        let Some(doc_key) = keys.key_for_writing(&job.path) else { return false };
         let today = crate::doc_keys::today();
-        if self.lock().swept_on.replace(today) != Some(today) {
-            generated::remove_unheld(&self.root, |id| keys.holds_key(id));
+        if self.lock().swept_on != Some(today)
+            && let Some(holder) = keys.holder_after_expiry()
+        {
+            self.lock().swept_on = Some(today);
+            generated::remove_unheld(&self.root, |id| holder.holds(id));
         }
-        generated::write(&self.root, &job.path, job.key, &doc_key, made).is_ok()
+        let Some(doc_key) = keys.key_for_writing(&job.path) else { return false };
+        doc_key.source().lasts() && generated::write(&self.root, &job.path, job.key, &doc_key, made).is_ok()
+    }
+
+    /// The plain contents files an earlier version left, removed once a run at the generator's first job of any kind: a listing and unlinks, no key and so no Keychain, on the queue's own thread, never the window's or the session's. Sealed files are untouched.
+    fn remove_plain_once(&self) {
+        if !std::mem::replace(&mut self.lock().plain_checked, true) {
+            generated::remove_unheld(&self.root, |_| None);
+        }
     }
 
     /// One blocks job. Nothing of it is kept here, as the store has it on disk, and **nothing is announced for a job that changed nothing** (blocks already made): the runner says when it begins, and its end is told only if it did.

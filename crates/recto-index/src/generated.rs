@@ -321,7 +321,8 @@ pub fn write(root: &Path, path: &Path, key: CorpusKey, doc: &FindKey, generated:
 pub fn remove_unheld(root: &Path, holds: impl Fn(&[u8; 16]) -> Option<bool>) -> u32 {
     let Ok(listing) = fs::read_dir(root) else { return 0 };
     let mut removed = 0;
-    for entry in listing.flatten() {
+    // A folder past any sane count is looked at no further, as `evict` does: the rest goes at a later sweep.
+    for entry in listing.flatten().take(MAX_FILES * 8) {
         let Some(name) = entry.file_name().to_str().map(str::to_string) else {
             continue;
         };
@@ -638,7 +639,7 @@ mod tests {
         assert!(!to.exists(), "and the copy that doesn't open is removed");
     }
 
-    /// Failure: the sweep reads files (a listing is all it may do), keeps a plain file of an earlier version, or removes a document's contents whose key is held or unknown. Seed: `holds` not asked.
+    /// Failure: the sweep keeps a plain file of an earlier version, removes a document's contents whose key is held or unknown, or takes something that isn't ours. (That it only lists and never reads can't be seen from here: the files hold one byte, so a reader would find nothing to refuse.) Seed: `holds` not asked.
     #[test]
     fn remove_unheld_takes_plain_and_unheld_and_keeps_the_rest() {
         let temp = recto_testpdf::TempDir::new("recto-generated-unheld-");

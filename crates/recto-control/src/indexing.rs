@@ -202,13 +202,14 @@ impl Indexer {
         Some(session.with_key(key))
     }
 
-    /// Whether a key of this id is held, for a sweep of speed copies: `None` when that can't be said (no key, a key out of reach for now so the lasting keys' file isn't ours to speak of, or a key file that couldn't be looked at), and a sweep keeps what it can't say.
-    pub fn holds_key(&self, id: &[u8; 16]) -> Option<bool> {
+    /// **What a sweep of speed copies asks, after the keys past their time are expired** (the indexer's own sweep does the same first, [`Shared::work`]): [`KeyHolder::holds`] says whether a document's key is held. `None` when there is no key to ask with. Like the corpus sweep, a run whose key doesn't last says nothing of the lasting keys' documents, so what they sealed stays.
+    pub fn holder_after_expiry(&self) -> Option<KeyHolder<'_>> {
         let session = self.find_key()?;
-        if session.source() == recto_platform::find_key::Source::MemoryForNow {
-            return None;
-        }
-        self.0.doc_keys.holds(&session, recto_index::doc_keys::KeyId(*id))
+        let _ = self.0.doc_keys.expire(&session, crate::doc_keys::today());
+        Some(KeyHolder {
+            keys: &self.0.doc_keys,
+            session,
+        })
     }
 
     /// **The key if it's in hand, never waiting for it:** for Find, which a person's search must never wait on the key for (the second review's item 5, 2026-11-15). Taking it checks this copy's whole bundle against its signature before the Keychain is asked: by `what_the_release_check_costs`, 578–652 ms in five runs on a 143 MB build of the app (2026-11-15, warm cache, the machine under load), as the review measured 0.62–0.71 s on the 141 MB release. The first ask while it isn't in hand starts its taking on its own thread and goes on without it, so that search reads its pages live and touches no corpus, and a later one has the key. Starts nothing on the UI thread.
@@ -559,6 +560,22 @@ impl Indexing for Indexer {
         if inner.sweep_due && !inner.stopped && !inner.on_hold && self.0.caches.have() {
             self.start_working(&mut inner);
         }
+    }
+}
+
+/// The session's key, in use, and the table of documents' keys: what [`Indexer::holder_after_expiry`] gives a sweep.
+pub struct KeyHolder<'a> {
+    keys: &'a crate::doc_keys::DocKeys,
+    session: KeyUse<'a>,
+}
+
+impl KeyHolder<'_> {
+    /// Whether a key of this id is held: `None` when that can't be said (a run whose key doesn't last, or a key file that couldn't be looked at), and a sweep keeps what it can't say.
+    pub fn holds(&self, id: &[u8; 16]) -> Option<bool> {
+        if !self.session.source().lasts() {
+            return None;
+        }
+        self.keys.holds(&self.session, recto_index::doc_keys::KeyId(*id))
     }
 }
 

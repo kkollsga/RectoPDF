@@ -161,7 +161,15 @@ fn a_contents_job_between_its_end_and_its_write_keeps_the_hold() {
     let (pdf, folder) = (temp.0.clone(), temp.folder().join("generated"));
     let job_key = CorpusKey::of_file(&pdf).unwrap();
     let generator = Generator::with_runner(&folder, Box::new(MakesContents));
-    generator.set_keys(Indexer::with_runner(&temp.folder().join("corpus.noindex"), Box::new(NeverBuilds)));
+    let corpus = temp.folder().join("corpus.noindex");
+    recto_platform::local::ensure_private_dir(&corpus).unwrap();
+    generator.set_keys(Indexer::with_limits(
+        &corpus,
+        Box::new(NeverBuilds),
+        recto_index::corpus::BuildLimits::default(),
+        crate::find_keys::Plan::StateFile(temp.folder().join("find.key")),
+        CachesLease::assumed_for_tests(),
+    ));
     let gate = Arc::new(Gate::default());
     let parked = Arc::clone(&gate);
     generator.between_end_and_write(move || parked.wait());
