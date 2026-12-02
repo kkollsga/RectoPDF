@@ -317,6 +317,15 @@ pub fn write(root: &Path, path: &Path, key: CorpusKey, doc: &FindKey, generated:
     Ok(())
 }
 
+/// Whether a plain `.json` contents file of ours may be in `root`, which `remove_unheld` would remove: one capped listing, stopping at the first, no reads and no key.
+pub fn plain_may_be_there(root: &Path) -> bool {
+    let Ok(listing) = fs::read_dir(root) else { return false };
+    listing
+        .flatten()
+        .take(MAX_FILES * 8)
+        .any(|entry| entry.file_name().to_str().and_then(parse_name).is_some_and(|named| named.owner.is_none()))
+}
+
 /// One listing, no reads: every plain `.json` of ours, and every `.sealed` whose owner `holds` says isn't held (`Some(false)`). `None` keeps it. Says how many went.
 pub fn remove_unheld(root: &Path, holds: impl Fn(&[u8; 16]) -> Option<bool>) -> u32 {
     let Ok(listing) = fs::read_dir(root) else { return 0 };
@@ -660,5 +669,21 @@ mod tests {
         assert_eq!(remove_unheld(&root, holds), 2);
         assert!(!plain.exists() && !name(2, 2).exists());
         assert!(name(1, 1).exists() && name(3, 3).exists() && root.join("notes.txt").exists());
+    }
+
+    /// Failure: the launch cleanup starts for nothing (an empty or missing folder, sealed names only) and costs a thread at every start, or it misses a plain file among sealed ones and the contents stay readable. Seed: the owner test dropped (true for sealed too) or always false.
+    #[test]
+    fn plain_may_be_there_is_true_only_with_a_plain_name() {
+        let temp = recto_testpdf::TempDir::new("recto-generated-maybe-");
+        let root = temp.join("contents.noindex");
+        assert!(!plain_may_be_there(&root), "a missing folder");
+        local::ensure_private_dir(&temp).unwrap();
+        local::ensure_private_dir(&root).unwrap();
+        assert!(!plain_may_be_there(&root), "an empty folder");
+        fs::write(root.join(sealed_name(&temp.join("a.pdf"), key(1), &[1; 16])), b"x").unwrap();
+        fs::write(root.join("notes.txt"), b"not ours").unwrap();
+        assert!(!plain_may_be_there(&root), "sealed names and a stranger only");
+        fs::write(root.join(format!("{}.{}.json", path_tag(&temp.join("p.pdf")), key(5).hex())), b"x").unwrap();
+        assert!(plain_may_be_there(&root), "one plain name among the rest");
     }
 }
