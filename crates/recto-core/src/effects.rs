@@ -819,17 +819,34 @@ mod tests {
         assert!(within(4 * LIMIT, Duration::ZERO), "past the deadline");
     }
 
-    /// Failure: a look that runs past its deadline gives an answer anyway, which would be a claim about what it hasn't finished seeing. With no time at all the
-    /// look has no answer.
+    /// Failure: a look that runs past its deadline gives an answer anyway, which would be a claim about what it hasn't finished seeing. With no time at all, a page that
+    /// names a form has no answer, and with time it has one.
     #[test]
     fn a_look_past_its_deadline_has_no_answer() {
-        let file = TempPdf::new("doc.pdf", &pages(&[Page::new(text_lines(&["Words"]))]));
-        let bounds = Bounds {
-            drawing_bytes: MAX_DRAWING_BYTES,
-            drawing_time: Duration::from_secs(3600),
-            look_time: Duration::ZERO,
+        let form = first_extra_object(1);
+        let form_object = Object::Stream {
+            dict: "/Type /XObject /Subtype /Form /BBox [0 0 1 1]".into(),
+            data: Vec::new(),
         };
-        assert_eq!(effects_within(&open_reader(&file.0).unwrap(), 0, bounds), None);
+        let file = TempPdf::new(
+            "doc.pdf",
+            &pages_with(
+                &[Page::new(text_lines(&["Words"]))],
+                &format!("/XObject << /F {form} 0 R >>"),
+                vec![form_object],
+            ),
+        );
+        let reader = open_reader(&file.0).unwrap();
+        let within = |look_time| {
+            let bounds = Bounds {
+                drawing_bytes: MAX_DRAWING_BYTES,
+                drawing_time: Duration::from_secs(3600),
+                look_time,
+            };
+            effects_within(&reader, 0, bounds)
+        };
+        assert!(within(Duration::from_secs(3600)).is_some(), "with time it answers");
+        assert_eq!(within(Duration::ZERO), None);
     }
 
     /// Failure: something that can't be read reads as "uses nothing", which would be a claim about what it hasn't seen. There's no answer, and the caller assumes anything.
