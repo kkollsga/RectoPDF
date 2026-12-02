@@ -50,7 +50,7 @@ jobs:
   build:
     name: Mac build
     needs: gate
-    runs-on: macos-26
+    runs-on: ${{ vars.RELEASE_RUNNER || 'macos-26' }}  # macos-15 the tested fallback: release-preflight.yml
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -58,6 +58,8 @@ jobs:
           persist-credentials: false
       - name: Rust, as pinned in rust-toolchain.toml
         run: rustup toolchain install
+      - name: Where this runs, and with which Xcode and SDK
+        run: sw_vers && xcodebuild -version && xcrun --show-sdk-version
       - name: Build, check, and run it drawing a PDF
         env:
           MIN_FREE: '0'
@@ -75,7 +77,7 @@ jobs:
   sign:
     name: Mac signing
     needs: build
-    runs-on: macos-26
+    runs-on: ${{ vars.RELEASE_RUNNER || 'macos-26' }}  # macos-15 the tested fallback: release-preflight.yml
     timeout-minutes: 90
     # An Environment, so the owner can require their own approval before anything here sees a signing secret: pushing a tag alone doesn't get them.
     environment: release

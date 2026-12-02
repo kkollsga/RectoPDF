@@ -9,9 +9,19 @@
 # step took 7 min 14 s (run 43120258114), and its signing and checks under a minute; so about 10 to 12 minutes, an estimate. No Rust
 # cache, as release.yml's build job has none: CI's cache holds its dev and test builds, not a full-LTO release, and costs 2 to 3.5
 # minutes to restore (ci.yml), and a cold build is what the release's is. The build's own limit is 30 minutes, the job's 45.
+#
+# Which machine (owner, 2026-12-02, docs/OWNER-RULES.md): the release's jobs run on the repository variable RELEASE_RUNNER, macos-26 when it's unset,
+# so a day GitHub has no macos-26 machines can fall back to macos-15 (the oldest macOS the app supports) by setting it. Run by hand, this can be told
+# which: `gh workflow run release-preflight.yml -f runner=macos-15` tries the fallback before it's needed. The machine and its Xcode are printed first.
 name: Release preflight
 on:
   workflow_dispatch:
+    inputs:
+      runner:
+        description: The machine to run on; release means the release's own (RELEASE_RUNNER, or macos-26)
+        type: choice
+        options: [release, macos-26, macos-15]
+        default: release
 permissions:
   contents: read
 concurrency:
@@ -19,7 +29,7 @@ concurrency:
 jobs:
   preflight:
     name: Signing secrets, and the real app signed
-    runs-on: macos-26
+    runs-on: ${{ (inputs.runner != 'release' && inputs.runner) || vars.RELEASE_RUNNER || 'macos-26' }}
     environment: release
     timeout-minutes: 45
     steps:
@@ -31,6 +41,8 @@ jobs:
       # everything this job builds is built here, first, with no secret in any step's environment (preflight-app.sh --build says first that
       # there's no identity here); the steps with the keys only sign; the keychain and the profile file are removed, and seen gone, before
       # anything signed runs (preflight-app.sh --check says so again).
+      - name: Where this runs, and with which Xcode and SDK
+        run: sw_vers && xcodebuild -version && xcrun --show-sdk-version
       - name: Rust, as pinned in rust-toolchain.toml, with no secret here
         run: rustup toolchain install
       - name: Build the probes, the app's own key path among them, with no secret here
