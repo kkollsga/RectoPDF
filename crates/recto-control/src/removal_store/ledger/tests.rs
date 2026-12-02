@@ -758,3 +758,139 @@ impl Drop for EndRoot {
         finish(&self.0);
     }
 }
+
+/// reads "no backup" for a copy of the document that is there. It leaves `BackupMismatch`, and the lineage is not complete.
+#[test]
+fn a_backup_under_another_name_is_a_gap() {
+    let dir = temp();
+    let root = dir.join("state");
+    std::fs::write(dir.join("a.pdf"), pdf("a")).unwrap();
+    let right = dir.join(recto_core::save::backup_name(&dir.join("a.pdf")));
+    let (file, wrong) = (dir.join("a.pdf"), dir.join("original-0000.pdf"));
+    let to = Some(stamp(&file));
+    let landed = |backup| SaveNote::Landed {
+        path: &file,
+        to,
+        original: &file,
+        backup: Some(backup),
+    };
+    note_save(&root.join("backups.noindex"), &landed(&right));
+    assert_eq!(read(&root).gap, None, "the name the path hashes to is not a mismatch");
+    note_save(&root.join("backups.noindex"), &landed(&wrong));
+    assert_eq!(read(&root).gap, Some(Gap::BackupMismatch));
+}
+
+/// Failure (review round 1): a Save As or Replace destination is recorded by the path it was typed with (a link in its folder, a file that isn't there yet),
+/// so the folder the survey lists is not the folder the writer's temp is in; or a destination whose folder can't be resolved is dropped with no sign, and
+/// the lineage reads as the whole story. (Round 2: it is a `Destination`, never a link.)
+#[test]
+fn a_destination_is_recorded_by_its_canonical_folder_a_missing_one_is_no_gap_and_an_unreadable_one_is() {
+    let dir = temp();
+    let root = dir.join("state");
+    let real = dir.join("real");
+    std::fs::create_dir_all(&real).unwrap();
+    let link = dir.join("link");
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+    std::fs::write(dir.join("a.pdf"), pdf("a")).unwrap();
+    let start = |destination: &Path| {
+        note_save(
+            &root.join("backups.noindex"),
+            &SaveNote::Starting {
+                path: &dir.join("a.pdf"),
+                from: Some(stamp(&dir.join("a.pdf"))),
+                destination: Some(destination),
+            },
+        );
+    };
+    start(&link.join("copy.pdf"));
+    let ledger = read(&root);
+    assert_eq!(ledger.links.len(), 1, "the destination is no link: {:?}", ledger.links);
+    assert_eq!(
+        ledger.destinations,
+        vec![real.join("copy.pdf")],
+        "the folder is canonical and the file isn't there"
+    );
+    assert_eq!(ledger.gap, None);
+    // A folder that can't be looked into: a temp may be there that nobody can list, so the lineage is not the whole story.
+    let locked = dir.join("locked");
+    std::fs::create_dir_all(locked.join("sub")).unwrap();
+    crate::removal_store::testing::mode(&locked, 0o000);
+    let _restore = crate::removal_store::testing::Restore(locked.clone());
+    start(&locked.join("sub").join("copy.pdf"));
+    let ledger = read(&root);
+    assert_eq!(ledger.destinations.len(), 1, "nothing is recorded for a folder that can't be resolved");
+    assert_eq!(ledger.gap, Some(Gap::WriteFailed));
+}
+
+/// Failure (review round 2): a destination the writer fails on at once is recorded as a gap, which refuses every removal for a save that made nothing; or a
+/// folder made between the note and the write is not the one recorded, so its temp is never listed. A part of the parent that is a file, a name too long
+/// and a loop of links are nothing (the writer fails there); a missing part is recorded under the nearest folder that is there.
+#[test]
+fn a_destination_the_writer_fails_on_is_nothing_and_one_in_a_folder_not_yet_made_is_kept() {
+    let dir = temp();
+    let root = dir.join("state");
+    let real = dir.join("real");
+    std::fs::create_dir_all(&real).unwrap();
+    std::fs::write(dir.join("a.pdf"), pdf("a")).unwrap();
+    let start = |destination: &Path| {
+        note_save(
+            &root.join("backups.noindex"),
+            &SaveNote::Starting {
+                path: &dir.join("a.pdf"),
+                from: Some(stamp(&dir.join("a.pdf"))),
+                destination: Some(destination),
+            },
+        );
+    };
+    start(&real.join("not").join("yet").join("copy.pdf"));
+    assert_eq!(
+        read(&root).destinations,
+        vec![real.join("not").join("yet").join("copy.pdf")],
+        "kept under the folder that is there"
+    );
+    assert_eq!(read(&root).gap, None);
+    let file = dir.join("plain-file");
+    std::fs::write(&file, b"x").unwrap();
+    let looped = dir.join("looped");
+    std::os::unix::fs::symlink(&looped, &looped).unwrap();
+    let too_long = "n".repeat(300);
+    for (why, destination) in [
+        ("a file where a folder should be", file.join("sub").join("copy.pdf")),
+        ("a name too long", real.join(&too_long).join("copy.pdf")),
+        ("a loop of links", looped.join("copy.pdf")),
+    ] {
+        start(&destination);
+        let ledger = read(&root);
+        assert_eq!(ledger.destinations.len(), 1, "{why}: nothing is recorded");
+        assert_eq!(ledger.gap, None, "{why}: and it is no gap");
+    }
+    // A folder that isn't there at all is as one made later: kept under the nearest that is.
+    start(&dir.join("no-such-folder").join("copy.pdf"));
+    assert_eq!(read(&root).destinations.len(), 2, "a folder that isn't there is kept under the nearest that is");
+}
+
+/// Failure: a destination path over the ledger's 4,096 bytes leaves a gap for a save that made nothing, or is recorded where the ledger can't hold it. On this
+/// system a path over `PATH_MAX` (1,024) is one the writer fails on at once (`ENAMETOOLONG`), so it is nothing: no record and no gap. The `WriteFailed` branch
+/// for a canonical path over 4,096 bytes can't be reached here, and the test doesn't pretend to reach it.
+#[test]
+fn a_destination_over_the_path_limit_is_nothing_because_the_writer_fails_on_it() {
+    let dir = temp();
+    let root = dir.join("state");
+    std::fs::write(dir.join("a.pdf"), pdf("a")).unwrap();
+    let mut long = dir.path().to_path_buf();
+    for _ in 0..17 {
+        long.push("n".repeat(250)); // each part is under the name limit; the whole is over 4,096 bytes
+    }
+    long.push("copy.pdf");
+    assert!(long.as_os_str().len() > recto_core::removal::MAX_PATH_BYTES);
+    note_save(
+        &root.join("backups.noindex"),
+        &SaveNote::Starting {
+            path: &dir.join("a.pdf"),
+            from: Some(stamp(&dir.join("a.pdf"))),
+            destination: Some(&long),
+        },
+    );
+    let ledger = read(&root);
+    assert_eq!((ledger.destinations.len(), ledger.gap), (0, None));
+}

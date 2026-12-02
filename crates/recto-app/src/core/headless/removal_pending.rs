@@ -114,7 +114,7 @@ fn turn_and_save_counting(disk: crate::testkit::headless::Disk) -> (Result<serde
 /// Failure: the person's own Save, or the record write that follows an open, still notes its steps in the provenance ledger (simple removal S2a), so a state
 /// folder that never had a ledger grows a `removal/` folder with a file nothing reads and nothing deletes. An open, the record written, and the person's Save
 /// from the window's own lane leave `<root>/removal` not there. The save's note is written on the save's own thread, so its folder would be there when the save
-/// returns; the record write's note comes from a thread of its own, so that part is only covered once the thread has run (S2b deletes that code).
+/// returns; the record write's note comes from a thread of its own, which the test waits out (S2b deletes that code).
 #[test]
 fn the_persons_save_and_the_record_write_leave_no_removal_folder() {
     let disk = crate::testkit::headless::Disk::new();
@@ -133,6 +133,13 @@ fn the_persons_save_and_the_record_write_leave_no_removal_folder() {
         app.disk().paths().root.join("backups.noindex").exists(),
         "the save went through and made its backup"
     );
+    // The record write's note, if it were still made, is made on the ledger's own thread: let that thread end before looking.
+    let root = app.disk().paths().root.canonicalize().unwrap();
+    app.wait_for("the ledger's thread to end", || {
+        (!recto_control::removal_store::ledger::running(&root))
+            .then_some(())
+            .ok_or_else(|| "still running".to_string())
+    });
     assert!(
         !app.disk().paths().root.join("removal").exists(),
         "nothing notes a save or a record write in a ledger"

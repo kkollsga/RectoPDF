@@ -66,7 +66,7 @@ fn the_apps_state_and_its_parts_stay_within_their_budgets() {
 /// at rest). One of each per app. And Inner 4,488 to 4,496 with the exit's socket name (2026-11-27): the stopper is one reference to the server's outlet, which holds the socket's name, where it was a descriptor of its own, so one handle fewer per app and the word padded.
 /// And 8.4's cap on links from outside (2026-11-27): Inner 4,496 to 4,504 and Window 464 to 472, one `Box` of the arrival times (a plain Box: a few
 /// dozen bytes allocated once per app, at launch, for a mutex, a queue that holds at most 8 times and a flag; the coordinator chose it over 56 inline). One of
-/// each per app. And Clear Leftovers out (simple removal S2a): Tools 1,448 to 1,232 and Inner 4,504 to 4,288, 216 each (the confirmation store, the hold and the sheet slot).
+/// each per app. And Clear Leftovers out (simple removal S2a): Tools 1,448 to 1,232 and Inner 4,504 to 4,288, 216 each (the five fields that went: the confirmation store, the clearing flag, the hold, `world` and `limit_ms`, and the sheet slot).
 const BUDGETS: [(&str, usize); 14] = [
     ("Inner", 4288),
     ("Lifecycle", 344),

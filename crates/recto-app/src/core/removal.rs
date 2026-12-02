@@ -35,13 +35,13 @@ impl Removal {
     }
 }
 
-/// Whether this app keeps its record for a clear's lease: the lock is held **and** the lifecycle says it keeps it. A late try's or a restore's read can still run
+/// Whether this app keeps its record for a removal's lease: the lock is held **and** the lifecycle says it keeps it. A late try's or a restore's read can still run
 /// `restore_record` from `update/before` while the lock is held and the state isn't `Keeps` yet, so the lock alone is not the lease.
 pub(crate) fn keeps_the_record(keeping: Keeping, holds_the_lock: bool) -> bool {
     holds_the_lock && keeping == Keeping::Keeps
 }
 
-/// What the app knows that no folder says, for a clear's lease and for QA's `ready`.
+/// What the app knows that no folder says, for a removal's lease and for QA's `ready`.
 pub(crate) fn outside(saver: &Saver, on_disk: &OnDisk, life: &super::Lifecycle) -> Outside {
     Outside {
         keeps_record: keeps_the_record(life.keeping(), saver.store.holds_the_record()),

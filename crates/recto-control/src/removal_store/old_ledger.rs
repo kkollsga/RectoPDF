@@ -12,6 +12,10 @@ const NAMES: [&str; 2] = ["ledger.v1", "ledger.gap"];
 /// `recto serve` or a build that went back can write the ledger again, and it costs two `lstat`s when nothing is there.
 pub(crate) fn remove(root: &Path) {
     let folder = root.join("removal");
+    // A link at `removal/` itself would lead the unlinks into somebody else's folder: only a real folder is looked in.
+    if !std::fs::symlink_metadata(&folder).is_ok_and(|meta| meta.is_dir()) {
+        return;
+    }
     for name in NAMES {
         let path = folder.join(name);
         if std::fs::symlink_metadata(&path).is_ok_and(|meta| meta.is_file() || meta.is_symlink()) {
