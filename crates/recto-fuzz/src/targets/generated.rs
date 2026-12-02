@@ -201,6 +201,11 @@ fn sealed(data: &[u8], shaped: &[u8]) {
             holds(&generated);
         }
     }
+    // Bytes that start as a blob does, however short, and a real blob cut short where the input says: neither may panic, or open.
+    let mut headed = doc_seal::MAGIC.to_vec();
+    headed.extend_from_slice(data);
+    let _ = doc_seal::owner(&headed);
+    assert!(doc_seal::open(doc_key(), doc_seal::Purpose::Contents, key().as_bytes(), &mut headed).is_err() || headed.len() >= doc_seal::OVERHEAD);
     let _ = doc_seal::owner(data);
     let Ok(mut kept) = doc_seal::seal(doc_key(), doc_seal::Purpose::Contents, key().as_bytes(), shaped) else {
         return;
@@ -208,6 +213,9 @@ fn sealed(data: &[u8], shaped: &[u8]) {
     assert_eq!(kept.len(), shaped.len() + doc_seal::OVERHEAD);
     let range = doc_seal::open(doc_key(), doc_seal::Purpose::Contents, key().as_bytes(), &mut kept).unwrap_or_else(|_| unreachable!("what's sealed opens"));
     assert_eq!(&kept[range], shaped);
+    let mut cut = doc_seal::seal(doc_key(), doc_seal::Purpose::Contents, key().as_bytes(), shaped).unwrap_or_default();
+    cut.truncate(data.first().map_or(0, |at| usize::from(*at) % (doc_seal::OVERHEAD + 1)));
+    assert!(doc_seal::open(doc_key(), doc_seal::Purpose::Contents, key().as_bytes(), &mut cut).is_err());
 }
 
 pub fn check(data: &[u8]) {
