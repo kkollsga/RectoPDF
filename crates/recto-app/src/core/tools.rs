@@ -26,7 +26,7 @@ pub struct Tools {
     find_field: Mutex<crate::find::Field>,
     /// The page-identity thread's state, for the page matcher: no thread at rest.
     page_ids: Arc<super::page_ids::PageIds>,
-    /// Clear leftovers: the plans waiting for a yes, and whether a clear runs.
+    /// What the app keeps of a removal: which writers its quiesce holds.
     removal: super::removal::Removal,
 }
 
@@ -47,7 +47,7 @@ impl Tools {
         }
     }
 
-    /// Clear leftovers.
+    /// What the app keeps of a removal.
     pub fn removal(&self) -> &super::removal::Removal {
         &self.removal
     }

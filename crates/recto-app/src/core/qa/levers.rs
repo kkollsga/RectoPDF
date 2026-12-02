@@ -22,7 +22,6 @@ impl Inner {
         }
         if let Some(answer) = self.tools.removal().qa_verb(
             verb,
-            value,
             || super::super::removal::outside(&self.saver, &self.on_disk, &self.life),
             || super::super::removal::record_state(&self.saver),
         ) {
