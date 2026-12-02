@@ -1,4 +1,4 @@
-//! **Sheets over the window** (a save's problem today, Clear Leftovers next): what a sheet carries and what each answer does, pinned on the app's own core
+//! **Sheets over the window** (a save's problem): what a sheet carries and what each answer does, pinned on the app's own core
 //! before the sheets moved onto one Rust-worded model (`core/sheets.rs`).
 
 use super::changed_under_edits::{look, pdf_bytes, replace};

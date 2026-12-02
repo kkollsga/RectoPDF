@@ -107,10 +107,6 @@ impl SaveSupport for BackupsOnly {
     fn backups(&self) -> Option<PathBuf> {
         crate::removal_store::gate::backups_may_change(&self.root).then(|| self.folder.clone())
     }
-
-    fn provenance(&self, note: &recto_agent::saving::SaveNote<'_>) {
-        crate::removal_store::ledger::note_save(&self.folder, note);
-    }
 }
 
 /// Where the one backup of each original goes: `.noindex`, so Spotlight leaves the copies alone, and out of Time Machine.

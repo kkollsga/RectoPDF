@@ -16,6 +16,7 @@ mod journals;
 pub mod ledger;
 pub mod leftovers;
 mod legacy_session;
+pub(crate) mod old_ledger;
 /// What a state root's `removal/` can hold, and a plan to quiesce for: tests only, never the app.
 #[cfg(all(target_os = "macos", any(test, feature = "test-seams")))]
 pub mod pending_fixture;

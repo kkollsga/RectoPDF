@@ -24,7 +24,7 @@ const HOST_ONLY: &[(&str, &str)] = &[
     ),
     (
         "UiAction::SheetAnswered",
-        "closes the sheet showing, and the feature that showed it acts: a save problem's Save As opens that sheet, and Clear Leftovers' yes is the person's `removal clear` (`leftovers_sheet.rs`); with none showing it does nothing",
+        "closes the sheet showing, and the feature that showed it acts: a save problem's Save As opens that sheet; with none showing it does nothing",
     ),
 ];
 

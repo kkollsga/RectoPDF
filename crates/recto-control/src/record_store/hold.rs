@@ -16,7 +16,7 @@
 //! (`HoldRefused::Loading`), and a `load` asked while held returns `Withheld(Pending)` and touches nothing.
 //!
 //! **What is not covered.** `note_going_back`'s `went-back` marker may still be written between a write's first check and its lock: it holds no document
-//! data (design §10, D2c-3). `write_record`'s ledger note (`ledger::note_tabs`) is the ledger's, not a history store's. The hold refuses every write, the
+//! data (design §10, D2c-3). `write_record` notes nothing in a ledger any more (simple removal S2a). The hold refuses every write, the
 //! carrier's own included: `CleanSession`'s and `ClearFindText`'s writes through a hold are the command slice's to build.
 
 use super::*;

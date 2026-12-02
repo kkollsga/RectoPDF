@@ -372,7 +372,7 @@ impl Sleeper {
         let _ = self.step(Event::SetBudget(bytes));
     }
 
-    /// Whether the pass after the launch that removes older sleep files has ended: Clear leftovers waits for it, as it touches the update's copy.
+    /// Whether the pass after the launch that removes older sleep files has ended: a removal's leases wait for it (`qa removal-state`'s `ready`), as it touches the update's copy.
     pub fn older_pass_done(&self) -> bool {
         self.older.get().is_some()
     }

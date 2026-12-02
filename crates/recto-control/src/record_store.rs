@@ -428,6 +428,7 @@ impl RecordStore {
         if let Some(withheld) = self.gate() {
             return Loaded::Withheld(withheld);
         }
+        crate::removal_store::old_ledger::remove(&self.root);
         let main = self.fold_root();
         *self.dir.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = main.clone();
         let own = self.version_folder(&main, self.version);
@@ -867,7 +868,6 @@ impl RecordStore {
         progress.wrote_bytes += bytes.len() as u64;
         progress.writes += 1;
         drop(progress);
-        crate::removal_store::ledger::note_tabs(&self.root, &record.tabs);
         Ok(bytes.len() as u64)
     }
 
@@ -1495,15 +1495,9 @@ mod tests {
     use recto_session::sleep::encode_sleep;
     use std::fs::OpenOptions;
 
-    /// Removes a test's state folder once the detached `recto-ledger` thread a `write_record` started has ended: it writes `removal/ledger.v1` and adopts
-    /// journals under the root, so a removal while it runs fails with `ENOTEMPTY` or finds the folder made again.
+    /// Removes a test's state folder, and checks it is gone.
     fn remove_state(root: &Path) {
         let root = root.canonicalize().unwrap();
-        let until = std::time::Instant::now() + Duration::from_secs(10);
-        while crate::removal_store::ledger::running(&root) {
-            assert!(std::time::Instant::now() < until, "the ledger's thread didn't end");
-            std::thread::sleep(Duration::from_millis(2)); // ratchet: poll
-        }
         std::fs::remove_dir_all(&root).unwrap();
         assert!(!root.exists());
     }
@@ -2231,7 +2225,7 @@ mod tests {
     }
 
     /// Failure (review R7): an old journal a remove failed on is still there, with the record already naming the new one. Going over it again overwrites the live journal, and moves it to `closed-`, so the next `session save` says it doesn't read back and a kill loses what's kept.
-    /// Its cleanup waits for the ledger's thread (`remove_state`), which the record's write started and which is still writing under the root.
+    /// Its cleanup is `remove_state`.
     #[test]
     fn a_leftover_old_journal_doesnt_touch_the_live_one() {
         let (root, paths) = state();

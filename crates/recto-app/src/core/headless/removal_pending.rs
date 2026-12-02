@@ -111,6 +111,41 @@ fn turn_and_save_counting(disk: crate::testkit::headless::Disk) -> (Result<serde
     (saved, changed, kept)
 }
 
+/// Failure: the person's own Save, or the record write that follows an open, still notes its steps in the provenance ledger (simple removal S2a), so a state
+/// folder that never had a ledger grows a `removal/` folder with a file nothing reads and nothing deletes. An open, the record written, and the person's Save
+/// from the window's own lane leave `<root>/removal` not there. The save's note is written on the save's own thread, so its folder would be there when the save
+/// returns; the record write's note comes from a thread of its own, which the test waits out (S2b deletes that code).
+#[test]
+fn the_persons_save_and_the_record_write_leave_no_removal_folder() {
+    let disk = crate::testkit::headless::Disk::new();
+    let file = disk.pdf("doc.pdf", 3);
+    let app = disk.builder().start();
+    app.open(&file);
+    app.settle();
+    app.core().saver.write_soon();
+    app.advance(6_000);
+    app.settle();
+    app.core().perform("rotate.right".into());
+    app.settle();
+    app.core().perform("file.save".into());
+    app.settle();
+    assert!(
+        app.disk().paths().root.join("backups.noindex").exists(),
+        "the save went through and made its backup"
+    );
+    // The record write's note, if it were still made, is made on the ledger's own thread: let that thread end before looking.
+    let root = app.disk().paths().root.canonicalize().unwrap();
+    app.wait_for("the ledger's thread to end", || {
+        (!recto_control::removal_store::ledger::running(&root))
+            .then_some(())
+            .ok_or_else(|| "still running".to_string())
+    });
+    assert!(
+        !app.disk().paths().root.join("removal").exists(),
+        "nothing notes a save or a record write in a ledger"
+    );
+}
+
 /// Failure (D3b's gates, `removal.md` §10): a save made while a removal is unfinished keeps a new backup of the original, a copy of the file the removal's
 /// plan didn't pin, which a restore or a going back would then bring back after the purge. The save still goes through and the file is written, and no
 /// backup is made. The same save with no record there does make one (so the test can see what it stops).
@@ -149,22 +184,6 @@ fn a_pdf_edited_in_an_unreadable_record_window_can_be_saved() {
     std::fs::set_permissions(&slot, std::fs::Permissions::from_mode(0o666)).unwrap();
     let (saved, changed) = turn_and_save(disk);
     assert!(saved.is_ok() && changed, "{saved:?}, file changed: {changed}");
-}
-
-/// Failure (D3b review): `removal check` while an unfinished removal's record is there answers as a look that found nothing to offer (and an agent or a
-/// person reads "nothing to clear"), where `removal clear` is refused as busy. Both are refused as `removal_busy`, in the same words, and nothing is offered.
-#[test]
-fn a_removal_check_while_a_removal_is_pending_is_refused_as_busy() {
-    let bed = super::removal_clear::bed();
-    pending_at(&bed.root());
-    for level in [Level::ReadOnly, Level::Full] {
-        let refused = bed
-            .app
-            .agent(level, r#"{"cmd":"removal_check"}"#)
-            .expect_err("a check while a removal is pending");
-        assert_eq!(refused.code, "removal_busy", "{level:?}: {refused:?}");
-        assert!(refused.message.contains("left unfinished"), "{refused:?}");
-    }
 }
 
 /// Failure (D3b's gates, `removal.md` §10): a launch while a removal is unfinished prunes the old backups, which the plan pinned, outside the plan. The same

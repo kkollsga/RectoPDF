@@ -250,30 +250,11 @@ pub(crate) const ROWS: &[Spec] = &[
         ..BASE
     },
     Spec {
-        name: "qa removal-hold",
-        tag: "qa_drive",
-        group: GROUP_QA,
-        access: Access::At(Level::Control),
-        summary: "Holds the next `removal clear` before the act of a step of its plan until it's released, so what answers a check or a second clear meanwhile can be seen. Step 0 is the leases, then one step for each unfinished save, one for the update's copy and one for the session copies.",
-        args: &[Arg {
-            key: "value",
-            flag: None,
-            kind: Kind::Text,
-            required: true,
-            help: "A step number, or `release`.",
-        }],
-        fixed: &[("verb", "removal_hold")],
-        data: "`qa state`'s `app`.",
-        examples: &["recto qa removal-hold 1", "recto qa removal-hold release"],
-        client_wait_s: 35,
-        ..BASE
-    },
-    Spec {
         name: "qa removal-state",
         tag: "qa_drive",
         group: GROUP_QA,
         access: Access::At(Level::Control),
-        summary: "Says what Clear leftovers holds: how many plans wait for a yes, whether a clear is running, whether it is held, which sheet the window has over it (`none`, `offer`, `looked` or `told`, never the plan), whether a clear may begin (`ready`), which writers a removal's walk holds and where the last walk stopped (`quiet`), what an unfinished removal's record is (`record`: `nothing`, `pending` or `unreadable`) and what the session's files are left as they are because of it (`withheld`).",
+        summary: "Says what a removal holds: whether its leases may be taken (`ready`), which writers a removal's walk holds and where the last walk stopped (`quiet`), what an unfinished removal's record is (`record`: `nothing`, `pending` or `unreadable`) and what the session's files are left as they are because of it (`withheld`).",
         args: &[Arg {
             key: "value",
             flag: None,
@@ -282,7 +263,7 @@ pub(crate) const ROWS: &[Spec] = &[
             help: "`show`.",
         }],
         fixed: &[("verb", "removal_state")],
-        data: "`{ pending, clearing, held, sheet, ready, quiet, record, withheld }`.",
+        data: "`{ ready, quiet, record, withheld }`.",
         examples: &["recto qa removal-state show"],
         client_wait_s: 35,
         ..BASE
@@ -606,7 +587,6 @@ pub(super) const VERBS: &[QaVerb] = &[
     verb("owner_edit", Person, None),
     verb("note_input", Condition, None),
     verb("hold_reads", Condition, None),
-    verb("removal_hold", Condition, None),
     verb("removal_state", Condition, None),
     verb("hand_off_quit", Condition, None),
     verb("sheet", Condition, Some(Dialogs)),
