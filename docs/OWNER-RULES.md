@@ -23,6 +23,20 @@ The owner's product rules and one-off decisions, in their words, with the date. 
   2. "agreed": a failure of RectoPDF's own (such as being unable to lock its own files) has no words of its own: "RectoPDF couldn't finish the removal. Nothing was changed."
   3. "yes": after a removal the selection behaves as after a Save. A copy still being prepared stops with "This file changed on disk, so the copy stopped.", and one that finished just before is dropped without a word, as a Save does today.
 - **Not yet answered**, put the same day: that an interrupted removal is finished by itself at the next launch, the session opening normally (this follows from the rule for speed copies); and that a removal may be started by the person or by an agent at Full, as Clear Leftovers may.
+- **The simple removal's questions, all decided (2026-12-02).** Put on 2026-11-29 with one recommendation each, the owner: "All yes". So:
+  1. Clear Leftovers is taken out (its menu item, palette row and `recto removal check/clear`); its work becomes automatic.
+  2. Settings gets a "keep a backup" option, off by default (the owner words it when it is built).
+  3. The copy an update keeps of the session is deleted at the new version's first clean quit, not after a week.
+  4. Old session copies and set-aside journals are deleted at the next clean quit.
+  5. A removal forgets only that document's key, so other documents keep their search index (this replaces 2026-11-27's "clear them all").
+  6. A document's files from a crashed save are deleted by its removal, not moved to the Bin (this replaces 2026-11-26), as a copy in the Bin is still readable.
+  7. After the next launch finishes an interrupted removal, nothing is said.
+  8. An interrupted removal finishes by itself at the next launch, the session opening normally.
+  9. A removal may be started by the person or by an agent at Full, as Clear Leftovers could.
+  10. The words when a removal stops after the cleaned file is already in place: "RectoPDF couldn't finish the removal. It will finish the next time RectoPDF opens."
+  11. Every search index is rebuilt once after the update (taken as known).
+  - Also yes: the memory guard (`tools/sysguard/sysguard.sh`) keeps covering Seedwell's jobs through `local.env`, now that swap alone no longer makes it act.
+  - Still the owner's to word or review when they are built: the confirmation sheet's words, and the rewritten `PRIVACY.md` section (the drafts in the as-built sections).
 - **The clipboard is not cleared.** Asked whether a redaction should clear the clipboard when the last thing on it is a copy RectoPDF made, the owner: "Clipboard clearing is not something we do". So no removal or redaction touches the clipboard. What is already on it is the person's (as `PRIVACY.md` lists a consumed clipboard among the copies RectoPDF doesn't erase). Item P of step 4c is closed without being built.
 
 ## Decisions of 2026-11-28 (put with recommendations; owner: "I agree with your recommendations")
