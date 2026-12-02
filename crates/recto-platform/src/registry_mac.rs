@@ -129,15 +129,16 @@ pub fn none_registered_under(all: &[Registered], bundles: &[PathBuf]) -> bool {
     !all.iter().any(|copy| bundles.iter().any(|bundle| copy.path.starts_with(bundle)))
 }
 
-/// The same without waiting, for a process on its way out: the tool outlives it.
-pub fn forget_soon(bundle: &Path) {
-    let _ = Command::new(LSREGISTER)
+/// The same without waiting, for a process on its way out: the tool outlives it. Whether the tool was started, so the process can say which it was.
+pub fn forget_soon(bundle: &Path) -> bool {
+    Command::new(LSREGISTER)
         .arg("-u")
         .arg(bundle)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .spawn();
+        .spawn()
+        .is_ok()
 }
 
 /// Forgets every bundle in a folder that's about to go, nested ones included (a renderer helper inside a kept copy is registered by a scan too), a few levels down. Bounded by the levels, and only folders are looked in.
