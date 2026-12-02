@@ -74,7 +74,7 @@ fn a_save_as_through_local_leaves_a_ledger_that_has_begun_as_it_was() {
     std::fs::create_dir_all(&removal).unwrap();
     std::fs::set_permissions(&removal, std::fs::Permissions::from_mode(0o700)).unwrap();
     let begun = recto_core::removal::encode_header(1_000);
-    std::fs::write(removal.join("ledger.v1"), &begun).unwrap();
+    std::fs::write(removal.join("ledger.v1"), begun.as_slice()).unwrap();
     std::fs::set_permissions(removal.join("ledger.v1"), std::fs::Permissions::from_mode(0o600)).unwrap();
     let mut session = recto_session::Session::new(DrawableLoader);
     let mut log = crate::log::ActivityLog::new(&paths);
