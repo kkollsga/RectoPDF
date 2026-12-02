@@ -629,7 +629,10 @@ mod tests {
         // The seal alone refuses it: `decode` also checks the corpus key, so the seal's own bind is asked directly.
         let mut moved = fs::read(&from).unwrap();
         assert!(doc_seal::open(&doc(), doc_seal::Purpose::Contents, key(2).as_bytes(), &mut moved.clone()).is_err());
-        assert!(doc_seal::open(&doc(), doc_seal::Purpose::Contents, key(1).as_bytes(), &mut moved).is_ok(), "bound to its own corpus key");
+        assert!(
+            doc_seal::open(&doc(), doc_seal::Purpose::Contents, key(1).as_bytes(), &mut moved).is_ok(),
+            "bound to its own corpus key"
+        );
         fs::rename(&from, &to).unwrap();
         assert_eq!(read(&root, &pdf, key(2), &doc()), None);
         assert!(!to.exists(), "and the copy that doesn't open is removed");

@@ -355,7 +355,11 @@ impl<L: DocLoader + Clone> SessionHost<L> {
     #[must_use]
     pub fn with_generating(mut self, paths: &StatePaths) -> Self {
         let caches = Arc::clone(self.caches.get_or_insert_with(|| Arc::new(CachesLease::take(paths))));
-        self.generator = Some(Generator::new(&paths.generated, caches));
+        let generator = Generator::new(&paths.generated, caches);
+        if let Some(indexer) = &self.indexer {
+            generator.set_keys(indexer.clone());
+        }
+        self.generator = Some(generator);
         self
     }
 

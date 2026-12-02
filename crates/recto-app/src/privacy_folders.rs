@@ -142,7 +142,9 @@ fn make_every_folder(app: &HeadlessApp, file: &Path) {
     // Made by the store's own writer, which the generator calls, and not by running the helper: the session only ever starts the walled `RectoStructure.app` in an installed app (`Structure::installed`), which a test isn't, and what this test holds is the folder the writer makes.
     let generated = app.disk().paths().generated.clone();
     let key = recto_index::corpus::CorpusKey::of_file(file).expect("the file's key");
-    recto_index::generated::write(&generated, file, key, &recto_index::generated::Generated::default()).expect("the generated contents written");
+    let doc_key = recto_platform::find_key::FindKey::for_document(&recto_platform::find_key::FindKey::in_memory().expect("a key"), [7; 16], &[9; 32])
+        .expect("a document's key");
+    recto_index::generated::write(&generated, file, key, &doc_key, &recto_index::generated::Generated::default()).expect("the generated contents written");
     let has_something = |folder: &Path| std::fs::read_dir(folder).is_ok_and(|mut entries| entries.next().is_some());
     app.wait_until("the generated contents written", || has_something(&generated));
     app.settle();

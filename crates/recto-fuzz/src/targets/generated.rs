@@ -6,8 +6,10 @@ use crate::guard::{Budget, within};
 use crate::input::Take;
 use recto_control::structure::headings::read_all;
 use recto_index::corpus::CorpusKey;
+use recto_index::doc_seal;
 use recto_index::generated::visible::{Found, Headings, InkSource, PageInk, keep_visible};
 use recto_index::generated::{Generated, MAX_DEPTH, MAX_ENTRIES, MAX_PAGES, MAX_TITLE_BYTES, PLACE_SCALE};
+use recto_platform::find_key::FindKey;
 use recto_proto::{CharRecord, PageFrame};
 use serde_json::{Value, json};
 use std::time::Duration;
@@ -182,12 +184,39 @@ impl InkSource for Spells {
     }
 }
 
+/// A document's key for the seal: made once.
+fn doc_key() -> &'static FindKey {
+    static KEY: std::sync::OnceLock<FindKey> = std::sync::OnceLock::new();
+    KEY.get_or_init(|| {
+        let session = FindKey::in_memory().unwrap_or_else(|_| unreachable!());
+        FindKey::for_document(&session, [7; 16], &[9; 32]).unwrap_or_else(|| unreachable!())
+    })
+}
+
+/// The kept file's seal: any bytes either don't open, or open to what's decoded as hostile as any other file; and what's sealed opens to what was put in. A short input never panics.
+fn sealed(data: &[u8], shaped: &[u8]) {
+    let mut blob = data.to_vec();
+    if let Ok(plain) = doc_seal::open(doc_key(), doc_seal::Purpose::Contents, key().as_bytes(), &mut blob) {
+        if let Ok(generated) = Generated::decode(&blob[plain], key()) {
+            holds(&generated);
+        }
+    }
+    let _ = doc_seal::owner(data);
+    let Ok(mut kept) = doc_seal::seal(doc_key(), doc_seal::Purpose::Contents, key().as_bytes(), shaped) else {
+        return;
+    };
+    assert_eq!(kept.len(), shaped.len() + doc_seal::OVERHEAD);
+    let range = doc_seal::open(doc_key(), doc_seal::Purpose::Contents, key().as_bytes(), &mut kept).unwrap_or_else(|_| unreachable!("what's sealed opens"));
+    assert_eq!(&kept[range], shaped);
+}
+
 pub fn check(data: &[u8]) {
     within("generated", BUDGET, || {
         if let Ok(generated) = Generated::decode(data, key()) {
             holds(&generated);
         }
         let shaped = shaped(data);
+        sealed(data, &shaped);
         if let Ok(generated) = Generated::decode(&shaped, key()) {
             holds(&generated);
         }

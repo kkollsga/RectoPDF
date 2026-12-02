@@ -208,7 +208,10 @@ fn cancelled_part_way_nothing_is_written() {
         assert!(Instant::now() < until, "it didn't stop when cancelled");
         std::thread::sleep(Duration::from_millis(5)); // ratchet: poll
     }
-    assert!(generated::read(&root, &pdf.0, key).is_none(), "something was written for a cancelled job");
+    assert!(
+        std::fs::read_dir(&root).ok().is_none_or(|mut kept| kept.next().is_none()),
+        "something was written for a cancelled job"
+    );
     assert!(generator.held(key).is_none());
     // Its child is collected: the runner never leaves a helper behind.
     assert_eq!(children(), "", "children left");

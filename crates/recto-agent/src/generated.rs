@@ -38,6 +38,8 @@ pub trait Generating: Send + Sync {
     fn state(&self, key: CorpusKey) -> GenState;
     /// Ones made for a file whose key can't be trusted on disk, held for this session only.
     fn held(&self, key: CorpusKey) -> Option<Arc<Generated>>;
+    /// Ones kept on disk, sealed under the document's own key: read with the key this host holds for the document, which never reaches the caller. `None` when there's none, or no key to open them with. Not on the window's thread or the session's.
+    fn read_kept(&self, path: &Path, key: CorpusKey) -> Option<Generated>;
     /// Stops what's on its way for this file, or for all.
     fn cancel(&self, key: Option<CorpusKey>);
     /// Stops what's on its way for these files, by path, every version, or for every file.
@@ -73,7 +75,7 @@ pub(crate) fn clear(generating: &dyn Generating, paths: Option<&[PathBuf]>, keys
 
 /// One file's generated contents, if they've been made: in memory, or from disk.
 pub fn find(generating: &dyn Generating, path: &Path, key: CorpusKey) -> Option<Arc<Generated>> {
-    generating.held(key).or_else(|| generated::read(generating.root(), path, key).map(Arc::new))
+    generating.held(key).or_else(|| generating.read_kept(path, key).map(Arc::new))
 }
 
 /// The words for a refusal or a failure's code. Rust's own, with no text from a file.
@@ -291,6 +293,9 @@ mod tests {
             super::GenState::Failed(self.0.into())
         }
         fn held(&self, _: super::CorpusKey) -> Option<std::sync::Arc<super::Generated>> {
+            None
+        }
+        fn read_kept(&self, _: &std::path::Path, _: super::CorpusKey) -> Option<super::Generated> {
             None
         }
         fn cancel(&self, _: Option<super::CorpusKey>) {}

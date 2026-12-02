@@ -115,6 +115,9 @@ impl Generating for Contents {
     fn held(&self, _key: CorpusKey) -> Option<Arc<recto_index::generated::Generated>> {
         None
     }
+    fn read_kept(&self, _path: &Path, _key: CorpusKey) -> Option<recto_index::generated::Generated> {
+        None
+    }
     fn cancel(&self, _key: Option<CorpusKey>) {}
     fn cancel_files(&self, _paths: Option<&[PathBuf]>) {
         self.cancels.fetch_add(1, Ordering::SeqCst);
@@ -162,7 +165,8 @@ fn a_world_keyed(uses: Uses, claim: bool, keyed: bool, refused: Option<CachesRef
     let find_key = FindKey::for_tests(5);
     let texts: Vec<Option<String>> = (0..3).map(|page| Some(format!("Page {page} has some words in it"))).collect();
     build_text_corpus(&find_key, &root, (key, Some(&file.0)), &texts).unwrap();
-    recto_index::generated::write(&contents_root, &file.0, key, &recto_index::generated::Generated::default()).unwrap();
+    let doc_key = FindKey::for_document(&find_key, [7; 16], &[9; 32]).unwrap();
+    recto_index::generated::write(&contents_root, &file.0, key, &doc_key, &recto_index::generated::Generated::default()).unwrap();
     let session = Mutex::new(Session::new(Pdf));
     session.with(|session| session.open(&file.0).unwrap());
     let indexer = Arc::new(Indexer {

@@ -185,6 +185,32 @@ impl Indexer {
         DocKeyUse::of_document(session, found.map(|(key, _)| key))
     }
 
+    /// **A document's key for a writer of a speed copy** (generated contents; S5a): the one there is, said used again when it's over a month old, or a new one made. **May wait for the session's key, so never on the window's thread or the session's.** `None` when there's no key, the file can't be looked at, or the key file can't be written. The use is counted, as [`Self::document_key`]'s is. This and the build's are the two places a key is made.
+    pub fn key_for_writing(&self, path: &Path) -> Option<KeyUse<'_>> {
+        let session = self.find_key()?;
+        let keys = &self.0.doc_keys;
+        let today = crate::doc_keys::today();
+        if let Some((key, made)) = keys.key_and_age_of(&session, path) {
+            if crate::doc_keys::DocKeys::is_old(made, today)
+                && let Some(doc) = crate::doc_keys::doc_of(path)
+            {
+                keys.use_again_if_old(&session, &doc, today);
+            }
+            return Some(session.with_key(key));
+        }
+        let key = keys.make_key_of(&session, path)?;
+        Some(session.with_key(key))
+    }
+
+    /// Whether a key of this id is held, for a sweep of speed copies: `None` when that can't be said (no key, a key out of reach for now so the lasting keys' file isn't ours to speak of, or a key file that couldn't be looked at), and a sweep keeps what it can't say.
+    pub fn holds_key(&self, id: &[u8; 16]) -> Option<bool> {
+        let session = self.find_key()?;
+        if session.source() == recto_platform::find_key::Source::MemoryForNow {
+            return None;
+        }
+        self.0.doc_keys.holds(&session, recto_index::doc_keys::KeyId(*id))
+    }
+
     /// **The key if it's in hand, never waiting for it:** for Find, which a person's search must never wait on the key for (the second review's item 5, 2026-11-15). Taking it checks this copy's whole bundle against its signature before the Keychain is asked: by `what_the_release_check_costs`, 578–652 ms in five runs on a 143 MB build of the app (2026-11-15, warm cache, the machine under load), as the review measured 0.62–0.71 s on the 141 MB release. The first ask while it isn't in hand starts its taking on its own thread and goes on without it, so that search reads its pages live and touches no corpus, and a later one has the key. Starts nothing on the UI thread.
     pub fn find_key_in_hand(&self) -> Option<KeyUse<'_>> {
         self.0.begin_use()?;
@@ -370,7 +396,7 @@ impl Shared {
                         self.doc_keys.holds(wrap, recto_index::doc_keys::KeyId(*id)).unwrap_or(true)
                     });
                 }
-                // The document's key is made here and nowhere else: a failure to make it is the same code as no key, which the failure pause already holds back.
+                // The document's key is made here, and by a writer of a speed copy through `key_for_writing`, and nowhere else: a failure to make it is the same code as no key, which the failure pause already holds back.
                 let Some(doc_key) = self.doc_keys.make_key_of(wrap, &job.path) else {
                     return json!({ "state": "failed", "code": "no_find_key" });
                 };

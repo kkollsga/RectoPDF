@@ -446,6 +446,9 @@ mod tests {
         fn held(&self, _: recto_index::corpus::CorpusKey) -> Option<std::sync::Arc<recto_index::generated::Generated>> {
             None
         }
+        fn read_kept(&self, _: &Path, _: recto_index::corpus::CorpusKey) -> Option<recto_index::generated::Generated> {
+            None
+        }
         fn cancel(&self, _: Option<recto_index::corpus::CorpusKey>) {}
         fn cancel_files(&self, _: Option<&[PathBuf]>) {}
         fn making(&self, _: Option<&[PathBuf]>) -> bool {
