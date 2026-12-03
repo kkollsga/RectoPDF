@@ -1539,10 +1539,11 @@ fn a_long_outline_scrolls_by_itself_and_keeps_the_tabs_on_screen() {
             && state["app"]["contents"]["current_in_view"] == true
             && state["app"]["contents"]["frames_running"] == false
     });
-    // Failure (the first real-app run with the current entry found by place, 2026-11-14): a document whose first entry is a little way down its first page,
+    // Failure (the first real-app run with the current entry found by place, 2026-11-14): a document whose first entry is a little way down its first page
+    // (y 600 on a 792 pt page is 242 thousandths down, below the head room of 150, so nothing is current above it),
     // opened at its top, has no entry current, and its list was left scrolled where the long one's was, past its end, with no row drawn. It's drawn from its
     // top; and once an entry is current, it's in view.
-    let below = outlined_at(20, "/XYZ 0 700 0", "below-the-top.pdf");
+    let below = outlined_at(20, "/XYZ 0 600 0", "below-the-top.pdf");
     run.ok(&["open", below.0.to_str().unwrap()]);
     run.settled();
     let top = wait_for(&run, |state| {
