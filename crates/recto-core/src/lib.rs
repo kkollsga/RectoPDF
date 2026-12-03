@@ -214,8 +214,9 @@ impl Toc {
     pub fn band_at(&self, page: u32, top: u16, placed: impl Fn(u32) -> bool) -> Band {
         let key = |entry: &TocEntry| (entry.page, if placed(entry.page) { entry.top } else { 0 });
         let current = self.nearest(page, top.saturating_add(TOP_SLACK), &placed).map(|(_, key)| key);
+        let head = self.head_room_top(page, &placed);
         let lo = current
-            .filter(|(at_page, _)| *at_page == page)
+            .filter(|(at_page, at_top)| *at_page == page && Some(*at_top) != head)
             .map_or(0, |(_, top)| top.saturating_sub(TOP_SLACK));
         let hi = self
             .entries
@@ -227,7 +228,21 @@ impl Toc {
         Band { page, lo, hi }
     }
 
+    /// The place of `page`'s highest entry when it is within [`HEAD_ROOM`]: that entry counts as reached from anywhere on the page.
+    fn head_room_top(&self, page: u32, placed: &impl Fn(u32) -> bool) -> Option<u16> {
+        if page == NONE || !placed(page) {
+            return None;
+        }
+        self.entries
+            .iter()
+            .filter(|entry| entry.page == page)
+            .map(|entry| entry.top)
+            .min()
+            .filter(|top| *top <= HEAD_ROOM)
+    }
+
     fn nearest(&self, page: u32, top: u16, placed: impl Fn(u32) -> bool) -> Option<(usize, (u32, u16))> {
+        let top = top.max(self.head_room_top(page, &placed).unwrap_or(0));
         let mut best: Option<(usize, (u32, u16))> = None;
         for (at, entry) in self.entries.iter().enumerate() {
             let key = (entry.page, if placed(entry.page) { entry.top } else { 0 });
@@ -242,6 +257,11 @@ impl Toc {
 /// How far past the top of the reader's view an entry may be and still be the one being read, in thousandths of the page: the place a view reports is rounded
 /// to a pixel (about 4 points of a letter page), and a click lands an entry's top on the view's top, so this covers only the rounding.
 pub const TOP_SLACK: u16 = 5;
+
+/// How far down a page its highest entry may be and still count as reached from anywhere on that page, in thousandths: 150 is about a 1-inch top margin plus a
+/// running head on a letter page, where a heading at the top of a page sits (a generated contents places one at 73). Without it a jump to a page left the
+/// section before it marked, as the view's top is above the heading (owner's decision, 2026-12-03). Only the line's own page and its first entry get it.
+pub const HEAD_ROOM: u16 = 150;
 
 /// A stretch of one page in which the same entry is current while the top of the view is in it: thousandths from `lo` up to but not including `hi`. Past the page's end, `hi` is one past
 /// [`TOP_SCALE`], so no place on it leaves it.
@@ -752,9 +772,9 @@ mod tests {
     /// be sorted) mark one below the reader, an unplaced entry after a placed one hides the placed one it is below, or entries at one place pick the first.
     #[test]
     fn the_entry_being_read_is_the_greatest_place_at_or_above_the_top_and_ties_go_to_the_later() {
-        let toc = placed_toc(&[(0, 600), (0, 100), (0, 400)]);
+        let toc = placed_toc(&[(0, 600), (0, 200), (0, 400)]);
         let at = |top| toc.current_at(0, top, |_| true);
-        assert_eq!((at(50), at(150), at(450), at(700)), (None, Some(1), Some(2), Some(0)), "out of order");
+        assert_eq!((at(50), at(250), at(450), at(700)), (None, Some(1), Some(2), Some(0)), "out of order");
         let toc = placed_toc(&[(0, 300), (0, 0)]);
         assert_eq!(
             (toc.current_at(0, 0, |_| true), toc.current_at(0, 400, |_| true)),
@@ -767,21 +787,45 @@ mod tests {
         assert_eq!(toc.current_at(0, 1000, |_| true), None, "an earlier page has none");
     }
 
-    /// The coordinator's decision of 2026-11-14, pinned: before the document's first entry nothing is current (the first heading is marked as it reaches
-    /// the top of the view), and above a later page's first entry the page before's last entry is. Failure: the first entry marked before it's reached,
-    /// or a later page's top with nothing marked.
+    /// The coordinator's decision of 2026-11-14, pinned, with the head room added on 2026-12-03: before the document's first entry nothing is current (the
+    /// first heading is marked as it reaches the top of the view) when that entry is far down the page (past [`HEAD_ROOM`]), and above a later page's first
+    /// entry, when it's far down, the page before's last entry is. A first entry within the head room is reached from its page's top (the old rule marked
+    /// the section before it after a jump, see the head room test). Failure: the first entry marked before it's reached, or a later page's top with nothing marked.
     #[test]
     fn before_the_first_entry_nothing_is_current_and_above_a_later_pages_first_the_page_befores_last_is() {
-        let toc = placed_toc(&[(0, 91), (0, 500), (1, 200), (3, 300)]);
+        let toc = placed_toc(&[(0, 191), (0, 500), (1, 200), (3, 300)]);
         let at = |page, top| toc.current_at(page, top, |_| true);
         assert_eq!(
-            (at(0, 0), at(0, 91 - TOP_SLACK - 1)),
+            (at(0, 0), at(0, 191 - TOP_SLACK - 1)),
             (None, None),
-            "the document's top, its first entry 91 down"
+            "the document's top, its first entry 191 down"
         );
-        assert_eq!(at(0, 91 - TOP_SLACK), Some(0), "the first entry as it reaches the top");
+        assert_eq!(at(0, 191 - TOP_SLACK), Some(0), "the first entry as it reaches the top");
         assert_eq!((at(1, 0), at(1, 150)), (Some(1), Some(1)), "page 2 above its first entry: page 1's last");
         assert_eq!(at(3, 0), Some(2), "page 4 above its first entry, after a page with none: page 2's last");
+        let near = placed_toc(&[(0, 91), (0, 500)]);
+        assert_eq!(
+            near.current_at(0, 0, |_| true),
+            Some(0),
+            "a first entry within the head room is reached from the top"
+        );
+    }
+
+    /// Failure: after a jump to a page, the sidebar marked the section before the one shown (the 0.1.4 draft's on-screen pass, 2026-12-03): a heading at
+    /// the top of a page sits a little way down its margin, so with the view at the page's top it wasn't reached. Also that the head room reaches only a
+    /// page's first entry, and only within [`HEAD_ROOM`].
+    #[test]
+    fn a_pages_first_heading_in_its_top_margin_is_reached_from_the_pages_top() {
+        let toc = placed_toc(&[(0, 73), (1, 73), (2, 73), (2, 400), (3, 400)]);
+        let at = |page, top| toc.current_at(page, top, |_| true);
+        assert_eq!(at(2, 0), Some(2), "after a jump to page 3");
+        assert_eq!(at(0, 0), Some(0));
+        assert_eq!(at(2, 300), Some(2), "the second heading isn't reached early");
+        assert_eq!(at(2, 400), Some(3));
+        assert_eq!(at(3, 0), Some(3), "past the head room: the page before's last carries on");
+        assert_eq!(toc.band_at(2, 0, |_| true).lo, 0);
+        assert_eq!(toc.band_at(2, 0, |_| true).hi, 400 - TOP_SLACK);
+        assert_eq!(toc.band_at(2, 0, |_| true).page, 2);
     }
 
     /// Failure: the place a view reports is rounded to a pixel, and an entry jumped to lies a hair below it, so the entry the reader jumped to isn't the
@@ -814,7 +858,7 @@ mod tests {
     /// (the mark stays on an entry the reader has left).
     #[test]
     fn the_band_is_where_the_same_entry_stays_current() {
-        let toc = placed_toc(&[(0, 0), (0, 300), (0, 600), (1, 100)]);
+        let toc = placed_toc(&[(0, 0), (0, 300), (0, 600), (1, 200)]);
         let band = toc.band_at(0, 400, |_| true);
         assert_eq!(
             band,
@@ -838,7 +882,7 @@ mod tests {
         let above = toc.band_at(1, 20, |_| true);
         assert_eq!(
             (above.lo, above.hi),
-            (0, 100 - TOP_SLACK),
+            (0, 200 - TOP_SLACK),
             "before the page's first entry, the last one of the page before carries on"
         );
     }
