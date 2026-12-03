@@ -819,3 +819,11 @@ What went wrong, and what changes:
   - The memory guard read swap alone as critical (68% free) and stopped jobs of this project and of Seedwell all afternoon. It is fixed and tested, and the owner has been told.
   - `heap`/`sample` hung for part of the afternoon and recovered by themselves.
 - **Changes:** none new beyond those recorded above. The worker prompt carries the seed and reset rules.
+
+## 0.1.4 released (2026-12-03)
+
+- Cut from `main` at `6846101b`: tagged 2026-12-03 07:2x, published 07:32 UTC on the owner's word. Release run 47054121151 (gate, build, team signing and notarization of the app and both helpers, draft). The feed answers 0.1.4 without credentials; zip 18,633,218 bytes, sha256 `eb61298e…`.
+- Before it: the release-readiness review (2026-12-02) found PRIVACY.md untrue about plain generated contents (fixed at launch), Clear Leftovers about to ship (S2a took it out, owner's choice), and the structure helper never team-signed (preflight 46965457339 passed). The macOS 15 fallback was tried (preflight 46933597990): Xcode 16.4 and a Swift type-check failure, so it isn't ready (PLAN).
+- The first draft (run 46990928859) was withdrawn on the owner's word after its on-screen pass found the contents sidebar marking the section before the one shown after a jump (in 0.1.3 too). Fixed in `recto-core` (a page's first heading within 150‰ counts as reached), tagged again, every check run again.
+- Faults found by the release's own tooling and fixed on the way: the carry check's cleanup waited forever on an unrelated app's helper with a replaced executable (`cleanup.py`, start time); the carry check had no 0.1.3/0.1.0-to-0.1.4 pair files; effects tests that pinned the machine's speed. `check-draft-test.sh`'s RectoRemovalGate case was run for the first time and passed.
+- Lessons: the on-screen pass on the signed draft found a real fault that every automated check passed over; it stays a step, and its shots get looked at, not only listed. A tool's strictness about unknown processes needs a bound on what can be ours (start time), or one long-running app on the machine stops it for good.
