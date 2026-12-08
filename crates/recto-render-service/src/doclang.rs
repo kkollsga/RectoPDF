@@ -37,6 +37,7 @@ pub const MAX_CACHE_FILES: usize = 256;
 /// Maximum age of cached DocLang PDFs on disk (30 days).
 pub const MAX_CACHE_AGE: Duration = Duration::from_secs(30 * 86_400);
 /// Exit code used by `recto-doclang`'s self-watch when memory exceeds `memory_limit`.
+#[cfg(unix)]
 const EXIT_OVER_LIMIT: i32 = 3;
 /// Reader thread stack size.
 const READER_STACK: usize = 256 * 1024;
@@ -420,7 +421,7 @@ fn run_walled_helper(path: &Path, doc_file: &File) -> Result<Vec<u8>, DocLangErr
                         let _ = tx.send(HelperMsg::Result(Err(DocLangError::BadAnswer)));
                         return;
                     };
-                    if len < 8 || len > MAX_PDF_BYTES {
+                    if !(8..=MAX_PDF_BYTES).contains(&len) {
                         let _ = tx.send(HelperMsg::Result(Err(DocLangError::BadAnswer)));
                         return;
                     }
