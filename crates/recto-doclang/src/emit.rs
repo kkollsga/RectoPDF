@@ -3,7 +3,7 @@
 use crate::formula::convert_latex;
 use crate::limits::Limits;
 use crate::otsl::{CellKind, TableGrid};
-use crate::xml::{Block, DocLangDoc, Inline, inlines_empty, inlines_to_plain};
+use crate::xml::{Block, DocLangDoc, Inline, inlines_empty};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
@@ -175,7 +175,7 @@ impl EmitCtx<'_> {
                         // Only show non-standard markers when unordered, or let Typst number cleanly.
                         let is_trivial_bullet = matches!(marker.as_str(), "•" | "-" | "*" | "·" | "▪" | "◦");
                         if !*ordered && !is_trivial_bullet {
-                            let _ = write!(self.out, "*{}* ", escape_typst_content(marker));
+                            let _ = write!(self.out, "#strong[{}] ", escape_typst_content(marker));
                         }
                     }
                     self.emit_inlines(&item.content);
@@ -472,20 +472,5 @@ pub fn typst_string(s: &str) -> String {
         }
     }
     out.push('"');
-    out
-}
-
-#[allow(dead_code)]
-pub fn plain_summary(doc: &DocLangDoc) -> String {
-    let mut out = String::new();
-    for b in &doc.blocks {
-        match b {
-            Block::Heading { content, .. } | Block::Paragraph { content } => {
-                out.push_str(&inlines_to_plain(content));
-                out.push('\n');
-            }
-            _ => {}
-        }
-    }
     out
 }

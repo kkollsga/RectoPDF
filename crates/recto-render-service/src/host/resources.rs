@@ -103,7 +103,20 @@ pub(super) fn open_document(path: &std::path::Path) -> Result<std::fs::File, Ren
         Refused::NotADocument => RenderFailure::NotPdf,
         Refused::Look(error) | Refused::Open(error) => of_open(&error),
     })?;
-    if let Some(pdf_file) = crate::doclang::open_cached_pdf(path, &file).map_err(|_| RenderFailure::NotPdf)? {
+    if let Some(pdf_file) = crate::doclang::open_cached_pdf(path, &file).map_err(|err| {
+        use crate::doclang::DocLangError;
+        match err {
+            DocLangError::StartRefused => RenderFailure::StartRefused,
+            DocLangError::HelperMissing
+            | DocLangError::NotSandboxed
+            | DocLangError::InsideAnotherSandbox
+            | DocLangError::WallsFailed
+            | DocLangError::Unconfirmed
+            | DocLangError::TimedOut
+            | DocLangError::OverMemory => RenderFailure::Unavailable,
+            _ => RenderFailure::NotPdf,
+        }
+    })? {
         return Ok(pdf_file);
     }
     // Not a success of the run: the renderer needs its shared memory too, and that is where a run ends ([`create_shared_memory`]).

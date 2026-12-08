@@ -78,9 +78,12 @@ fn build_folder(checkout: &Path) -> PathBuf {
     checkout.join("app/build.noindex/RectoPDF.app")
 }
 
-/// The structure helper laid out for the tests that start it (`tools/check.sh`, at `target/Helpers`): treated as the build folder is, since every such test starts it and none can be named for it.
-fn test_helper(checkout: &Path) -> PathBuf {
-    checkout.join("target/Helpers/RectoStructure.app")
+/// The helpers laid out for tests (`tools/check.sh`, at `target/Helpers`): treated as the build folder is, since tests start them and none can be named for them.
+fn test_helpers(checkout: &Path) -> [PathBuf; 2] {
+    [
+        checkout.join("target/Helpers/RectoStructure.app"),
+        checkout.join("target/Helpers/RectoDocLang.app"),
+    ]
 }
 
 /// Which `own-*` folder beside the build a path is in, and the process that made it: a test's own copy of the app (`OwnCopy`).
@@ -153,7 +156,7 @@ fn settle(paths: &[PathBuf]) -> Result<std::time::Duration, String> {
 
 /// What is done with a copy. **Another tree's ended test's copy is never this tree's to change, nor to answer for:** its tree's own stage forgets it and fails on it (2026-11-13: this stage forgot a copy another tree's update test had made 3 s before, blamed its own tree, and hid it from the tree whose test had left it).
 fn judge(copy: &Registered, checkout: &Path, temp: &Path, now_ms: u64, alive: impl Fn(u32) -> bool) -> Verdict {
-    if copy.path == build_folder(checkout) || copy.path == test_helper(checkout) {
+    if copy.path == build_folder(checkout) || test_helpers(checkout).contains(&copy.path) {
         return Verdict::BuildFolder;
     }
     match whose(copy, checkout, temp) {

@@ -31,9 +31,13 @@ const HELLO_DEADLINE: Duration = Duration::from_secs(20);
 /// Poll interval for memory & deadline watching while a job runs.
 const WATCH_EVERY: Duration = Duration::from_millis(25);
 /// Bounded cache size on disk (oldest entries evicted first).
-const MAX_CACHE_BYTES: u64 = 256 * 1024 * 1024;
+pub const MAX_CACHE_BYTES: u64 = 256 * 1024 * 1024;
 /// Bounded cache file count on disk.
-const MAX_CACHE_FILES: usize = 256;
+pub const MAX_CACHE_FILES: usize = 256;
+/// Maximum age of cached DocLang PDFs on disk (30 days).
+pub const MAX_CACHE_AGE: Duration = Duration::from_secs(30 * 86_400);
+/// Exit code used by `recto-doclang`'s self-watch when memory exceeds `memory_limit`.
+const EXIT_OVER_LIMIT: i32 = 3;
 /// Reader thread stack size.
 const READER_STACK: usize = 256 * 1024;
 
@@ -129,9 +133,16 @@ impl DocLangError {
 
 /// Configures the cache directory (typically `~/Library/Caches/RectoPDF/doclang.noindex` or `<state_dir>/doclang.noindex`).
 pub fn set_cache_dir(dir: PathBuf) {
+    let _ = swap_cache_dir(Some(dir));
+}
+
+/// Replaces the configured cache directory, returning the previous value (for RAII restoration in tests).
+pub fn swap_cache_dir(dir: Option<PathBuf>) -> Option<PathBuf> {
     let lock = CACHE_DIR.get_or_init(|| Mutex::new(None));
     if let Ok(mut guard) = lock.lock() {
-        *guard = Some(dir);
+        std::mem::replace(&mut *guard, dir)
+    } else {
+        None
     }
 }
 
@@ -163,6 +174,15 @@ pub fn clear_cache() {
             let _ = fs::remove_file(entry.path());
         }
     }
+}
+
+/// Removes the cached DocLang PDF for `path`'s current file version, if present.
+pub fn clear_file(path: &Path) {
+    let Ok(stamp) = recto_platform::file_stamp(path) else {
+        return;
+    };
+    let target = cache_dir().join(format!("{}.pdf", cache_key(stamp)));
+    let _ = fs::remove_file(target);
 }
 
 /// Finds the installed walled `RectoDocLang.app` executable. Never returns an unwalled bare binary.
@@ -209,8 +229,7 @@ pub fn open_cached_pdf(path: &Path, opened: &File) -> Result<Option<File>, DocLa
     if !looks_like_doclang_head(&head[..n], path) {
         return Ok(None);
     }
-    let pdf_path = ensure_compiled(path, opened)?;
-    let pdf_file = document_file::open_regular(&pdf_path).map_err(|_| DocLangError::Io)?;
+    let (_, pdf_file) = ensure_compiled(path, opened)?;
     Ok(Some(pdf_file))
 }
 
@@ -226,7 +245,7 @@ pub fn cached_pdf_path(path: &Path) -> Result<Option<PathBuf>, DocLangError> {
     if !looks_like_doclang_head(&head[..n], path) {
         return Ok(None);
     }
-    ensure_compiled(path, &file).map(Some)
+    ensure_compiled(path, &file).map(|(p, _)| Some(p))
 }
 
 fn peek_head(file: &File, buf: &mut [u8]) -> std::io::Result<usize> {
@@ -243,15 +262,15 @@ fn peek_head(file: &File, buf: &mut [u8]) -> std::io::Result<usize> {
     Ok(total)
 }
 
-fn ensure_compiled(path: &Path, doc_file: &File) -> Result<PathBuf, DocLangError> {
+fn ensure_compiled(path: &Path, doc_file: &File) -> Result<(PathBuf, File), DocLangError> {
     let stamp = open_file_stamp(doc_file).map_err(|_| DocLangError::Io)?;
     let key = cache_key(stamp);
     let dir = cache_dir();
     let target = dir.join(format!("{key}.pdf"));
 
-    // Fast cache hit: regular non-symlink file starting with `%PDF-`.
-    if is_valid_cached_pdf(&target) {
-        return Ok(target);
+    // Fast cache hit: regular non-symlink file starting with `%PDF-`, returned as an open handle directly.
+    if let Some(hit) = open_valid_cached_pdf(&target) {
+        return Ok((target, hit));
     }
 
     // Rewind descriptor 3 before passing to helper.
@@ -267,22 +286,25 @@ fn ensure_compiled(path: &Path, doc_file: &File) -> Result<PathBuf, DocLangError
     }
 
     write_cache_atomic(&dir, &target, &pdf_bytes)?;
+    // Open handle BEFORE eviction so concurrent/immediate eviction cannot race with the returned File.
+    let opened = open_valid_cached_pdf(&target).ok_or(DocLangError::Io)?;
     evict_cache(&dir);
-    Ok(target)
+    Ok((target, opened))
 }
 
-fn is_valid_cached_pdf(path: &Path) -> bool {
-    let Ok(meta) = fs::symlink_metadata(path) else {
-        return false;
-    };
-    if !meta.file_type().is_file() || meta.len() < 8 {
-        return false;
+fn open_valid_cached_pdf(path: &Path) -> Option<File> {
+    let mut f = document_file::open_regular(path).ok()?;
+    let meta = f.metadata().ok()?;
+    if meta.len() < 8 {
+        return None;
     }
-    let Ok(mut f) = document_file::open_regular(path) else {
-        return false;
-    };
     let mut magic = [0u8; 5];
-    f.read_exact(&mut magic).is_ok() && &magic == b"%PDF-"
+    f.read_exact(&mut magic).ok()?;
+    if &magic != b"%PDF-" {
+        return None;
+    }
+    f.seek(SeekFrom::Start(0)).ok()?;
+    Some(f)
 }
 
 /// Ensures the DocLang cache directory exists with private permissions (`0700`) and is excluded from Time Machine backups.
@@ -295,7 +317,8 @@ pub fn ensure_cache_dir(dir: &Path) -> std::io::Result<()> {
 fn write_cache_atomic(dir: &Path, target: &Path, bytes: &[u8]) -> Result<(), DocLangError> {
     ensure_cache_dir(dir).map_err(|_| DocLangError::Io)?;
     let seq = NEXT_TMP.fetch_add(1, Ordering::Relaxed);
-    let tmp = dir.join(format!(".tmp-{}-{seq}.pdf", std::process::id()));
+    // Use `.tmp` extension (not `.pdf`) so `evict_cache` never touches in-flight temporary files.
+    let tmp = dir.join(format!(".tmp-{}-{seq}.tmp", std::process::id()));
     {
         let mut f = recto_platform::local::open_private_for_writing(&tmp, true).map_err(|_| DocLangError::Io)?;
         f.write_all(bytes).map_err(|_| DocLangError::Io)?;
@@ -310,6 +333,7 @@ fn write_cache_atomic(dir: &Path, target: &Path, bytes: &[u8]) -> Result<(), Doc
 
 fn evict_cache(dir: &Path) {
     let Ok(rd) = fs::read_dir(dir) else { return };
+    let now = std::time::SystemTime::now();
     let mut items: Vec<(PathBuf, u64, std::time::SystemTime)> = Vec::new();
     let mut total: u64 = 0;
     for entry in rd.flatten() {
@@ -321,6 +345,10 @@ fn evict_cache(dir: &Path) {
             && meta.file_type().is_file()
         {
             let mtime = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
+            if now.duration_since(mtime).is_ok_and(|age| age > MAX_CACHE_AGE) {
+                let _ = fs::remove_file(&p);
+                continue;
+            }
             total = total.saturating_add(meta.len());
             items.push((p, meta.len(), mtime));
         }
@@ -471,8 +499,11 @@ fn run_walled_helper(path: &Path, doc_file: &File) -> Result<Vec<u8>, DocLangErr
         }
     };
 
-    let _ = finish_helper(&mut spawned.child, stdin, reader);
-    outcome
+    let exit_err = finish_helper(&mut spawned.child, stdin, reader);
+    match outcome {
+        Err(DocLangError::BadAnswer) if exit_err.is_some() => Err(exit_err.unwrap()),
+        other => other,
+    }
 }
 
 fn verify_walls(pid: u32, path: &Path, hello: &Value) -> bool {
@@ -514,6 +545,7 @@ fn finish_helper(child: &mut recto_platform::helper::Helper, stdin: File, reader
                 return match code {
                     exit::NO_WALL => Some(DocLangError::NotSandboxed),
                     exit::NO_RIGHTS_TO_DROP | exit::LAUNCHD_REACHABLE => Some(DocLangError::WallsFailed),
+                    EXIT_OVER_LIMIT => Some(DocLangError::OverMemory),
                     _ => None,
                 };
             }

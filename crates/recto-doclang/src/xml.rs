@@ -421,6 +421,7 @@ impl ParseCtx<'_> {
                     }
                     "otsl" => {
                         // Compatibility with older DocTags/DocLang examples wrapping tokens in <otsl>.
+                        self.enter(depth)?;
                         return self.parse_table_node(child, depth + 1);
                     }
                     _ => {

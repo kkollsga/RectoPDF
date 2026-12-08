@@ -16,6 +16,7 @@ const CODESIGN: &str = "/usr/bin/codesign";
 /// The renderer helper, inside the app.
 const HELPER_BUNDLE: &str = "Contents/Helpers/RectoRender.app";
 const STRUCTURE_BUNDLE: &str = "Contents/Helpers/RectoStructure.app";
+const DOCLANG_BUNDLE: &str = "Contents/Helpers/RectoDocLang.app";
 const SPCTL: &str = "/usr/sbin/spctl";
 const PLIST_BUDDY: &str = "/usr/libexec/PlistBuddy";
 
@@ -215,9 +216,13 @@ pub fn has_identifiers(app: &Path, identifier: &str, helper_required: bool) -> b
     if !names(app, identifier) {
         return false;
     }
-    // The structure helper can't run unwalled, so one that is there must be this app's own; one that isn't (a kept copy from before it) passes, whatever `helper_required` says.
+    // The structure and DocLang helpers can't run unwalled, so any that is present must be this app's own; an older kept copy without one still passes.
     let structure = app.join(STRUCTURE_BUNDLE);
     if structure.is_dir() && !(names(&structure, crate::STRUCTURE_ADHOC_ID) || names(&structure, &format!("{}.Structure", crate::BUNDLE_ID))) {
+        return false;
+    }
+    let doclang = app.join(DOCLANG_BUNDLE);
+    if doclang.is_dir() && !(names(&doclang, crate::DOCLANG_ADHOC_ID) || names(&doclang, &format!("{}.DocLang", crate::BUNDLE_ID))) {
         return false;
     }
     let helper = app.join(HELPER_BUNDLE);

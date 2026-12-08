@@ -198,8 +198,8 @@ pub fn row<'a>(parts: &super::row_parts::RowParts<'a>, asked: &super::menu_rows:
             },
         )),
         (crate::menus::Action::Host(host), "file.save_as") => Some(Row::host(
-            "opens the Save As sheet for the person; its answer is `SaveAs`",
-            super::menu_rows::Agents::ItsOwn("`recto save --out <path>`"),
+            "opens the Save As sheet for the person; its answer is `SaveAs` (or `export pdf` for a DocLang tab)",
+            super::menu_rows::Agents::ItsOwn("`recto save --out <path>` (or `recto export pdf --out <path>` for DocLang)"),
             *host,
         )),
         _ => None,

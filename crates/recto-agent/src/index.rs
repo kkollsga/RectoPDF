@@ -630,6 +630,7 @@ pub(crate) fn clear<A: SessionAccess>(access: &A, tab: &TabRef, all: bool) -> Re
         }
         let report = corpus::clear_all(indexing.root()).map_err(|_| failed())?;
         let contents = access.generating().map(|generating| crate::generated::clear(generating, None, &[]));
+        recto_render_service::doclang::clear_cache();
         return said_cleared(report, contents);
     }
     let (_, files) = tab_files(access, tab)?;
@@ -649,6 +650,7 @@ pub(crate) fn clear<A: SessionAccess>(access: &A, tab: &TabRef, all: bool) -> Re
             all_keys.push(key);
         }
         corpus::forget_file(indexing.root(), &file.path);
+        recto_render_service::doclang::clear_file(&file.path);
     }
     let paths: Vec<PathBuf> = files.into_iter().map(|file| file.path).collect();
     let contents = access

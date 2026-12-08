@@ -74,6 +74,15 @@ mod tests {
             (90, 32),
             "generated contents"
         );
+        assert_eq!(
+            (
+                recto_render_service::doclang::MAX_CACHE_AGE.as_secs() / 86_400,
+                recto_render_service::doclang::MAX_CACHE_BYTES / (1024 * 1024),
+                recto_render_service::doclang::MAX_CACHE_FILES,
+            ),
+            (30, 256, 256),
+            "compiled DocLang cache"
+        );
         assert_eq!(recto_session::MAX_RECENT, 20, "the 20 files opened last");
         assert_eq!(recto_core::save::BACKUP_DAYS, 30, "one backup, 30 days");
         assert_eq!(recto_core::save::MAX_BACKUP_BYTES, gib, "within 1 GiB");
@@ -106,6 +115,7 @@ mod tests {
             "No picture of any page is kept",
             "90 days after it was last used, within 2 GiB",
             "90 days, within 32 MiB",
+            "30 days, within 256 MiB and 256 files",
             "the 20 files you opened last",
             "| A week |",
             "each up to 4 KiB",

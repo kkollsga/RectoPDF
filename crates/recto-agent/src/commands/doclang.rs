@@ -155,6 +155,13 @@ mod tests {
         )
     }
 
+    struct CacheDirGuard(Option<PathBuf>);
+    impl Drop for CacheDirGuard {
+        fn drop(&mut self) {
+            let _ = recto_render_service::doclang::swap_cache_dir(self.0.take());
+        }
+    }
+
     /// Failure: opening a `.dclg` file fails, lacks `<heading>` TOC or selectable text, allows in-place
     /// edits/saves, lets an agent below `Full` export a PDF, overwrites an existing PDF, or serves a
     /// stale cached PDF after the source `.dclg` changes on disk.
@@ -162,11 +169,15 @@ mod tests {
     fn doclang_open_contents_text_export_refusals_and_cache_invalidation() {
         // Requires the walled `RectoDocLang.app` helper (laid out by `tools/check.sh` into `target/Helpers/`).
         if recto_render_service::doclang::find_helper().is_none() {
+            assert!(
+                std::env::var_os("CI").is_none() && std::env::var_os("RECTO_REQUIRE_APP").is_none(),
+                "walled RectoDocLang.app must be laid out in target/Helpers/"
+            );
             eprintln!("skipped: walled RectoDocLang.app not laid out in target/Helpers/");
             return;
         }
         let dir = recto_testpdf::TempDir::new("recto-doclang-d3-");
-        recto_render_service::doclang::set_cache_dir(dir.path().join("doclang.noindex"));
+        let _cache_guard = CacheDirGuard(recto_render_service::doclang::swap_cache_dir(Some(dir.path().join("doclang.noindex"))));
 
         let dclg_path = dir.path().join("sample.dclg");
         let original = sample_dclg("Quantum Overview", "DocLang native rendering test paragraph.");

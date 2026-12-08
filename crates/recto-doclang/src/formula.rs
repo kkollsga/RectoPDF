@@ -33,8 +33,23 @@ pub fn convert_latex(raw: &str, limits: &Limits) -> ConvertedFormula {
     // so `mitex` emits native `&` / `\` math alignment without needing custom macros.
     let cleaned = unwrap_aligned_env(body);
 
-    match mitex::convert_math(&cleaned, None) {
-        Ok(converted) => {
+    // Block LaTeX directives that pass raw Typst code (`\iftypst` in mitex) or attempt file I/O.
+    if contains_forbidden_latex(&cleaned) {
+        return ConvertedFormula {
+            typst_math: None,
+            tag,
+            raw_fallback: fallback,
+        };
+    }
+
+    // `mitex::convert_math` can panic on some malformed LaTeX (e.g. bare `\label` or `\includegraphics`);
+    // catch any panic so untrusted formulas degrade cleanly to literal fallback (Rule 6).
+    let converted = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| mitex::convert_math(&cleaned, None)))
+        .ok()
+        .and_then(Result::ok);
+
+    match converted {
+        Some(converted) => {
             let post = sanitize_mitex_output(&converted);
             if post.trim().is_empty() {
                 ConvertedFormula {
@@ -50,12 +65,19 @@ pub fn convert_latex(raw: &str, limits: &Limits) -> ConvertedFormula {
                 }
             }
         }
-        Err(_) => ConvertedFormula {
+        None => ConvertedFormula {
             typst_math: None,
             tag,
             raw_fallback: fallback,
         },
     }
+}
+
+fn contains_forbidden_latex(s: &str) -> bool {
+    let lower = s.to_ascii_lowercase();
+    ["\\iftypst", "\\includegraphics", "\\input", "\\include", "\\write", "\\openin", "\\openout"]
+        .iter()
+        .any(|pat| lower.contains(pat))
 }
 
 fn strip_outer_delims(s: &str) -> &str {
@@ -105,39 +127,56 @@ fn unwrap_aligned_env(s: &str) -> String {
     out
 }
 
-/// Keeps `mitex` output safe for Typst math mode (prevents untrusted LaTeX from invoking Typst
-/// scripting like `#read`, `#import`, `#image`, `#eval`, etc., while allowing harmless `#text`/style helpers).
+/// Keeps `mitex` output strictly inside Typst math mode (Rule 6):
+/// - Rejects any unescaped `$` (which would break out of `$ ... $` into the enclosing Typst code block).
+/// - Rejects any code-mode `#func(...)`, `#_ident`, `#{...}`, `#(...)`, or `# <expr>`.
+/// - Allows only content-bracketed text/style helpers (`#textmath[...]`, `#textrm[...]`, etc.)
+///   with balanced brackets and no nested `#` or `$`.
 fn sanitize_mitex_output(s: &str) -> String {
-    const ALLOWED_HASH_PREFIXES: &[&str] = &[
-        "#textmath[",
-        "#textmath(",
-        "#textrm[",
-        "#textbf[",
-        "#textit[",
-        "#texttt[",
-        "#text(",
-        "#text[",
-        "#strong(",
-        "#strong[",
-        "#emph(",
-        "#emph[",
-        "#upright(",
-        "#bold(",
-        "#italic(",
-        "#math.",
-    ];
+    const ALLOWED_HASH_PREFIXES: &[&str] = &["#textmath[", "#textrm[", "#textbf[", "#textit[", "#texttt[", "#text[", "#strong[", "#emph["];
     let bytes = s.as_bytes();
-    for i in 0..bytes.len() {
-        if bytes[i] == b'#' {
+    let mut i = 0;
+    while i < bytes.len() {
+        let escaped = i > 0 && bytes[i - 1] == b'\\' && {
+            let mut slashes = 0usize;
+            let mut k = i;
+            while k > 0 && bytes[k - 1] == b'\\' {
+                slashes += 1;
+                k -= 1;
+            }
+            slashes % 2 == 1
+        };
+        if bytes[i] == b'$' && !escaped {
+            return String::new();
+        }
+        if bytes[i] == b'#' && !escaped {
             let rest = &s[i..];
-            let safe = ALLOWED_HASH_PREFIXES.iter().any(|p| rest.starts_with(p));
-            if !safe
-                && let Some(&next) = bytes.get(i + 1)
-                && (next.is_ascii_alphabetic() || next == b'{' || next == b'(' || next == b'[')
-            {
+            let Some(prefix) = ALLOWED_HASH_PREFIXES.iter().find(|p| rest.starts_with(**p)) else {
+                return String::new();
+            };
+            // Verify balanced `[...]` content block with no nested unescaped `#` or `$`.
+            let mut j = i + prefix.len();
+            let mut depth = 1usize;
+            while j < bytes.len() && depth > 0 {
+                if bytes[j] == b'\\' && j + 1 < bytes.len() {
+                    j += 2;
+                    continue;
+                }
+                match bytes[j] {
+                    b'[' => depth += 1,
+                    b']' => depth -= 1,
+                    b'#' | b'$' => return String::new(),
+                    _ => {}
+                }
+                j += 1;
+            }
+            if depth != 0 {
                 return String::new();
             }
+            i = j;
+            continue;
         }
+        i += 1;
     }
     s.to_owned()
 }
@@ -150,11 +189,7 @@ mod tests {
     fn converts_aligned_and_text_math() {
         let lim = Limits::default();
         let f1 = r"\begin{aligned}z&=W_{2}\cdot GELU(W_{1}\cdot LN(mean(\sum\alpha_{i}h_{i})))\\p(\text{fine}\mid H)&=\sigma(z)\geq0.40\end{aligned}\tag{1}";
-        let (body, _) = extract_trailing_tag(f1);
-        let cleaned = unwrap_aligned_env(body);
-        eprintln!("mitex raw = {:?}", mitex::convert_math(&cleaned, None));
         let r1 = convert_latex(f1, &lim);
-        eprintln!("r1 = {r1:?}");
         assert!(r1.typst_math.is_some());
         assert_eq!(r1.tag.as_deref(), Some("1"));
     }

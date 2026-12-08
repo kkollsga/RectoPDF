@@ -246,6 +246,7 @@ impl<L: DocLoader + Clone> SessionHost<L> {
     /// from a state folder, so there's no host to forget to confine (review of the branch, F7). A guard test fails any other.
     #[must_use]
     pub fn on_state(paths: &StatePaths, loader: L) -> Self {
+        recto_render_service::doclang::set_cache_dir(paths.doclang());
         let host = Self::new(loader);
         crate::quiet::confine(&mut host.session.lock(), paths);
         host
@@ -254,6 +255,7 @@ impl<L: DocLoader + Clone> SessionHost<L> {
     /// With documents indexed on demand, under the state folder's corpus folder.
     #[must_use]
     pub fn with_indexing(mut self, paths: &StatePaths, host: crate::find_keys::Host) -> Self {
+        recto_render_service::doclang::set_cache_dir(paths.doclang());
         let caches = Arc::clone(self.caches.get_or_insert_with(|| Arc::new(CachesLease::take(paths))));
         let indexer = Indexer::new(&paths.corpus, crate::find_keys::plan(paths, host), caches);
         self.finder = Finder::new(Some(indexer.clone()));

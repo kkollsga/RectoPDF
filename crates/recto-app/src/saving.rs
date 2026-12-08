@@ -315,6 +315,7 @@ pub fn problem_for(error: &recto_agent::AgentError) -> SaveProblem {
             | Code::LOCKED_BY_SIGNATURE
             | Code::SIGNED_NEEDS_COPY
             | Code::SIGNED_ORIGINAL
+            | Code::OUTPUT_EXISTS
     );
     SaveProblem {
         title: "The document couldn't be saved.".into(),

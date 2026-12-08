@@ -165,7 +165,7 @@ fn load_dclx(bytes: &[u8], limits: &Limits) -> Result<LoadedPackage, ArchiveErro
         if total_extracted > limits.max_zip_total_bytes {
             return Err(ArchiveError::TotalTooLarge);
         }
-        if buf.len() > 64 * 1024 && compressed > 0 && buf.len() / compressed > limits.max_zip_ratio {
+        if buf.len() > 64 * 1024 && (compressed == 0 || buf.len() / compressed > limits.max_zip_ratio) {
             return Err(ArchiveError::ZipBomb);
         }
 

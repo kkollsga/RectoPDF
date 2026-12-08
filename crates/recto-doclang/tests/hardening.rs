@@ -236,7 +236,7 @@ fn fuzz_untrusted_doclang_bytes_never_panics() {
         make_zip(&[
             (
                 "document.xml",
-                b"<doclang><picture><loc>assets/a.png</loc></picture></doclang>",
+                b"<doclang><picture><src uri=\"assets/a.png\"/></picture></doclang>",
                 CompressionMethod::Deflated,
             ),
             ("assets/a.png", b"\x89PNG\r\n\x1a\n", CompressionMethod::Stored),
@@ -297,4 +297,75 @@ fn fuzz_untrusted_doclang_bytes_never_panics() {
             let _ = compile_bytes(&data, &limits);
         }
     }
+}
+
+/// Regression (review Blocker #1): `\iftypst` breakout, `$` code-block breakout, and code-mode `#text(...)`
+/// calls inside `<formula>` must never execute Typst code; all degrade safely to literal fallback.
+#[test]
+fn rejects_iftypst_dollar_and_code_mode_injection_in_formulas() {
+    let limits = Limits::default();
+    let payloads = [
+        r"\iftypst $); #panic() ; align(center, $ \fi",
+        r"\iftypst #text(panic()) \fi",
+        r"\iftypst #_x \fi",
+        r#"\iftypst # eval("1") \fi"#,
+        r"\text{ok} \iftypst $ \fi",
+    ];
+    for raw in payloads {
+        let converted = recto_doclang::formula::convert_latex(raw, &limits);
+        assert!(
+            converted.typst_math.is_none(),
+            "hostile formula must fall back, not emit Typst math: {raw} -> {:?}",
+            converted.typst_math
+        );
+        let xml = format!("<doclang><formula>{raw}</formula></doclang>");
+        let res = compile_bytes(xml.as_bytes(), &limits).expect("hostile formula degrades to literal PDF");
+        assert!(res.pdf.starts_with(b"%PDF-"));
+        assert_eq!(res.formula_fallbacks, 1);
+    }
+}
+
+/// Regression (review Blocker #2): deeply nested `<otsl>` tags must hit `MaxDepthExceeded` instead of
+/// overflowing the stack, and bare `\includegraphics` / `\label` must not panic `mitex`.
+#[test]
+fn rejects_nested_otsl_depth_and_handles_mitex_panic_inputs() {
+    let limits = Limits {
+        max_xml_depth: 8,
+        ..Limits::default()
+    };
+    let mut xml = String::from("<doclang><table>");
+    for _ in 0..20 {
+        xml.push_str("<otsl>");
+    }
+    xml.push_str("<fcel/>x<nl/>");
+    for _ in 0..20 {
+        xml.push_str("</otsl>");
+    }
+    xml.push_str("</table></doclang>");
+    assert_eq!(compile_bytes(xml.as_bytes(), &limits).unwrap_err(), CompileError::Xml(XmlError::TooDeep));
+
+    // Malformed LaTeX inputs known to panic inside `mitex::convert_math`.
+    for bad_tex in [r"\includegraphics", r"\label", r"\frac"] {
+        let doc = format!("<doclang><formula>{bad_tex}</formula></doclang>");
+        let res = compile_bytes(doc.as_bytes(), &Limits::default()).expect("must not panic");
+        assert!(res.pdf.starts_with(b"%PDF-"));
+    }
+}
+
+/// Regression (review Minor #11): symlink entries in `.dclx` ZIP archives are refused.
+#[test]
+fn rejects_symlink_entries_in_dclx_zip() {
+    let mut buf = Cursor::new(Vec::new());
+    {
+        let mut w = zip::ZipWriter::new(&mut buf);
+        w.add_symlink("assets/link.png", "/etc/passwd", SimpleFileOptions::default()).unwrap();
+        let doc_opts = SimpleFileOptions::default();
+        w.start_file("document.xml", doc_opts).unwrap();
+        w.write_all(b"<doclang><text>hi</text></doclang>").unwrap();
+        w.finish().unwrap();
+    }
+    assert_eq!(
+        compile_bytes(&buf.into_inner(), &Limits::default()).unwrap_err(),
+        CompileError::Archive(ArchiveError::SymlinkEntry)
+    );
 }
