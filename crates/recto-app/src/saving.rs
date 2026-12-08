@@ -324,19 +324,28 @@ pub fn problem_for(error: &recto_agent::AgentError) -> SaveProblem {
     }
 }
 
-/// Save As's sheet for the tab showing.
+/// Save As's sheet for the tab showing. For a DocLang tab (`.dclg`/`.dclx`), suggests `<stem>.pdf` and prompts Export.
 pub fn panel_for(tab: u32, name: &str, folder: &str, note: Option<String>) -> SavePanelModel {
+    let is_doclang = recto_core::doclang::has_doclang_extension(std::path::Path::new(name));
     let stem = std::path::Path::new(name)
         .file_stem()
         .map(|stem| recto_core::clean_line(&stem.to_string_lossy()))
         .filter(|stem| !stem.is_empty());
-    let suggested = stem.map_or_else(|| "Untitled.pdf".into(), |stem| format!("{stem} copy.pdf"));
+    let suggested = if is_doclang {
+        stem.map_or_else(|| "Untitled.pdf".into(), |stem| format!("{stem}.pdf"))
+    } else {
+        stem.map_or_else(|| "Untitled.pdf".into(), |stem| format!("{stem} copy.pdf"))
+    };
     SavePanelModel {
         tab,
-        prompt: "Save".into(),
+        prompt: if is_doclang { "Export".into() } else { "Save".into() },
         suggested_name: suggested,
         directory: folder.to_string(),
-        message: note,
+        message: if is_doclang {
+            note.or_else(|| Some("Saves this DocLang document as a PDF file.".into()))
+        } else {
+            note
+        },
     }
 }
 
@@ -703,6 +712,12 @@ mod tests {
         assert!(!panel.suggested_name.chars().any(char::is_control), "{:?}", panel.suggested_name);
         assert_eq!(panel.directory, "/Users/me/Documents");
         assert!(!panel_for(3, ".pdf", "/", None).suggested_name.starts_with(' '), "no name: a name of its own");
+
+        // DocLang files suggest `<stem>.pdf` with an Export prompt and note.
+        let dl = panel_for(4, "paper.dclx", "/Users/me/Documents", None);
+        assert_eq!(dl.suggested_name, "paper.pdf");
+        assert_eq!(dl.prompt, "Export");
+        assert!(dl.message.as_deref().is_some_and(|m| m.contains("DocLang")));
     }
 
     /// Failure: closing a document with nothing unsaved but undone steps asks to save (there's nothing to save), or doesn't warn that the undone steps go; Don't Save or Close isn't drawn as the button that throws something away.

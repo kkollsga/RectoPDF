@@ -1,0 +1,45 @@
+[package]
+name = "recto-doclang"
+version = "0.1.4"
+license = "MIT"
+edition = "2024"
+rust-version = "1.99"
+publish = false
+
+# A workspace of its own, kept out of the main one (like `recto-headings`), so Typst's layout/font crates stay out of the app and render worker.
+[workspace]
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[[bin]]
+name = "recto-doclang"
+path = "src/main.rs"
+
+[dependencies]
+mitex = "0.2"
+recto-platform = { path = "../recto-platform" }
+roxmltree = "0.21"
+serde_json = { version = "1", default-features = false, features = ["std", "float_roundtrip"] }
+typst = "0.15"
+typst-assets = { version = "0.15", features = ["fonts"] }
+typst-layout = "0.15"
+typst-pdf = "0.15"
+zip = { version = "2", default-features = false, features = ["deflate"] }
+
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+
+[profile.release]
+lto = "fat"
+codegen-units = 1
+panic = "unwind"
+debug = "line-tables-only"
+
+[profile.dev-release]
+inherits = "release"
+lto = "thin"
+codegen-units = 16

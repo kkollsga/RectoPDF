@@ -17,6 +17,7 @@ A crate may depend only on crates below it in this list. `recto-platform` sits u
 | `recto-index` | [`crates/recto-index.md`](crates/recto-index.md) |
 | `recto-indexer` | [`crates/recto-indexer.md`](crates/recto-indexer.md) |
 | `recto-headings` | [`crates/recto-headings.md`](crates/recto-headings.md) |
+| `recto-doclang` | [`crates/recto-doclang.md`](crates/recto-doclang.md) |
 | `recto-svg` | [`crates/recto-svg.md`](crates/recto-svg.md) |
 | `recto-reader` | [`crates/recto-reader.md`](crates/recto-reader.md) |
 | `recto-sign` | [`crates/recto-sign.md`](crates/recto-sign.md) |

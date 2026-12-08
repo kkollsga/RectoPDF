@@ -644,6 +644,22 @@
   refused cmd=export_svg code=bad_reference
 {"cmd":"ExportSvg"}
   refused cmd=unknown code=bad_command
+{"cmd":"export_pdf","out":"/d/x.pdf","extra":1}
+  refused cmd=unknown code=bad_command
+{"cmd":"export_pdf","out":"/d/x.pdf","tab":{}}
+  refused cmd=unknown code=bad_command
+{"cmd":"export_pdf","out":"/d/x.pdf","tab":null}
+  refused cmd=unknown code=bad_command
+{"cmd":"export_pdf","out":{}}
+  refused cmd=unknown code=bad_command
+{"cmd":"export_pdf","out":null}
+  refused cmd=unknown code=bad_command
+{"cmd":"export_pdf"}
+  refused cmd=unknown code=bad_command
+["export_pdf"]
+  refused cmd=unknown code=bad_command
+{"cmd":"ExportPdf"}
+  refused cmd=unknown code=bad_command
 {"cmd":"images","page":3,"extra":1}
   refused cmd=unknown code=bad_command
 {"cmd":"images","page":3,"tab":{}}

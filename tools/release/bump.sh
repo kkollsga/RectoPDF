@@ -99,8 +99,10 @@ names = ours()
 RULES = [
     ("Cargo.toml", "[workspace.package] version", section("workspace.package")),
     ("crates/recto-headings/Cargo.toml", "[package] version", section("package")),
+    ("crates/recto-doclang/Cargo.toml", "[package] version", section("package")),
     ("Cargo.lock", "this repository's packages", lockfile(names)),
     ("crates/recto-headings/Cargo.lock", "this repository's packages", lockfile(names)),
+    ("crates/recto-doclang/Cargo.lock", "this repository's packages", lockfile(names)),
     ("fuzz/Cargo.lock", "this repository's packages", lockfile(names)),
     ("spikes/sandbox/Cargo.lock", "this repository's packages", lockfile(names)),
     ("THIRD-PARTY-NOTICES.txt", "its first line", line(r'\ARectoPDF ([0-9][0-9.]*): third-party software notices$')),
@@ -181,7 +183,7 @@ PY
 [ "$mode" = bump ] || exit 0
 if [ "$cargo" = 1 ]; then
   # That cargo takes each lockfile as it now is: what app/build.sh's --locked build and tools/notices.py's --locked read will meet. Resolves, builds nothing.
-  for manifest in Cargo.toml crates/recto-headings/Cargo.toml; do
+  for manifest in Cargo.toml crates/recto-headings/Cargo.toml crates/recto-doclang/Cargo.toml; do
     cargo metadata --format-version 1 --locked --offline --manifest-path "$ROOT/$manifest" >/dev/null \
       || { echo "bump: cargo doesn't take $manifest's lockfile as it is (--locked --offline)" >&2; exit 1; }
   done

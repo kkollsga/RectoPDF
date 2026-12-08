@@ -62,6 +62,12 @@ const FOLDERS: &[Folder] = &[
         named_in_notice_as: "the generated contents",
     },
     Folder {
+        at: "doclang.noindex",
+        claimed_out_of_backups: true,
+        claimed_out_of_spotlight: true,
+        named_in_notice_as: "the compiled DocLang cache",
+    },
+    Folder {
         at: "update",
         claimed_out_of_backups: false,
         claimed_out_of_spotlight: false,
@@ -141,6 +147,8 @@ fn make_every_folder(app: &HeadlessApp, file: &Path) {
     recto_index::generated::write(&generated, file, key, &doc_key, &recto_index::generated::Generated::default()).expect("the generated contents written");
     let has_something = |folder: &Path| std::fs::read_dir(folder).is_ok_and(|mut entries| entries.next().is_some());
     app.wait_until("the generated contents written", || has_something(&generated));
+    // Made by the DocLang cache's own creator, which `write_cache_atomic` calls when compiling a `.dclg`/`.dclx` file.
+    recto_render_service::doclang::ensure_cache_dir(&app.disk().paths().doclang()).expect("the doclang cache dir");
     app.settle();
     let files = recto_update::plan::Files::in_state(&app.disk().paths().root);
     assert!(

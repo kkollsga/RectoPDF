@@ -75,6 +75,12 @@ impl StatePaths {
         doc_keys_beside(&self.corpus)
     }
 
+    /// Where compiled DocLang vector PDFs are cached: `doclang.noindex` beside the corpus, in the user's caches (or inside the state folder when overridden).
+    #[must_use]
+    pub fn doclang(&self) -> PathBuf {
+        self.corpus.with_file_name("doclang.noindex")
+    }
+
     fn at(root: PathBuf, overridden: bool) -> Self {
         let run_dir = root.join("run");
         let direct = run_dir.join("recto.sock");

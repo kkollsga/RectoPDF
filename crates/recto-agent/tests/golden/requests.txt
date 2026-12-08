@@ -264,6 +264,17 @@
 {"cmd":"export_svg","ref":null,"out":"/d/x.pdf"}
 {"cmd":"export_svg","ref":"nonsense","out":"/d/x.pdf"}
 {"cmd":"ExportSvg"}
+{"cmd":"export_pdf","out":"/d/x.pdf"}
+{"cmd":"export_pdf","tab":"#2","out":"/d/x.pdf"}
+{"cmd":"export_pdf","out":"/d/x.pdf","extra":1}
+{"cmd":"export_pdf","out":"/d/x.pdf","tab":{}}
+{"cmd":"export_pdf","out":"/d/x.pdf","tab":null}
+{"cmd":"export_pdf","out":{}}
+{"cmd":"export_pdf","out":null}
+{"cmd":"export_pdf"}
+["export_pdf"]
+["export_pdf","#2","/d/x.pdf"]
+{"cmd":"ExportPdf"}
 {"cmd":"images","page":3}
 {"cmd":"images","tab":"#2","page":3}
 {"cmd":"images","page":3,"extra":1}

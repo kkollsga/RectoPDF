@@ -521,6 +521,8 @@ gate() {
   step cargo clippy --workspace --all-targets --locked -- -D warnings
   # The headings helper is a workspace of its own, kept apart so distillPDF's lopdf features never reach the app. Its own lints, then its tests below.
   step cargo clippy --manifest-path crates/recto-headings/Cargo.toml --target-dir "${CARGO_TARGET_DIR:-target}" --all-targets --locked -- -D warnings
+  # The DocLang compiler helper is also a workspace of its own, keeping Typst + MiTeX out of the app binary.
+  step cargo clippy --manifest-path crates/recto-doclang/Cargo.toml --target-dir "${CARGO_TARGET_DIR:-target}" --all-targets --locked -- -D warnings
   # Keeps the core buildable for Windows from the first commit. Skipped only if the target isn't installed. A compile error, so it goes before anything runs.
   # Clippy at the level above, so a warning fails it: code only a Windows build compiles is seen nowhere else, and an unused variable in it passed a plain
   # `cargo check` (916efaf). Clippy shares the check's artifacts for dependencies, so nothing more is built than before.
@@ -607,11 +609,17 @@ run() {
   stage workers
   cargo build --locked -p recto-render-service -p recto-indexer
   cargo build --locked --manifest-path crates/recto-headings/Cargo.toml --target-dir "${CARGO_TARGET_DIR:-target}" --bin recto-headings
+  cargo build --locked --manifest-path crates/recto-doclang/Cargo.toml --target-dir "${CARGO_TARGET_DIR:-target}" --bin recto-doclang
   # The structure helper is only ever started walled, laid out as RectoStructure.app (S6b): tests find it at target/Helpers, three folders up from a test binary, as the app's own build lays it
   # out in Contents/Helpers. Signed ad hoc; the script's own layout and check say when it isn't right. Skipped by a check-test stub tree, which has no script.
-  if [ -x app/render-helper.sh ]; then app/render-helper.sh --layout-structure "${CARGO_TARGET_DIR:-target}" "${CARGO_TARGET_DIR:-target}/debug/recto-headings" >/dev/null; fi
+  if [ -x app/render-helper.sh ]; then
+    app/render-helper.sh --layout-structure "${CARGO_TARGET_DIR:-target}" "${CARGO_TARGET_DIR:-target}/debug/recto-headings" >/dev/null
+    app/render-helper.sh --layout-doclang "${CARGO_TARGET_DIR:-target}" "${CARGO_TARGET_DIR:-target}/debug/recto-doclang" >/dev/null
+  fi
   stage headings-tests
   [ "$runs_core" = 0 ] || cargo test --locked --manifest-path crates/recto-headings/Cargo.toml --target-dir "${CARGO_TARGET_DIR:-target}"
+  stage doclang-tests
+  [ "$runs_core" = 0 ] || cargo test --locked --manifest-path crates/recto-doclang/Cargo.toml --target-dir "${CARGO_TARGET_DIR:-target}"
   # The app's own tests run below, against an app built from this tree. An older one lying around says nothing.
   if [ -n "$tests_first" ]; then
     stage changed-tests
@@ -745,7 +753,7 @@ fi
 # The compile gate, before any test is queued. The layout first, outside the queue as it builds nothing: one layout, so two branches that each add a field
 # to a struct literal merge without a conflict (guide §2.8). `cargo fmt --all` fixes it. Then clippy and the Windows check, a quick job of their own: a
 # failure is refused at once the next time on the same code, and no full run is counted for it.
-if [ "$runs_light" = 1 ] && ! { cargo fmt --all --check && cargo fmt --manifest-path crates/recto-headings/Cargo.toml --all --check; }; then
+if [ "$runs_light" = 1 ] && ! { cargo fmt --all --check && cargo fmt --manifest-path crates/recto-headings/Cargo.toml --all --check && cargo fmt --manifest-path crates/recto-doclang/Cargo.toml --all --check; }; then
   echo "check: the layout is off, so nothing was queued. \`cargo fmt --all\` fixes it." >&2
   exit 1
 fi

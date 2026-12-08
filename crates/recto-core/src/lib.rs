@@ -12,6 +12,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 pub mod agreement;
+pub mod doclang;
 mod effects;
 pub mod highlights;
 pub mod locator;
@@ -285,6 +286,14 @@ pub struct DocFacts {
     /// The structure reader refused this file, and only the renderer could read it. The page count is the renderer's, and there's no title, contents or signature report to give.
     /// Such a tab can be read and drawn, but its pages can't be edited: only the structure reader's writer may change a PDF.
     pub renderer_only: bool,
+}
+
+impl DocFacts {
+    /// Whether these facts describe a DocLang (`.dclg` / `.dclx`) document rather than a PDF.
+    #[must_use]
+    pub fn is_doclang(&self) -> bool {
+        self.version.starts_with(doclang::DOCLANG_VERSION)
+    }
 }
 
 /// **A document's file, through the file wall** ([`recto_platform::document_file`]): only a regular file with a name, never a path into `/dev`, so a

@@ -104,6 +104,7 @@ impl<L: DocLoader> Session<L> {
                     tab.problem = None;
                     tab.renderer_only = facts.renderer_only;
                     tab.file.encrypted = facts.encrypted;
+                    tab.file.doclang = facts.is_doclang();
                     tab.place_dirty = true;
                     if matches!(tab.file.notice(), Some(FileNotice::Missing | FileNotice::NeedsPassword)) {
                         tab.file.set_notice(None);

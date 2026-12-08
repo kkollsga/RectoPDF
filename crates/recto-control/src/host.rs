@@ -350,6 +350,7 @@ impl<L: DocLoader + Clone> SessionHost<L> {
     /// With generated contents made on demand, kept in the state folder's contents folder.
     #[must_use]
     pub fn with_generating(mut self, paths: &StatePaths) -> Self {
+        recto_render_service::doclang::set_cache_dir(paths.doclang());
         let caches = Arc::clone(self.caches.get_or_insert_with(|| Arc::new(CachesLease::take(paths))));
         let generator = Generator::new(&paths.generated, caches);
         if let Some(indexer) = &self.indexer {

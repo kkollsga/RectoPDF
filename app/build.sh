@@ -73,6 +73,8 @@ echo "==> Rust ($mode)"
 (cd "$REPO" && cargo build --locked -p recto-ffi -p recto-cli -p recto-render-service -p recto-indexer -p recto-update ${CARGO_ARGS[@]+"${CARGO_ARGS[@]}"})
 # The headings helper is a workspace of its own, so distillPDF's lopdf features stay out of the app: built apart, into the same folder.
 (cd "$REPO" && cargo build --locked --manifest-path crates/recto-headings/Cargo.toml --target-dir "${CARGO_TARGET_DIR:-$REPO/target}" --bin recto-headings ${CARGO_ARGS[@]+"${CARGO_ARGS[@]}"})
+# The DocLang compiler helper is also a workspace of its own, keeping Typst + MiTeX out of the main app binary: built apart, into the same folder.
+(cd "$REPO" && cargo build --locked --manifest-path crates/recto-doclang/Cargo.toml --target-dir "${CARGO_TARGET_DIR:-$REPO/target}" --bin recto-doclang ${CARGO_ARGS[@]+"${CARGO_ARGS[@]}"})
 mkdir -p "$BUILD/rust"
 cp "$RUST_OUT/librecto_ffi.a" "$BUILD/rust/librecto_ffi.a"
 
@@ -151,6 +153,39 @@ cat > "$APP/Contents/Info.plist" <<PLIST
             <key>LSItemContentTypes</key><array><string>com.adobe.pdf</string></array>
             <key>LSHandlerRank</key><string>Alternate</string>
         </dict>
+        <dict>
+            <key>CFBundleTypeName</key><string>DocLang document</string>
+            <key>CFBundleTypeRole</key><string>Viewer</string>
+            <key>LSItemContentTypes</key><array><string>org.docling.doclang</string></array>
+            <key>LSHandlerRank</key><string>Owner</string>
+        </dict>
+        <dict>
+            <key>CFBundleTypeName</key><string>DocLang package</string>
+            <key>CFBundleTypeRole</key><string>Viewer</string>
+            <key>LSItemContentTypes</key><array><string>org.docling.doclang-package</string></array>
+            <key>LSHandlerRank</key><string>Owner</string>
+        </dict>
+    </array>
+    <key>UTImportedTypeDeclarations</key>
+    <array>
+        <dict>
+            <key>UTTypeIdentifier</key><string>org.docling.doclang</string>
+            <key>UTTypeDescription</key><string>DocLang document</string>
+            <key>UTTypeConformsTo</key><array><string>public.xml</string><string>public.data</string></array>
+            <key>UTTypeTagSpecification</key>
+            <dict>
+                <key>public.filename-extension</key><array><string>dclg</string></array>
+            </dict>
+        </dict>
+        <dict>
+            <key>UTTypeIdentifier</key><string>org.docling.doclang-package</string>
+            <key>UTTypeDescription</key><string>DocLang package</string>
+            <key>UTTypeConformsTo</key><array><string>public.zip-archive</string><string>public.data</string></array>
+            <key>UTTypeTagSpecification</key>
+            <dict>
+                <key>public.filename-extension</key><array><string>dclx</string></array>
+            </dict>
+        </dict>
     </array>
 </dict>
 </plist>
@@ -159,6 +194,8 @@ PLIST
 "$APP_DIR/render-helper.sh" --layout "$APP/Contents" "$RUST_OUT/recto-render-service" "$REPO/target/pdfium/libpdfium.dylib"
 # The structure helper (generated contents): `recto-headings` in a sandboxed helper of its own, never in `MacOS`, since the session starts it only walled. Signed by sign_app below.
 "$APP_DIR/render-helper.sh" --layout-structure "$APP/Contents" "$RUST_OUT/recto-headings"
+# The DocLang compiler helper: `recto-doclang` in a sandboxed helper of its own, never in `MacOS`, since the session starts it only walled. Signed by sign_app below.
+"$APP_DIR/render-helper.sh" --layout-doclang "$APP/Contents" "$RUST_OUT/recto-doclang"
 sign_app
 "$APP_DIR/render-helper.sh" --check "$APP"
 echo "==> built $APP"

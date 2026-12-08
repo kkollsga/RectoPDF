@@ -253,6 +253,9 @@ impl<L: DocLoader> Session<L> {
         if facts.renderer_only {
             return Err(SessionError::RendererOnly);
         }
+        if facts.is_doclang() {
+            return Err(SessionError::DocLangReadOnly);
+        }
         if facts.page_count == 0 {
             return Err(SessionError::Open(OpenError::NotPdf));
         }
@@ -398,6 +401,9 @@ impl<L: DocLoader> Session<L> {
 fn edit_refused(notices: &crate::fit::Notices<'_>, tab: &TabRecord) -> Option<SessionError> {
     if tab.renderer_only {
         return Some(SessionError::RendererOnly);
+    }
+    if tab.is_doclang() {
+        return Some(SessionError::DocLangReadOnly);
     }
     let fit = notices.fit_of(tab);
     fit.file_known_other().then_some(SessionError::EditsDontFit(fit))

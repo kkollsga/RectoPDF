@@ -101,6 +101,9 @@ impl<L: DocLoader> Session<L> {
         if tab.renderer_only {
             return Err(SessionError::RendererOnly);
         }
+        if tab.is_doclang() {
+            return Err(SessionError::DocLangReadOnly);
+        }
         if !self.sleeper().wake_list(id) {
             return Err(SessionError::EditsUnreadable);
         }

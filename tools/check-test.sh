@@ -220,8 +220,8 @@ git checkout -qb work
 commit_code alpha-change
 out=$(full); rc=$?
 check "a full run passes" "0" "$rc"
-sed -E 's/^fmt --manifest-path crates\/recto-headings.*/headings-fmt/; s/^fmt .*/fmt/; s/^clippy --manifest-path crates\/recto-headings.*/headings-clippy/; s/^build --locked --manifest-path crates\/recto-headings.*/headings-build/; s/^test --locked --manifest-path crates\/recto-headings.*/headings-tests/; s/^clippy --workspace --locked --target x86_64-pc-windows-gnu.*/windows/; s/^doc -p alpha --no-deps.*/doc-links/; s/^(clippy) .*/\1/; s/^build.*/workers/; s/^check --locked -p alpha --tests$/own-build/; s/^nextest run --locked (--no-fail-fast )?-p alpha.*/changed-tests/; s/^nextest run --locked (--no-fail-fast )?--workspace -E package\(=alpha\)$/changed-tests/; s/^nextest run --locked (--no-fail-fast )?--no-tests.*/other-tests/; s/^nextest run --locked (--no-fail-fast )?--workspace -E package\(recto-cli\) & \(binary\(=app\) \| binary\(=restore\)\) & .*/slow/; s/^nextest run --locked (--no-fail-fast )?--workspace -E package\(recto-cli\) & \(binary\(=app\).*/app-tests/; s/^nextest run --locked (--no-fail-fast )?--workspace -E package\(recto-cli\) & \(binary\(=registrations\).*/registrations/; s/^nextest run --locked (--no-fail-fast )?--workspace -E package\(recto-cli\) & \(binary\(=notices\).*/app-bundle/; s/^nextest run --locked (--no-fail-fast )?-p recto-cli --test app --test restore -j 4 -E .*/slow/; s/^nextest run --locked (--no-fail-fast )?-p recto-cli --test app.*/app-tests/; s/^nextest run --locked (--no-fail-fast )?-p recto-cli --test registrations.*/registrations/; s/^nextest run --locked (--no-fail-fast )?-p recto-cli --test notices.*/app-bundle/' "$CALLS" > "$X/order"
-check "every stage runs, cheapest and likeliest first" "ratchet fmt headings-fmt clippy headings-clippy windows doc-links workers headings-build headings-tests own-build changed-tests other-tests app-build app-bundle app-tests slow registrations" "$(tr '\n' ' ' < "$X/order" | sed 's/ $//')"
+sed -E 's/^fmt --manifest-path crates\/recto-headings.*/headings-fmt/; s/^fmt --manifest-path crates\/recto-doclang.*/doclang-fmt/; s/^fmt .*/fmt/; s/^clippy --manifest-path crates\/recto-headings.*/headings-clippy/; s/^clippy --manifest-path crates\/recto-doclang.*/doclang-clippy/; s/^build --locked --manifest-path crates\/recto-headings.*/headings-build/; s/^build --locked --manifest-path crates\/recto-doclang.*/doclang-build/; s/^test --locked --manifest-path crates\/recto-headings.*/headings-tests/; s/^test --locked --manifest-path crates\/recto-doclang.*/doclang-tests/; s/^clippy --workspace --locked --target x86_64-pc-windows-gnu.*/windows/; s/^doc -p alpha --no-deps.*/doc-links/; s/^(clippy) .*/\1/; s/^build.*/workers/; s/^check --locked -p alpha --tests$/own-build/; s/^nextest run --locked (--no-fail-fast )?-p alpha.*/changed-tests/; s/^nextest run --locked (--no-fail-fast )?--workspace -E package\(=alpha\)$/changed-tests/; s/^nextest run --locked (--no-fail-fast )?--no-tests.*/other-tests/; s/^nextest run --locked (--no-fail-fast )?--workspace -E package\(recto-cli\) & \(binary\(=app\) \| binary\(=restore\)\) & .*/slow/; s/^nextest run --locked (--no-fail-fast )?--workspace -E package\(recto-cli\) & \(binary\(=app\).*/app-tests/; s/^nextest run --locked (--no-fail-fast )?--workspace -E package\(recto-cli\) & \(binary\(=registrations\).*/registrations/; s/^nextest run --locked (--no-fail-fast )?--workspace -E package\(recto-cli\) & \(binary\(=notices\).*/app-bundle/; s/^nextest run --locked (--no-fail-fast )?-p recto-cli --test app --test restore -j 4 -E .*/slow/; s/^nextest run --locked (--no-fail-fast )?-p recto-cli --test app.*/app-tests/; s/^nextest run --locked (--no-fail-fast )?-p recto-cli --test registrations.*/registrations/; s/^nextest run --locked (--no-fail-fast )?-p recto-cli --test notices.*/app-bundle/' "$CALLS" > "$X/order"
+check "every stage runs, cheapest and likeliest first" "ratchet fmt headings-fmt doclang-fmt clippy headings-clippy doclang-clippy windows doc-links workers headings-build doclang-build headings-tests doclang-tests own-build changed-tests other-tests app-build app-bundle app-tests slow registrations" "$(tr '\n' ' ' < "$X/order" | sed 's/ $//')"
 has "each stage says how long it took" "check: app-tests took" "$out"
 # Failure: the tests depend on the shell they run in. The same script's first cases, with the variables CI sets (and a part, and a slow switch), must pass.
 if [ -z "${CHECK_TEST_SLICE:-}" ]; then
@@ -380,7 +380,7 @@ fresh_ledger
 commit_code clippy-fails
 out=$(STUB_FAIL=clippy STUB_EXIT=101 full); rc=$?
 check "the failure's exit code comes through" "101" "$rc"
-check "it stops at the first failing stage, after the ratchet and the layout's two" "4" "$(ran)"
+check "it stops at the first failing stage, after the ratchet and the layout's three" "5" "$(ran)"
 check "a clippy error is the compile gate's: no run is in the ledger" "0" "$(runs_in_ledger)"
 has "and it says no test was queued" "no test was queued" "$out"
 check "a failure isn't remembered as a pass" "no-passes" "$([ -s "$PASSES" ] && echo has-passes || echo no-passes)"
@@ -391,7 +391,7 @@ before=$(runs_in_ledger)
 out=$(STUB_FAIL=clippy STUB_EXIT=101 full); rc=$?
 check "the queue refuses the same failure, with its exit" "101" "$rc"
 has "and shows why" "heavy: refused" "$out"
-check "and nothing ran but the ratchet and the layout's two checks, which build nothing" "3" "$(ran)"
+check "and nothing ran but the ratchet and the layout's three checks, which build nothing" "4" "$(ran)"
 check "and it costs no budget" "$before" "$(runs_in_ledger)"
 
 # Failure (review V1): code laid out by hand reaches clippy and the tests, minutes spent before the cheapest check says no.
@@ -1013,7 +1013,7 @@ check "on CI with no base to compare with, the tools' own tests run, in light" "
 ci_part core
 check "core has no gate (clippy, layout, doc links), no tools' tests and no ratchet: heavy has no clippy" "0 0 0 0 0" "$(grep -c '^clippy' "$X/calls-core") $(grep -c '^fmt ' "$X/calls-core") $(grep -c '^doc ' "$X/calls-core") $(grep -c '^check-test$' "$X/calls-core") $(grep -c '^ratchet$' "$X/calls-core")"
 check "and light has the gate once, with the layout, on CI as well" "1 1" "$(grep -c '^clippy --workspace --all-targets' "$X/calls-light") $(grep -c '^fmt --all --check' "$X/calls-light")"
-check "core has the workspace's tests and the headings'" "1 1" "$(grep -c -- '--no-tests=pass' "$X/calls-core") $(grep -c '^test --locked --manifest-path crates/recto-headings' "$X/calls-core")"
+check "core has the workspace's tests, the headings' and the doclang's" "1 1 1" "$(grep -c -- '--no-tests=pass' "$X/calls-core") $(grep -c '^test --locked --manifest-path crates/recto-headings' "$X/calls-core") $(grep -c '^test --locked --manifest-path crates/recto-doclang' "$X/calls-core")"
 check "but no app" "0" "$(grep -c 'app-build\|binary(=restore)\|--test restore' "$X/calls-core")"
 ci_part window
 check "window builds the app and runs the window tier only" "1 1 0" "$(grep -c '^app-build$' "$X/calls-window") $(grep -c -- '--test compare --test evidence -j 4 -E test(~window_test)' "$X/calls-window") $(grep -c 'long_session' "$X/calls-window")"
@@ -1040,7 +1040,7 @@ check "a heavy run lists the lifecycle tests for its record, and makes no -p rec
 # Failure (coordinator decision, 2026-11-26): heavy no longer runs the gate, so a cache saved by it had no check-mode artifacts and `light` built them every run after
 # the next Cargo.lock change. The saving run builds them with `--warm-gate` (the same `gate` function): clippy (workspace, headings), the Windows check, no test; and the workflow runs it under the save's own condition, so a normal run doesn't pay it.
 : > "$CALLS"; CI=true tools/check.sh --warm-gate > "$X/warm.out" 2>&1; warm_rc=$?
-check "the warm gate builds the gate's commands and nothing else" "0 1 1 1 0" "$warm_rc $(grep -c '^clippy --workspace --all-targets' "$CALLS") $(grep -c '^clippy --manifest-path crates/recto-headings' "$CALLS") $(grep -c '^clippy --workspace --locked --target' "$CALLS") $(grep -c 'nextest' "$CALLS")"
+check "the warm gate builds the gate's commands and nothing else" "0 1 1 1 1 0" "$warm_rc $(grep -c '^clippy --workspace --all-targets' "$CALLS") $(grep -c '^clippy --manifest-path crates/recto-headings' "$CALLS") $(grep -c '^clippy --manifest-path crates/recto-doclang' "$CALLS") $(grep -c '^clippy --workspace --locked --target' "$CALLS") $(grep -c 'nextest' "$CALLS")"
 save_if=$(grep -A3 "name: Rust's cache, saved on main" "$SOURCE/.github/workflows/ci.yml" | sed -n 's/^ *if: //p')
 warm_if=$(grep -A3 "name: The gate's builds, kept in the cache" "$SOURCE/.github/workflows/ci.yml" | sed -n 's/^ *if: //p')
 CI_YML="$SOURCE/.github/workflows/ci.yml"

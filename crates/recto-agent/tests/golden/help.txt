@@ -25,6 +25,7 @@ Read a document:
   copy                 The text ⌘C would copy for the same pick, as far as one copy goes: 16 MiB, 100,000 pages or 2 minutes.
   render               Draws a page to a new PNG file, sharp or not at all.
   export svg           Writes a page, or a box on it, to a new SVG file, whole or not at all.
+  export pdf           Exports a DocLang document (`.dclg` or `.dclx`) to a new vector PDF file, with selectable text, tables, math, figures and outline.
   images               Where a page's images are, numbered in the order the page draws them, with each one's own size and whether it's a JPEG.
   image                One of a page's images to a new file, as itself, whole or not at all.
   snapshot             A box on a page, as the snapshot tool takes it: a PNG or JPG drawn sharp at the scale asked for, an SVG cut to the box as `export svg --rect` writes it, or its text, by a copy's rules.

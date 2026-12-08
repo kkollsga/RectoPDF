@@ -18,6 +18,7 @@
 pub mod access;
 pub mod compare;
 pub mod contents;
+pub mod doclang;
 pub mod edit_mode;
 pub mod editing;
 pub mod export;
@@ -373,6 +374,7 @@ family! {
         Render(export::Render),
         #[line(export::line::ExportSvg)]
         ExportSvg(export::ExportSvg),
+        ExportPdf(doclang::ExportPdf),
         #[line(export::line::Images)]
         Images(export::Images),
         #[line(export::line::Image)]

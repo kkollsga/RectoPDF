@@ -188,6 +188,7 @@ codes! {
     DEV_BUILDS_OFF = "dev_builds_off", Next::ByExit;
     DEVELOPMENT_BUILD = "development_build", Next::ByExit;
     DISK_FULL = "disk_full", Next::ByExit;
+    DOCLANG_READ_ONLY = "doclang_read_only", Next::Says("Run `recto export pdf --out <file.pdf>` or use File > Save As… to save it as a PDF.");
     DOCUMENT_STOPPED = "document_stopped", Next::ByExit;
     DOWNLOAD_FAILED = "download_failed", Next::ByExit;
     EDITS_DONT_FIT = "edits_dont_fit", Next::ByExit;
@@ -263,6 +264,7 @@ codes! {
     NOT_BUILT = "not_built", Next::Says("Tell the user this isn't in this version yet.");
     NOT_COMPARING = "not_comparing", Next::ByExit;
     NOT_CONFIRMED = "not_confirmed", Next::ByExit;
+    NOT_DOCLANG = "not_doclang", Next::Says("For a PDF, use `recto save-as --out <file.pdf>`.");
     NOT_FOUND = "not_found", Next::Says("Check the path. It's read by the session, and relative paths are taken from where you ran `recto`.");
     NOT_GENERATED = "not_generated", Next::ByExit;
     NOT_HANDED_OVER = "not_handed_over", Next::ByExit;

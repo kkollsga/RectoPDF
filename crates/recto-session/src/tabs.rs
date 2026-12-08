@@ -156,6 +156,7 @@ impl<L: DocLoader> Session<L> {
                 encrypted: false,
                 password: false,
                 placed_by_withheld: false,
+                doclang: facts.is_doclang(),
             },
             reading: TabPlace {
                 place: None,

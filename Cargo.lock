@@ -937,11 +937,13 @@ version = "0.1.4"
 dependencies = [
  "libc",
  "lopdf",
+ "recto-core",
  "recto-platform",
  "recto-proto",
  "recto-render",
  "recto-render-service",
  "recto-testpdf",
+ "serde_json",
 ]
 
 [[package]]
