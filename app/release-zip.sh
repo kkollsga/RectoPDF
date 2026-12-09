@@ -68,8 +68,11 @@ if [ "$SIGNED" = 1 ]; then
         "Developer ID Application: "*"($TEAM_ID)") ;;
         *) echo "RECTO_SIGN_IDENTITY must be a Developer ID Application identity of team $TEAM_ID: $RECTO_SIGN_IDENTITY" >&2; exit 1 ;;
     esac
-    security find-identity -v -p codesigning | grep -qF "\"$RECTO_SIGN_IDENTITY\"" \
-        || { echo "the identity isn't in the keychain: $RECTO_SIGN_IDENTITY" >&2; exit 1; }
+    IDENTITIES="$(security find-identity -v -p codesigning)"
+    case "$IDENTITIES" in
+        *"\"$RECTO_SIGN_IDENTITY\""*) ;;
+        *) echo "the identity isn't in the keychain: $RECTO_SIGN_IDENTITY" >&2; exit 1 ;;
+    esac
 else
     # A local check: ad hoc, whatever the environment says.
     unset RECTO_SIGN_IDENTITY
