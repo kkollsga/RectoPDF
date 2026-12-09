@@ -6,7 +6,7 @@ use std::path::Path;
 
 /// Version tag folded into every cached PDF filename so typography/compiler upgrades cleanly
 /// invalidate stale cache entries without deleting user files.
-pub const DOCLANG_RULES_TAG: &str = "recto-doclang/2-a4-typst0.15";
+pub const DOCLANG_RULES_TAG: &str = "recto-doclang/3-a4-typst0.15";
 
 /// Value stored in [`crate::DocFacts::version`] for a DocLang document.
 pub const DOCLANG_VERSION: &str = "doclang";

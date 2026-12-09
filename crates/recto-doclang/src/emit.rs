@@ -41,8 +41,36 @@ pub fn emit_typst(doc: &DocLangDoc, assets: &BTreeMap<String, Vec<u8>>, limits: 
     }
 
     let heading_levels = resolve_heading_levels(&doc.blocks);
+    write_stylesheet(&mut out, heading_font);
 
-    // Extract first running page header / footer if the document has single-page furniture.
+    let mut ctx = EmitCtx {
+        out: &mut out,
+        assets,
+        limits,
+        opts,
+        heading_levels: &heading_levels,
+        heading_idx: 0,
+        formula_idx: 0,
+        formula_fallbacks: 0,
+    };
+
+    for (idx, block) in doc.blocks.iter().enumerate() {
+        let next_is_page_end = matches!(doc.blocks.get(idx + 1), None | Some(Block::PageBreak));
+        ctx.emit_block(block, next_is_page_end);
+    }
+
+    let formula_count = ctx.formula_idx;
+    let formula_fallbacks = ctx.formula_fallbacks;
+    EmittedTypst {
+        source: out,
+        formula_count,
+        formula_fallbacks,
+    }
+}
+
+/// Emits the single centralized document-wide Typst stylesheet (page geometry, body/heading/list/code
+/// typography, and MiTeX math shims).
+fn write_stylesheet(out: &mut String, heading_font: &str) {
     let _ = writeln!(
         out,
         r##"#set page(
@@ -124,6 +152,20 @@ pub fn emit_typst(doc: &DocLangDoc, assets: &BTreeMap<String, Vec<u8>>, limits: 
 #let textbf(body) = text(font: "Libertinus Serif", weight: "bold", body)
 #let textit(body) = text(font: "Libertinus Serif", style: "italic", body)
 #let texttt(body) = text(font: "DejaVu Sans Mono", size: 9.8pt, body)
+#let operatorname(body) = math.upright(body)
+#let negthinspace = h(-1em / 6)
+#let mitexsqrt(..args) = if args.pos().len() >= 2 {{ math.root(args.pos().at(0), args.pos().at(1)) }} else {{ math.sqrt(args.pos().at(0, default: [])) }}
+#let mitexdisplay(body) = math.display(body)
+#let mitexinline(body) = math.inline(body)
+#let boldsymbol(body) = math.bold(body)
+#let mathbb(body) = math.bb(body)
+#let mathcal(body) = math.cal(body)
+#let mathfrak(body) = math.frak(body)
+#let pmatrix(..args) = math.mat(delim: "(", ..args)
+#let bmatrix(..args) = math.mat(delim: "[", ..args)
+#let Bmatrix(..args) = math.mat(delim: "{{", ..args)
+#let vmatrix(..args) = math.mat(delim: "|", ..args)
+#let Vmatrix(..args) = math.mat(delim: "||", ..args)
 #let dl_checkbox(checked) = box(
   baseline: 14%,
   width: 0.9em,
@@ -149,30 +191,6 @@ pub fn emit_typst(doc: &DocLangDoc, assets: &BTreeMap<String, Vec<u8>>, limits: 
 )
 "##
     );
-
-    let mut ctx = EmitCtx {
-        out: &mut out,
-        assets,
-        limits,
-        opts,
-        heading_levels: &heading_levels,
-        heading_idx: 0,
-        formula_idx: 0,
-        formula_fallbacks: 0,
-    };
-
-    for (idx, block) in doc.blocks.iter().enumerate() {
-        let next_is_page_end = matches!(doc.blocks.get(idx + 1), None | Some(Block::PageBreak));
-        ctx.emit_block(block, next_is_page_end);
-    }
-
-    let formula_count = ctx.formula_idx;
-    let formula_fallbacks = ctx.formula_fallbacks;
-    EmittedTypst {
-        source: out,
-        formula_count,
-        formula_fallbacks,
-    }
 }
 
 struct EmitCtx<'a> {
@@ -724,5 +742,34 @@ mod tests {
                     .any(|w| w == b"C\x00h\x00a\x00p\x00t\x00e\x00r"),
             "PDF outline must contain H1 heading text"
         );
+    }
+
+    /// Catches `<code class="inline">` inside a `<list>` item being lifted out into a nested block code card.
+    #[test]
+    fn keeps_inline_code_inside_list_items_inline() {
+        let xml = r#"<doclang><list><ldiv/>Run <code class="inline">recto open</code> now.</list></doclang>"#;
+        let doc = parse_doclang(xml, &Limits::default()).expect("parse");
+        let emitted = emit_typst(&doc, &BTreeMap::new(), &Limits::default(), &EmitOptions::default());
+        assert!(emitted.source.contains(r#"#raw("recto open")"#), "expected inline #raw: {}", emitted.source);
+        assert!(
+            !emitted.source.contains(r#"raw("recto open", block: true"#),
+            "inline code in list must not emit a block code card: {}",
+            emitted.source
+        );
+    }
+
+    /// Catches common LaTeX operator macros (`\operatorname{...}`, `\dots`, `\!`, `\,`) triggering
+    /// whole-document formula fallback instead of rendering native Typst math.
+    #[test]
+    fn compiles_operatorname_and_standard_latex_math_without_fallback() {
+        let xml = r#"<doclang>
+          <text>Levels <formula>l_i \in \{1, \dots, 6\}</formula> and height <formula>\hat{h}_i</formula>.</text>
+          <formula><![CDATA[\begin{aligned}L_i &= \operatorname{clamp}\!\left(\operatorname{round}\!\left(\sqrt{\frac{0.5 \, n_i \, (y_1 - y_0)}{x_1 - x_0}}\right),\, 1,\, 6\right) \\ \hat{h}_i &= \frac{y_1 - y_0}{L_i}\end{aligned}\tag{1}]]></formula>
+          <formula><![CDATA[\text{Score} = 1 - \frac{\sum_{m=1}^{M} \operatorname{EditDist}(R_m, H_m)}{\sum_{m=1}^{M} |R_m|}\tag{2}]]></formula>
+        </doclang>"#;
+        let doc = parse_doclang(xml, &Limits::default()).expect("parse");
+        let emitted = emit_typst(&doc, &BTreeMap::new(), &Limits::default(), &EmitOptions::default());
+        let res = crate::compile_bytes(xml.as_bytes(), &Limits::default()).expect("compile");
+        assert_eq!(res.formula_fallbacks, 0, "expected zero formula fallbacks; emitted:\n{}", emitted.source);
     }
 }

@@ -329,7 +329,10 @@ impl ParseCtx<'_> {
                     });
                 } else if let Some(ref mut item) = current {
                     match tag {
-                        "list" | "table" | "code" | "picture" => {
+                        "list" | "table" | "picture" => {
+                            self.parse_block(child, depth + 1, &mut item.nested)?;
+                        }
+                        "code" if is_block_code(child) => {
                             self.parse_block(child, depth + 1, &mut item.nested)?;
                         }
                         "text" => {
@@ -510,6 +513,15 @@ fn is_head_element(tag: &str) -> bool {
         tag,
         "label" | "thread" | "xref" | "href" | "layer" | "location" | "caption" | "description" | "summary" | "custom"
     )
+}
+
+fn is_block_code(node: Node<'_, '_>) -> bool {
+    if node.attribute("class") == Some("inline") {
+        return false;
+    }
+    node.children()
+        .any(|c| c.is_element() && matches!(c.tag_name().name(), "content" | "label" | "caption"))
+        || collect_body_text(node).contains('\n')
 }
 
 fn find_child_attr(node: Node<'_, '_>, child_name: &str, attr: &str) -> Option<String> {
