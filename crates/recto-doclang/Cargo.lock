@@ -1980,7 +1980,7 @@ dependencies = [
 
 [[package]]
 name = "recto-doclang"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "mitex",
  "recto-platform",
@@ -1995,7 +1995,7 @@ dependencies = [
 
 [[package]]
 name = "recto-platform"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "getrandom 0.4.4",
  "libc",
