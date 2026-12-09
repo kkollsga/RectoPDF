@@ -28,6 +28,7 @@ pub enum Block {
     Heading {
         level: u8,
         content: Vec<Inline>,
+        bbox: Option<BBox>,
     },
     Paragraph {
         content: Vec<Inline>,
@@ -186,9 +187,10 @@ impl ParseCtx<'_> {
         match node.tag_name().name() {
             "heading" | "field_heading" => {
                 let level = node.attribute("level").and_then(|s| s.parse::<u8>().ok()).unwrap_or(1).clamp(1, 6);
+                let bbox = extract_bbox(node);
                 let content = self.collect_inlines(node, depth + 1)?;
                 if !inlines_empty(&content) {
-                    out.push(Block::Heading { level, content });
+                    out.push(Block::Heading { level, content, bbox });
                 }
             }
             "text" | "key" | "value" => {
