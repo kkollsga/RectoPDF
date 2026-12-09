@@ -222,12 +222,29 @@ fn show<A: SessionAccess>(access: &A, actor: crate::Actor, tab: &TabRef, which: 
         let look = (generated && !shown)
             .then(|| Some((s.tabs().path_of(id)?, s.tabs().tab(id)?.page_count, s.tabs().own_stamp(id))))
             .flatten();
+        if look.is_some() {
+            // Mark Making under the same lock as `choose_generated(id, true)` so neither `look_if_chosen`
+            // nor a fast `GeneratedFinished` can observe `(generated_contents: true, view: None)` and race.
+            s.set_generated_view(id, GeneratedView::Making);
+        }
         Ok::<_, AgentError>((id, look))
     })?;
-    if let (Some(generating), Some((path, pages, version))) = (generating, look)
-        && let Some(view) = generated::where_they_stand(generating, &path, pages, Some(generated::Asker::of(actor)))
-    {
-        access.with(|s| s.set_generated_view_for(id, view, version));
+    if let (Some(generating), Some((path, pages, version))) = (generating, look) {
+        let outcome = generated::where_they_stand(generating, &path, pages, Some(generated::Asker::of(actor)));
+        access.with(|s| {
+            let Some(view) = outcome else {
+                if s.generated().view(id) == Some(&GeneratedView::Making) {
+                    s.set_generated_view_for(id, GeneratedView::NotKept, version);
+                }
+                return;
+            };
+            // Never downgrade an already-landed Ready view back to Making, and respect a concurrent `contents stop`.
+            let still_chosen = s.tabs().tab(id).is_some_and(|t| t.generated_contents);
+            if view == GeneratedView::Making && (!still_chosen || matches!(s.generated().view(id), Some(GeneratedView::Ready(_)))) {
+                return;
+            }
+            s.set_generated_view_for(id, view, version);
+        });
     }
     Ok(access
         .with(|s| json!({ "tab": id.0, "shown": if generated { "generated" } else { "own" }, "state": generated.then(|| view_word(s.generated().view(id))) })))
@@ -507,5 +524,93 @@ mod tests {
             assert_eq!(asked_by(Actor::Agent(level)), (1, 0), "an agent at {level:?} asks as an agent");
         }
         assert_eq!(asked_by(Actor::Person), (0, 1), "and the person's own is the one that goes first");
+    }
+
+    /// Failure (real CI/local app test hang on `the_sidebar_offers_generated_contents_and_labels_them`, 2026-12-09):
+    /// `contents show generated` set `tab.generated_contents = true` while leaving `session.generated().view(id)` as
+    /// `None` across the unlocked `where_they_stand` call. That exposed two races: (1) `look_if_chosen` saw
+    /// `(generated_contents: true, view: None)` and spawned a stale read-only `NotKept` look that later overwrote
+    /// `Making` so `look_again` missed `GeneratedFinished` permanently; (2) a fast generator finishing before the
+    /// second lock had `Making` overwritten over `Ready`.
+    #[test]
+    fn contents_show_marks_making_before_releasing_session_and_never_downgrades_ready() {
+        use recto_session::GeneratedView;
+        use std::sync::Arc;
+
+        struct ProbingGenerator {
+            session: Arc<Mutex<Session<crate::DrawableLoader>>>,
+            saw_making_while_asking: Mutex<bool>,
+            deliver_ready_during_ask: bool,
+        }
+
+        impl crate::generated::Generating for ProbingGenerator {
+            fn root(&self) -> &Path {
+                Path::new("/nonexistent/recto-generated")
+            }
+            fn want(&self, _: &Path, _: recto_index::corpus::CorpusKey, _: u32) {}
+            fn want_as_person(&self, _: &Path, _: recto_index::corpus::CorpusKey, _: u32) {
+                let mut s = self.session.lock().unwrap();
+                let id = s.tabs().active().expect("active tab");
+                *self.saw_making_while_asking.lock().unwrap() = s.generated().view(id) == Some(&GeneratedView::Making);
+                if self.deliver_ready_during_ask {
+                    s.set_generated_view(id, GeneratedView::Ready(Arc::new(recto_core::Toc::from_lines(&[], false))));
+                }
+            }
+            fn state(&self, _: recto_index::corpus::CorpusKey) -> crate::generated::GenState {
+                crate::generated::GenState::Queued
+            }
+            fn held(&self, _: recto_index::corpus::CorpusKey) -> Option<Arc<recto_index::generated::Generated>> {
+                None
+            }
+            fn read_kept(&self, _: &Path, _: recto_index::corpus::CorpusKey) -> Option<recto_index::generated::Generated> {
+                None
+            }
+            fn cancel(&self, _: Option<recto_index::corpus::CorpusKey>) {}
+            fn cancel_files(&self, _: Option<&[PathBuf]>) {}
+            fn making(&self, _: Option<&[PathBuf]>) -> bool {
+                false
+            }
+        }
+
+        struct ProbingAccess {
+            session: Arc<Mutex<Session<crate::DrawableLoader>>>,
+            generator: ProbingGenerator,
+        }
+
+        impl crate::SessionAccess for ProbingAccess {
+            type Loader = crate::DrawableLoader;
+            fn with<R>(&self, step: impl FnOnce(&mut Session<crate::DrawableLoader>) -> R) -> R {
+                step(&mut self.session.lock().unwrap())
+            }
+            fn generating(&self) -> Option<&dyn crate::generated::Generating> {
+                Some(&self.generator)
+            }
+        }
+
+        let file = recto_testpdf::TempPdf::new(
+            "race.pdf",
+            &recto_testpdf::pages(&[recto_testpdf::Page::new(recto_testpdf::text_lines(&["Heading"]))]),
+        );
+        let session = Arc::new(Mutex::new(Session::new(crate::DrawableLoader)));
+        let id = session.lock().unwrap().open(&file.0).expect("opened");
+        let access = ProbingAccess {
+            session: Arc::clone(&session),
+            generator: ProbingGenerator {
+                session: Arc::clone(&session),
+                saw_making_while_asking: Mutex::new(false),
+                deliver_ready_during_ask: true,
+            },
+        };
+        let command = parse(r#"{"cmd":"contents_show","which":"generated"}"#).expect("parsed");
+        let out = execute(&access, Actor::Person, &command, &mut Vec::new()).expect("show");
+
+        assert!(
+            *access.generator.saw_making_while_asking.lock().unwrap(),
+            "view must already be Making before releasing the session lock so look_if_chosen cannot race with NotKept"
+        );
+        assert!(
+            matches!(session.lock().unwrap().generated().view(id), Some(GeneratedView::Ready(_))),
+            "a Ready view that landed while show() ran must never be downgraded back to Making (got {out})"
+        );
     }
 }
