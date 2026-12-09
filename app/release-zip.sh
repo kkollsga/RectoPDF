@@ -99,7 +99,7 @@ check_built() {
     codesign --verify --deep --strict "$APP"
     # The renderer is sandboxed, signed as it should be, and nothing could run in its place outside the sandbox.
     "$APP_DIR/render-helper.sh" --check "$APP"
-    for f in "$APP/Contents/MacOS/"* "$APP/Contents/Helpers/RectoRender.app/Contents/MacOS/"* "$APP/Contents/Helpers/RectoRender.app/Contents/Frameworks/"* "$APP/Contents/Helpers/RectoStructure.app/Contents/MacOS/"*; do
+    for f in "$APP/Contents/MacOS/"* "$APP/Contents/Helpers/RectoRender.app/Contents/MacOS/"* "$APP/Contents/Helpers/RectoRender.app/Contents/Frameworks/"* "$APP/Contents/Helpers/RectoStructure.app/Contents/MacOS/"* "$APP/Contents/Helpers/RectoDocLang.app/Contents/MacOS/"*; do
         lipo -archs "$f" | grep -qx arm64 || { echo "unexpected architectures in $f: $(lipo -archs "$f")" >&2; exit 1; }
     done
     [ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$APP/Contents/Info.plist")" = "$VERSION" ] \
@@ -237,6 +237,7 @@ sign_team() {
     [ "$(team_of "$APP")" = "$TEAM_ID" ] || { echo "the app isn't signed by team $TEAM_ID" >&2; exit 1; }
     [ "$(team_of "$APP/Contents/Helpers/RectoRender.app")" = "$TEAM_ID" ] || { echo "the renderer helper isn't signed by team $TEAM_ID" >&2; exit 1; }
     [ "$(team_of "$APP/Contents/Helpers/RectoStructure.app")" = "$TEAM_ID" ] || { echo "the structure helper isn't signed by team $TEAM_ID" >&2; exit 1; }
+    [ "$(team_of "$APP/Contents/Helpers/RectoDocLang.app")" = "$TEAM_ID" ] || { echo "the DocLang helper isn't signed by team $TEAM_ID" >&2; exit 1; }
 }
 notarize_it() {
     echo "==> Notarize and staple the app (waits for Apple)"

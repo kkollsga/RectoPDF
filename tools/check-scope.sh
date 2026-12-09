@@ -178,6 +178,7 @@ select_scope() {
     fi
     case "$file" in
       crates/recto-headings/*) headings=1 ;;
+      crates/recto-doclang/*) headings=1 ;;
       crates/*/*)
         c=${file#crates/}
         c=${c%%/*}

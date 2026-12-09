@@ -9,16 +9,29 @@ use std::path::{Path, PathBuf};
 pub const STRUCTURE_APP: &str = "RectoStructure.app";
 /// The helper's file name, in its `Contents/MacOS` and, in development, in `target/`.
 pub const STRUCTURE_EXE: &str = "recto-headings";
+/// The DocLang compiler helper app, in the main app's `Contents/Helpers`.
+pub const DOCLANG_APP: &str = "RectoDocLang.app";
+/// The DocLang helper's file name, in its `Contents/MacOS` and, in development, in `target/`.
+pub const DOCLANG_EXE: &str = "recto-doclang";
 
 /// The structure helper's program for a program in an app's `Contents/MacOS`: the app itself, `recto` and the other helpers there.
 pub fn structure_helper(macos_dir: &Path) -> Option<PathBuf> {
+    helper_in(macos_dir, STRUCTURE_APP, STRUCTURE_EXE)
+}
+
+/// The DocLang helper's program for a program in an app's `Contents/MacOS`.
+pub fn doclang_helper(macos_dir: &Path) -> Option<PathBuf> {
+    helper_in(macos_dir, DOCLANG_APP, DOCLANG_EXE)
+}
+
+fn helper_in(macos_dir: &Path, app_name: &str, exe_name: &str) -> Option<PathBuf> {
     Some(
         macos_dir
             .parent()?
             .join("Helpers")
-            .join(STRUCTURE_APP)
+            .join(app_name)
             .join("Contents/MacOS")
-            .join(format!("{STRUCTURE_EXE}{}", std::env::consts::EXE_SUFFIX)),
+            .join(format!("{exe_name}{}", std::env::consts::EXE_SUFFIX)),
     )
 }
 
@@ -26,20 +39,34 @@ pub fn structure_helper(macos_dir: &Path) -> Option<PathBuf> {
 /// `target/` in development and today, it isn't, and nothing changes for it. Not knowing where it is counts as the helper (it fails closed): a wall that was asked for and can't go up
 /// exits, and one that wasn't asked for never starts.
 pub fn in_structure_helper(exe: Option<&Path>) -> bool {
+    in_named_helper(exe, STRUCTURE_APP, STRUCTURE_EXE)
+}
+
+/// Whether a program at this path is the DocLang helper laid out in an app (`RectoDocLang.app`). Fails closed when unknown.
+pub fn in_doclang_helper(exe: Option<&Path>) -> bool {
+    in_named_helper(exe, DOCLANG_APP, DOCLANG_EXE)
+}
+
+fn in_named_helper(exe: Option<&Path>, app_name: &str, exe_base: &str) -> bool {
     let Some(exe) = exe else { return true };
     let folders: Vec<_> = exe
         .ancestors()
         .take(5)
         .map(|part| part.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default())
         .collect();
-    let exe_name = format!("{STRUCTURE_EXE}{}", std::env::consts::EXE_SUFFIX);
-    matches!(folders.as_slice(), [file, macos, contents, app, helpers] if *file == exe_name && macos == "MacOS" && contents == "Contents" && app == STRUCTURE_APP && helpers == "Helpers")
+    let exe_name = format!("{exe_base}{}", std::env::consts::EXE_SUFFIX);
+    matches!(folders.as_slice(), [file, macos, contents, app, helpers] if *file == exe_name && macos == "MacOS" && contents == "Contents" && app == app_name && helpers == "Helpers")
 }
 
 /// Whether the structure helper must put its walls up before it reads a document: in a release build always, and in any build when it is laid out in an app. The renderer's rule again
 /// (`recto-render-service`'s): a debug build run bare from `target/` has no bundle to take walls from, so it runs without, and the host reads that as `walled: false` and refuses it.
 pub fn walls_required(exe: Option<&Path>, release: bool) -> bool {
     release || in_structure_helper(exe)
+}
+
+/// Whether the DocLang helper must put its walls up before it reads a document: in a release build always, and in any build when laid out as `RectoDocLang.app`.
+pub fn doclang_walls_required(exe: Option<&Path>, release: bool) -> bool {
+    release || in_doclang_helper(exe)
 }
 
 /// Exit codes a helper uses when its walls can't go up, the same numbers as the renderer's. The host reads them off the exit status; none is a crash. Each means no document was read.
@@ -83,6 +110,17 @@ mod tests {
         assert_eq!(
             structure_helper(Path::new("/A.app/Contents/MacOS")).unwrap(),
             Path::new("/A.app/Contents/Helpers/RectoStructure.app/Contents/MacOS").join(format!("recto-headings{}", std::env::consts::EXE_SUFFIX))
+        );
+        let dl_bundled = Path::new("/Applications/RectoPDF.app/Contents/Helpers/RectoDocLang.app/Contents/MacOS/recto-doclang");
+        assert!(in_doclang_helper(Some(dl_bundled)));
+        assert!(!in_doclang_helper(Some(bundled)));
+        assert!(in_doclang_helper(None));
+        assert!(doclang_walls_required(Some(dl_bundled), false));
+        assert!(doclang_walls_required(bare, true));
+        assert!(!doclang_walls_required(bare, false));
+        assert_eq!(
+            doclang_helper(Path::new("/A.app/Contents/MacOS")).unwrap(),
+            Path::new("/A.app/Contents/Helpers/RectoDocLang.app/Contents/MacOS").join(format!("recto-doclang{}", std::env::consts::EXE_SUFFIX))
         );
     }
 

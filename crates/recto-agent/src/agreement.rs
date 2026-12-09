@@ -202,7 +202,7 @@ fn renderer_view(doc: &mut impl RendererHalf, page_count: u32, deadline: Instant
 fn files_of<A: SessionAccess>(access: &A, tab: &TabRef) -> Result<Vec<(PathBuf, Option<FileStamp>, bool)>, AgentError> {
     access.with(|s| {
         let id = select(s, tab)?;
-        if s.tabs().tab(id).is_some_and(|tab| tab.renderer_only) {
+        if s.tabs().tab(id).is_some_and(|tab| tab.renderer_only || tab.is_doclang()) {
             return Ok(Vec::new());
         }
         let mut files: Vec<(PathBuf, Option<FileStamp>, bool)> = s.tabs().path_of(id).map(|path| (path, s.tabs().own_stamp(id), false)).into_iter().collect();

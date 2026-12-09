@@ -121,6 +121,7 @@ signed_by "the app" "$APP"
 signed_by "the renderer helper" "$APP/Contents/Helpers/RectoRender.app"
 # From 0.1.4 the structure helper is in the bundle too (S6b), signed by the same team.
 if [ "$(printf '%s\n' 0.1.4 "$version" | sort -V | head -1)" = 0.1.4 ]; then signed_by "the structure helper" "$APP/Contents/Helpers/RectoStructure.app"; fi
+if [ -d "$APP/Contents/Helpers/RectoDocLang.app" ]; then signed_by "the DocLang helper" "$APP/Contents/Helpers/RectoDocLang.app"; fi
 # From 0.1.1, the Find key lives in the data-protection keychain in the app's own group (the owner's decision, 2026-11-15): the bundle embeds its
 # provisioning profile and its main executable alone claims the App ID, the team and the group. 0.1.0 had neither.
 if [ "$(printf '%s\n' 0.1.1 "$version" | sort -V | head -1)" = 0.1.1 ]; then

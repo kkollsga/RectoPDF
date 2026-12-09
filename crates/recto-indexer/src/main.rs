@@ -205,7 +205,15 @@ impl PageFeed for WorkerFeed {
 /// What goes in the manifest beside the pages. A file only the renderer can read has none of it, and says so.
 fn doc_meta(path: &Path) -> Result<DocMeta, OpenError> {
     let file_bytes = std::fs::metadata(path).map_or(0, |meta| meta.len());
-    match recto_core::inspect(path) {
+    let inspect_path = match recto_render_service::doclang::cached_pdf_path(path) {
+        Ok(Some(cached)) => cached,
+        Ok(None) => path.to_path_buf(),
+        // Propagate DocLang failure so `WorkerFeed` doesn't spawn `RectoDocLang.app` a second time on the same broken file.
+        Err(err) => {
+            return Err(if err.is_too_complex() { OpenError::TooComplex } else { OpenError::NotPdf });
+        }
+    };
+    match recto_core::inspect(&inspect_path) {
         Ok(facts) => {
             let outline = facts
                 .toc
@@ -299,6 +307,8 @@ fn main() {
         say(&json!({ "state": "changed" }));
         return;
     }
+    // Keep compiled DocLang PDFs beside this indexer's corpus folder so quiet/test runs never touch the user's cache.
+    recto_render_service::doclang::set_cache_dir(root.with_file_name("doclang.noindex"));
     // Straight after the key check, so what lopdf reads for the identities is the version the key names, or nothing.
     let identities = OpenedIdentities::of(&file);
     let mut limits = BuildLimits::default();

@@ -25,6 +25,7 @@
 //! stays open in its `DocRenderer` until the next call on it: one descriptor, on a tab that's hot or warm anyway.
 
 mod budget;
+pub mod doclang;
 mod host;
 pub mod transport;
 

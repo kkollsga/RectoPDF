@@ -51,6 +51,7 @@ impl<L: DocLoader> Session<L> {
                             password,
                             // Kept as the session's list, below.
                             placed_by_withheld: _,
+                            doclang: _,
                         },
                     reading: TabPlace { place, selection, trail },
                 } = tab;
@@ -211,6 +212,7 @@ impl<L: DocLoader> Session<L> {
                     encrypted: false,
                     password: entry.password,
                     placed_by_withheld: withhold_every || withheld_places.contains(&entry.id),
+                    doclang: recto_core::doclang::has_doclang_extension(&path),
                 },
                 reading: TabPlace {
                     place: entry.place,

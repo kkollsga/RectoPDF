@@ -21,6 +21,9 @@ pub struct DrawableLoader;
 
 impl DocLoader for DrawableLoader {
     fn load(&self, path: &Path) -> Result<DocFacts, OpenError> {
+        if let Some(result) = doclang_facts(path) {
+            return result;
+        }
         match recto_core::inspect(path) {
             Err(OpenError::NotPdf) => renderer_facts(path),
             // What the structure reader refused at a limit says so if the renderer can't read it either.
@@ -31,6 +34,28 @@ impl DocLoader for DrawableLoader {
             // lopdf can get through a broken page tree and find nothing, where PDFium finds the pages.
             Ok(facts) if facts.page_count == 0 => renderer_facts(path).or(Ok(facts)),
             other => other,
+        }
+    }
+}
+
+/// Inspects a DocLang document (`.dclg` / `.dclx`) by compiling it in the walled `RectoDocLang.app` helper
+/// and reading structure, title and `<heading>` outline from the cached vector PDF. Returns `None`
+/// immediately on any PDF or non-DocLang file.
+fn doclang_facts(path: &Path) -> Option<Result<DocFacts, OpenError>> {
+    match recto_render_service::doclang::cached_pdf_path(path) {
+        Ok(None) => None,
+        Ok(Some(cached)) => {
+            let orig_bytes = std::fs::metadata(path).map_or(0, |m| m.len());
+            Some(recto_core::inspect(&cached).map(|mut facts| {
+                facts.byte_len = orig_bytes;
+                facts.version = recto_core::doclang::DOCLANG_VERSION.into();
+                facts.renderer_only = false;
+                facts
+            }))
+        }
+        Err(err) => {
+            let mapped = if err.is_too_complex() { OpenError::TooComplex } else { OpenError::NotPdf };
+            Some(Err(mapped))
         }
     }
 }

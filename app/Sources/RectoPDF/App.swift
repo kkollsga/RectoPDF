@@ -635,7 +635,10 @@ final class Bridge: AppListener, @unchecked Sendable {
 
     @objc func openDocument(_ sender: Any?) {
         let panel = NSOpenPanel()
-        panel.allowedContentTypes = [.pdf]
+        var types: [UTType] = [.pdf]
+        if let dclg = UTType(filenameExtension: "dclg") { types.append(dclg) }
+        if let dclx = UTType(filenameExtension: "dclx") { types.append(dclx) }
+        panel.allowedContentTypes = types
         panel.allowsMultipleSelection = true
         panel.title = strings.openPanelTitle
         let core = self.core

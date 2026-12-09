@@ -16,6 +16,7 @@ RectoPDF is a shipped Mac reader with Save, page operations, highlights and side
 | 7: release | 0.1.0, 0.1.1 and 0.1.2 published; remaining assurance is tracked below, not described as an unmade first release |
 | R: restructuring | Closed by the owner 2026-11-15; real defects and regression guards remain, numeric restructuring targets do not reopen |
 | 8: locators and libraries | Page identity and the first two matcher slices shipped; locator, retrieval and libraries remain |
+| D: DocLang native rendering (D0–D4) | Shipped (2026-12-09) — walled `RectoDocLang.app` compiler (Typst 0.15 + MiTeX 0.2), native `.dclg`/`.dclx` opening, TOC, search, `recto export pdf` & Save As PDF |
 
 ## Next work, in order
 

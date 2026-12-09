@@ -2035,6 +2035,7 @@ mod tests {
             SessionError::TooManyTabs,
             SessionError::UnsavedChanges,
             SessionError::RendererOnly,
+            SessionError::DocLangReadOnly,
             SessionError::Edit(EditError::OutOfRange),
             SessionError::Edit(EditError::LastPage),
             SessionError::Edit(EditError::TooManyPages),

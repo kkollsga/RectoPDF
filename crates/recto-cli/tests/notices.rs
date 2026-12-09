@@ -61,6 +61,7 @@ fn inventory(text: &str) -> (BTreeSet<String>, Vec<(String, String)>) {
 fn the_notices_account_for_every_locked_package() {
     let mut locks = locked(&std::fs::read_to_string(repo().join("Cargo.lock")).unwrap());
     locks.extend(locked(&std::fs::read_to_string(repo().join("crates/recto-headings/Cargo.lock")).unwrap()));
+    locks.extend(locked(&std::fs::read_to_string(repo().join("crates/recto-doclang/Cargo.lock")).unwrap()));
     let (listed, shipped) = inventory(&notices());
     assert!(shipped.len() > 50, "the inventory has only {} shipped packages", shipped.len());
     let missing: Vec<_> = locks.difference(&listed).collect();

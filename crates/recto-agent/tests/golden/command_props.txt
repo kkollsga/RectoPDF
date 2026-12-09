@@ -95,6 +95,9 @@ export_svg level=full tab=Some("#2") about=Some("#2") protected_ok=false draws=t
 export_svg level=full tab=Some("active") about=Some("active") protected_ok=false draws=true reads_pages=true route=session log={"anyway":false,"ref_page":1,"tab":"active","untrusted":{"file":"x.pdf"}}
 export_svg level=full tab=Some("#2") about=Some("#2") protected_ok=false draws=true reads_pages=true route=session log={"anyway":true,"ref_page":1,"tab":"#2","untrusted":{"file":"x.pdf"}}
 export_svg level=full tab=Some("active") about=Some("active") protected_ok=false draws=true reads_pages=true route=session log={"anyway":false,"page":3,"tab":"active","untrusted":{"file":"x.pdf"}}
+export_pdf level=full tab=Some("active") about=Some("active") protected_ok=false draws=true reads_pages=true route=session log={"tab":"active","untrusted":{"file":"x.pdf"}}
+export_pdf level=full tab=Some("#2") about=Some("#2") protected_ok=false draws=true reads_pages=true route=session log={"tab":"#2","untrusted":{"file":"x.pdf"}}
+export_pdf level=full tab=Some("#2") about=Some("#2") protected_ok=false draws=true reads_pages=true route=session log={"tab":"#2","untrusted":{"file":"x.pdf"}}
 images level=read_only tab=Some("active") about=Some("active") protected_ok=false draws=true reads_pages=true route=session log={"page":3,"tab":"active"}
 images level=read_only tab=Some("#2") about=Some("#2") protected_ok=false draws=true reads_pages=true route=session log={"page":3,"tab":"#2"}
 images level=read_only tab=Some("#2") about=Some("#2") protected_ok=false draws=true reads_pages=true route=session log={"page":3,"tab":"#2"}

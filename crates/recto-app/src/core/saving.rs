@@ -124,19 +124,27 @@ pub fn start_save(inner: &Arc<super::Inner>, tab: TabId, out: Option<std::path::
 /// The save of the tab the action was for, whichever is showing by now. A Save As's sheet has already asked whether to replace a file that's there, so one
 /// that's there was agreed to; it's looked at here, off the UI thread (review).
 fn run_save(inner: &super::Inner, id: TabId, out: Option<std::path::PathBuf>, close_after: bool, answered: std::time::SystemTime) {
-    let replace = match out.as_deref().map(|out| replace_answered(out, answered)) {
-        Some(Err(())) => {
-            inner.tools.save_ui().set_problem(Some(app::appeared_after_answer()));
-            return;
-        }
-        Some(Ok(replace)) => replace,
-        None => false,
+    let is_doclang = inner.host.session.with_session(|s| s.tabs().tab(id).is_some_and(|tab| tab.is_doclang()));
+    let command = if is_doclang && let Some(out_path) = out {
+        recto_agent::Command::from(recto_agent::commands::doclang::ExportPdf {
+            tab: recto_agent::TabRef::Id(id),
+            out: out_path,
+        })
+    } else {
+        let replace = match out.as_deref().map(|out| replace_answered(out, answered)) {
+            Some(Err(())) => {
+                inner.tools.save_ui().set_problem(Some(app::appeared_after_answer()));
+                return;
+            }
+            Some(Ok(replace)) => replace,
+            None => false,
+        };
+        recto_agent::Command::from(recto_agent::commands::saving::Save {
+            tab: recto_agent::TabRef::Id(id),
+            out,
+            replace,
+        })
     };
-    let command = recto_agent::Command::from(recto_agent::commands::saving::Save {
-        tab: recto_agent::TabRef::Id(id),
-        out,
-        replace,
-    });
     let mut events = Vec::new();
     super::person::sent(&inner.serving, &command);
     // It holds its turn in the person's lane, so it was asked before any freeze there is now, and goes through it.
@@ -190,8 +198,8 @@ pub fn row<'a>(parts: &super::row_parts::RowParts<'a>, asked: &super::menu_rows:
             },
         )),
         (crate::menus::Action::Host(host), "file.save_as") => Some(Row::host(
-            "opens the Save As sheet for the person; its answer is `SaveAs`",
-            super::menu_rows::Agents::ItsOwn("`recto save --out <path>`"),
+            "opens the Save As sheet for the person; its answer is `SaveAs` (or `export pdf` for a DocLang tab)",
+            super::menu_rows::Agents::ItsOwn("`recto save --out <path>` (or `recto export pdf --out <path>` for DocLang)"),
             *host,
         )),
         _ => None,

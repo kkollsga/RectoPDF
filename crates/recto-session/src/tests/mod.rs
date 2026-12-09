@@ -205,6 +205,7 @@ fn bare_tab(id: u32, page_count: u32) -> TabRecord {
             encrypted: false,
             password: false,
             placed_by_withheld: false,
+            doclang: false,
         },
         reading: TabPlace {
             place: None,

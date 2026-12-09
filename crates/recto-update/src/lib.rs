@@ -34,6 +34,8 @@ pub const BUNDLE_ID: &str = "io.github.kkollsga.RectoPDF";
 pub const HELPER_ADHOC_ID: &str = "io.github.kkollsga.RectoPDF.Render.adhoc";
 /// The structure helper's identifier when it's signed ad hoc (`app/render-helper.sh`).
 pub const STRUCTURE_ADHOC_ID: &str = "io.github.kkollsga.RectoPDF.Structure.adhoc";
+/// The DocLang compiler helper's identifier when it's signed ad hoc (`app/render-helper.sh`).
+pub const DOCLANG_ADHOC_ID: &str = "io.github.kkollsga.RectoPDF.DocLang.adhoc";
 
 /// The user's own state folder, where the real app keeps `updates.json`: what `recto-control`'s `StatePaths` uses with no override, and a test holds the two to each other. Never a folder a plan or a file names.
 #[must_use]

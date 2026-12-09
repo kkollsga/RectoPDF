@@ -83,6 +83,10 @@ pub(crate) fn every_command() -> Vec<Command> {
             strip_metadata: false,
             anyway: false,
         }),
+        Command::from(crate::commands::doclang::ExportPdf {
+            tab: tab(),
+            out: "/d/x.pdf".into(),
+        }),
         Command::from(crate::commands::export::Images {
             tab: tab(),
             page: crate::commands::locating::PageOrRef::Page(1),
@@ -1508,7 +1512,9 @@ fn a_file_that_asks_not_to_be_copied_asks_anyway_of_every_copy() {
     let mut tried = Vec::new();
     for command in every_command().into_iter().filter(|command| command.route() == crate::Runs::Session) {
         let mut fields = fields(&command);
-        let copies = command.tag() != "save" && (WRITES.iter().any(|key| fields.contains_key(*key)) || matches!(command.tag(), "copy" | "select"));
+        // `save` keeps the PDF's own permissions; `export_pdf` only operates on unencrypted DocLang files and refuses every PDF with `not_doclang`.
+        let copies = !matches!(command.tag(), "save" | "export_pdf")
+            && (WRITES.iter().any(|key| fields.contains_key(*key)) || matches!(command.tag(), "copy" | "select"));
         assert!(
             !copies || fields.contains_key("anyway"),
             "{} copies the document and takes no `--anyway`",

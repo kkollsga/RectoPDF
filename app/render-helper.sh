@@ -7,7 +7,8 @@
 #   app/render-helper.sh --sign-dev <Contents>                      Signs it ad hoc, whatever's set, with a designated requirement of its identifier alone: a development build's,
 #                                                                   so macOS takes each one as the same helper. Never the keychain (owner, 2026-11-11).
 #   app/render-helper.sh --layout-structure <Contents> <exe>        Puts the structure helper in <Contents>/Helpers/RectoStructure.app and signs it ad hoc, always (S6a).
-#   app/render-helper.sh --check <RectoPDF.app, RectoRender.app or RectoStructure.app>
+#   app/render-helper.sh --layout-doclang <Contents> <exe>          Puts the DocLang helper in <Contents>/Helpers/RectoDocLang.app and signs it ad hoc, always.
+#   app/render-helper.sh --check <RectoPDF.app, RectoRender.app, RectoStructure.app or RectoDocLang.app>
 #                                                                   Fails unless the helper is sandboxed and signed as it should be, and nothing can run unsandboxed in its place.
 #   app/render-helper.sh --key <identity>                           Prints the keychain's SHA-1 for a signing identity's name, or the SHA-1 itself, for codesign.
 #
@@ -39,6 +40,11 @@ STRUCTURE_NAME=RectoStructure.app
 STRUCTURE_EXE=recto-headings
 STRUCTURE_RELEASE_ID=io.github.kkollsga.RectoPDF.Structure
 STRUCTURE_ADHOC_ID=$STRUCTURE_RELEASE_ID.adhoc
+DOCLANG_ENTITLEMENTS="$APP_DIR/RectoDocLang.entitlements"
+DOCLANG_NAME=RectoDocLang.app
+DOCLANG_EXE=recto-doclang
+DOCLANG_RELEASE_ID=io.github.kkollsga.RectoPDF.DocLang
+DOCLANG_ADHOC_ID=$DOCLANG_RELEASE_ID.adhoc
 
 fail() { echo "render-helper: $*" >&2; exit 1; }
 
@@ -111,6 +117,10 @@ sign() {
         sign_helper "$contents" "$stable" "$STRUCTURE_NAME" RectoStructure "$STRUCTURE_EXE" "$STRUCTURE_RELEASE_ID" "$STRUCTURE_ADHOC_ID" "$STRUCTURE_ENTITLEMENTS"
         found=1
     fi
+    if [ -x "$contents/Helpers/$DOCLANG_NAME/Contents/MacOS/$DOCLANG_EXE" ]; then
+        sign_helper "$contents" "$stable" "$DOCLANG_NAME" RectoDocLang "$DOCLANG_EXE" "$DOCLANG_RELEASE_ID" "$DOCLANG_ADHOC_ID" "$DOCLANG_ENTITLEMENTS"
+        found=1
+    fi
     [ "$found" -eq 1 ] || fail "no helper to sign in $contents"
 }
 
@@ -164,17 +174,20 @@ check() {
     case "$target" in
         */"$HELPER_NAME") check_helper "$target" "$WORKER" "$RELEASE_ID" "$ADHOC_ID" "$LIBRARY"; return ;;
         */"$STRUCTURE_NAME") check_helper "$target" "$STRUCTURE_EXE" "$STRUCTURE_RELEASE_ID" "$STRUCTURE_ADHOC_ID"; return ;;
+        */"$DOCLANG_NAME") check_helper "$target" "$DOCLANG_EXE" "$DOCLANG_RELEASE_ID" "$DOCLANG_ADHOC_ID"; return ;;
         *.app) app="$target" ;;
-        *) fail "--check takes RectoPDF.app, $HELPER_NAME or $STRUCTURE_NAME: $target" ;;
+        *) fail "--check takes RectoPDF.app, $HELPER_NAME, $STRUCTURE_NAME or $DOCLANG_NAME: $target" ;;
     esac
     check_helper "$app/Contents/Helpers/$HELPER_NAME" "$WORKER" "$RELEASE_ID" "$ADHOC_ID" "$LIBRARY"
     check_helper "$app/Contents/Helpers/$STRUCTURE_NAME" "$STRUCTURE_EXE" "$STRUCTURE_RELEASE_ID" "$STRUCTURE_ADHOC_ID"
+    check_helper "$app/Contents/Helpers/$DOCLANG_NAME" "$DOCLANG_EXE" "$DOCLANG_RELEASE_ID" "$DOCLANG_ADHOC_ID"
     # Nothing the app could start in a helper's place: a worker or PDFium found beside the app's own programs would run unsandboxed.
     local stray
     for stray in "$app/Contents/MacOS/$WORKER" "$app/Contents/MacOS/$LIBRARY"; do
         [ ! -e "$stray" ] || fail "$stray would run outside the sandbox: the worker and its library belong in the helper only"
     done
     [ ! -e "$app/Contents/MacOS/$STRUCTURE_EXE" ] || fail "$app/Contents/MacOS/$STRUCTURE_EXE would run outside the sandbox: the structure helper belongs in Helpers/$STRUCTURE_NAME only"
+    [ ! -e "$app/Contents/MacOS/$DOCLANG_EXE" ] || fail "$app/Contents/MacOS/$DOCLANG_EXE would run outside the sandbox: the DocLang helper belongs in Helpers/$DOCLANG_NAME only"
     # The app itself isn't sandboxed, and neither is anything else of it.
     local program entitlements
     for program in "$app" "$app/Contents/MacOS/"*; do
@@ -202,6 +215,15 @@ case "${1:-}" in
         cp "$3" "$helper/Contents/MacOS/$STRUCTURE_EXE"
         chmod 755 "$helper/Contents/MacOS/$STRUCTURE_EXE"
         (unset RECTO_SIGN_IDENTITY; sign_helper "$2" "" "$STRUCTURE_NAME" RectoStructure "$STRUCTURE_EXE" "$STRUCTURE_RELEASE_ID" "$STRUCTURE_ADHOC_ID" "$STRUCTURE_ENTITLEMENTS")
+        ;;
+    --layout-doclang)
+        [ $# -eq 3 ] || fail "--layout-doclang <Contents> <exe>"
+        helper="$2/Helpers/$DOCLANG_NAME"
+        rm -rf "$helper"
+        mkdir -p "$helper/Contents/MacOS"
+        cp "$3" "$helper/Contents/MacOS/$DOCLANG_EXE"
+        chmod 755 "$helper/Contents/MacOS/$DOCLANG_EXE"
+        (unset RECTO_SIGN_IDENTITY; sign_helper "$2" "" "$DOCLANG_NAME" RectoDocLang "$DOCLANG_EXE" "$DOCLANG_RELEASE_ID" "$DOCLANG_ADHOC_ID" "$DOCLANG_ENTITLEMENTS")
         ;;
     --sign)
         [ $# -eq 2 ] || fail "--sign <Contents>"

@@ -157,7 +157,7 @@ pub struct TabRecord {
 }
 
 /// A tab's file: where it is, which version of it the tab is about, whether it's protected, and what the reader's told of it.
-// size: asserted <= 72 at compile time, 1 of them padding (`placed_by_withheld` took the other). Held per tab, including cold ones.
+// size: asserted <= 72 at compile time, 0 of them padding (`doclang` took the last byte). Held per tab, including cold ones.
 #[derive(Debug)]
 struct TabFile {
     /// Its folder's number in the session's folders.
@@ -179,6 +179,16 @@ struct TabFile {
     /// isn't told, and in the padding this part already had, so it costs no tab a byte. In memory only: a restart forgets it, and a tab left so shows
     /// its place again (said in `docs/engineering/opening.md`).
     placed_by_withheld: bool,
+    /// Its file is a DocLang document (`.dclg` / `.dclx`), compiled to a cached vector PDF for reading and search. Read-only in place; exported via `export pdf` or Save As. Takes the last byte of padding in `TabFile` (0 bytes added per tab).
+    doclang: bool,
+}
+
+impl TabRecord {
+    /// Whether this tab's source file is a DocLang document (`.dclg` / `.dclx`).
+    #[must_use]
+    pub fn is_doclang(&self) -> bool {
+        self.file.doclang
+    }
 }
 
 /// Where the reader is in a tab: the exact place, what's selected, and Back and Forward.
@@ -637,6 +647,8 @@ pub enum SessionError {
     Edit(EditError),
     /// Only the renderer can read this file, so its pages can't be changed.
     RendererOnly,
+    /// A DocLang document (`.dclg` / `.dclx`) is read-only in place; export it as a PDF to edit or save.
+    DocLangReadOnly,
     /// Its edits can't be read back just now, so nothing's laid on them.
     EditsUnreadable,
     /// It's being saved, and nothing changes its edits until that's done.
@@ -657,6 +669,7 @@ impl SessionError {
             Self::UnsavedChanges => "unsaved_changes",
             Self::Edit(error) => error.code(),
             Self::RendererOnly => "renderer_only",
+            Self::DocLangReadOnly => "doclang_read_only",
             Self::EditsUnreadable => "edits_unreadable",
             Self::Saving => "saving",
             Self::OutsideQuietRun => "outside_quiet_run",
@@ -675,6 +688,7 @@ impl SessionError {
             Self::UnsavedChanges => "This PDF has unsaved changes.",
             Self::Edit(error) => error.message(),
             Self::RendererOnly => "RectoPDF can draw this file but can't read its structure, so its pages can't be changed.",
+            Self::DocLangReadOnly => "This is a DocLang document. It can be read, searched and exported as PDF, but not edited in place.",
             Self::Saving => "This PDF is being saved. Nothing changes until that's done, which is a moment.",
             Self::OutsideQuietRun => confined::OUTSIDE_WORDS,
             Self::EditsDontFit(fit) => fit.edit_refused_words().unwrap_or("No more edits can be made here."),

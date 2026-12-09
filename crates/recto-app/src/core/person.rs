@@ -305,6 +305,7 @@ pub fn session_words(error: &AgentError) -> Option<&'static str> {
         SessionError::TooManyTabs,
         SessionError::UnsavedChanges,
         SessionError::RendererOnly,
+        SessionError::DocLangReadOnly,
         SessionError::EditsUnreadable,
         SessionError::Saving,
         SessionError::OutsideQuietRun,

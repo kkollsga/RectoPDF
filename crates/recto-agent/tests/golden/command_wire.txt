@@ -530,6 +530,28 @@
     refused {"error":{"candidates":[],"code":"bad_reference","exit":2,"message":"That isn't a reference RectoPDF made.","next":"Use the `ref` that `recto ref` gave, whole and unchanged."},"ok":false,"v":1}
 {"cmd":"ExportSvg"}
     refused {"error":{"candidates":[],"code":"bad_command","exit":1,"message":"That isn't a command RectoPDF knows.","next":"`recto help` lists every command."},"ok":false,"v":1}
+{"cmd":"export_pdf","out":"/d/x.pdf"}
+    ok export_pdf ExportPdf { tab: "active", out: "/d/x.pdf" }
+{"cmd":"export_pdf","tab":"#2","out":"/d/x.pdf"}
+    ok export_pdf ExportPdf { tab: "#2", out: "/d/x.pdf" }
+{"cmd":"export_pdf","out":"/d/x.pdf","extra":1}
+    refused {"error":{"candidates":[],"code":"bad_command","exit":1,"message":"That isn't a command RectoPDF knows.","next":"`recto help` lists every command."},"ok":false,"v":1}
+{"cmd":"export_pdf","out":"/d/x.pdf","tab":{}}
+    refused {"error":{"candidates":[],"code":"bad_command","exit":1,"message":"That isn't a command RectoPDF knows.","next":"`recto help` lists every command."},"ok":false,"v":1}
+{"cmd":"export_pdf","out":"/d/x.pdf","tab":null}
+    refused {"error":{"candidates":[],"code":"bad_command","exit":1,"message":"That isn't a command RectoPDF knows.","next":"`recto help` lists every command."},"ok":false,"v":1}
+{"cmd":"export_pdf","out":{}}
+    refused {"error":{"candidates":[],"code":"bad_command","exit":1,"message":"That isn't a command RectoPDF knows.","next":"`recto help` lists every command."},"ok":false,"v":1}
+{"cmd":"export_pdf","out":null}
+    refused {"error":{"candidates":[],"code":"bad_command","exit":1,"message":"That isn't a command RectoPDF knows.","next":"`recto help` lists every command."},"ok":false,"v":1}
+{"cmd":"export_pdf"}
+    refused {"error":{"candidates":[],"code":"bad_command","exit":1,"message":"That isn't a command RectoPDF knows.","next":"`recto help` lists every command."},"ok":false,"v":1}
+["export_pdf"]
+    refused {"error":{"candidates":[],"code":"bad_command","exit":1,"message":"That isn't a command RectoPDF knows.","next":"`recto help` lists every command."},"ok":false,"v":1}
+["export_pdf","#2","/d/x.pdf"]
+    ok export_pdf ExportPdf { tab: "#2", out: "/d/x.pdf" }
+{"cmd":"ExportPdf"}
+    refused {"error":{"candidates":[],"code":"bad_command","exit":1,"message":"That isn't a command RectoPDF knows.","next":"`recto help` lists every command."},"ok":false,"v":1}
 {"cmd":"images","page":3}
     ok images Images { tab: "active", page: Page(3), at: None, as_seen: None }
 {"cmd":"images","tab":"#2","page":3}
