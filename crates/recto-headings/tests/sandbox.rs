@@ -222,6 +222,7 @@ fn the_apps_check_requires_the_structure_helper_and_refuses_a_bare_copy() {
     std::fs::create_dir_all(&contents).unwrap();
     script_ok(&["--layout".as_ref(), contents.as_os_str(), EXE.as_ref(), library.as_os_str()]);
     script_ok(&["--layout-structure".as_ref(), contents.as_os_str(), EXE.as_ref()]);
+    script_ok(&["--layout-doclang".as_ref(), contents.as_os_str(), EXE.as_ref()]);
     let app = scratch.join("Host.app");
     script_ok(&["--check".as_ref(), app.as_os_str()]);
 
