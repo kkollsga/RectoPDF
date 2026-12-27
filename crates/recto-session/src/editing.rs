@@ -81,11 +81,13 @@ impl<L: DocLoader> Session<L> {
         let journaling = self.journals.journaling();
         let may_push_owner = self.lists.may_push_owner(by);
         let edits = self.lists.get_or_new(id, page_count);
+        let before_changes = edits.changes();
         if journaling {
             edits.journal_from_now();
         }
         let result = change(&mut crate::parts::PartMut(&mut edits.acting(by, may_push_owner)));
-        if result.is_ok() {
+        let changed = self.lists.get(id).is_some_and(|edits| edits.changes() != before_changes);
+        if result.is_ok() && changed {
             self.after_change(id, place);
         } else {
             self.drop_list_if_idle(id);

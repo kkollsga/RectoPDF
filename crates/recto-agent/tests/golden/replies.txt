@@ -2178,7 +2178,7 @@ null
   words "Rotated every page by -90 degrees. 10 pages now, 10 in the file. Unsaved. These edits aren't saved: the file on disk is unchanged until `recto save`. Save only when the user asks."
 {"cmd":"page_move","pages":"1","to":1}
   reply {"cmd":"page_move","data":{"can_redo":false,"can_undo":true,"did":"Page 1 is already at 1, so nothing changed.","edited":true,"file_pages":10,"note":"These edits aren't saved: the file on disk is unchanged until `recto save`. Save only when the user asks.","page":3,"pages":10,"saved":false,"tab":4,"user_edits_undone":false},"ok":true,"v":1}
-  events {"edited":true,"event":"edits_changed","pages":10,"tab":4}
+  events 
   words "Page 1 is already at 1, so nothing changed. 10 pages now, 10 in the file. Unsaved. These edits aren't saved: the file on disk is unchanged until `recto save`. Save only when the user asks."
 {"cmd":"tab","tab":"#1"}
   refused cmd=unknown code=bad_command

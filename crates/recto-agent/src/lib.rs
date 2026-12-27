@@ -891,8 +891,12 @@ fn edit<A: SessionAccess>(
         let id = select(s, tab)?;
         actor.refuse_owner_edits_at_stake(s, actor::Stake::UndoneSteps(id))?;
         actor.note_who_edits(s);
+        let before = s.lists().get(id).map(recto_session::edit::PageEdits::changes);
         s.edit_pages_as(id, actor.author(), change)?;
-        events.push(edits_changed(s, id));
+        let after = s.lists().get(id).map(recto_session::edit::PageEdits::changes);
+        if after != before {
+            events.push(edits_changed(s, id));
+        }
         let mut data = edit_state_json(s, actor, id);
         data["did"] = json!(did);
         Ok(with_place_note(s, actor, id, data))
@@ -2763,6 +2767,39 @@ mod tests {
             run(&mut s, Level::Control, &Command::from(crate::commands::tabs::Close { tab: tab() })).is_ok(),
             "and so it closes"
         );
+    }
+
+    /// Failure (M0, AGENTS.md "Announcements fire when and only when something changed"): a no-op `page move` (same start and destination) emitted
+    /// `edits_changed` and left an idle `PageEdits` list allocated on a clean tab.
+    #[test]
+    fn no_op_move_emits_no_edits_changed_and_keeps_clean_tab_list_idle() {
+        let s = Mutex::new(edit_session());
+        let tab = || crate::TabRef::from("#1");
+        let noop = Command::from(crate::commands::editing::PageMove {
+            tab: tab(),
+            pages: "3".into(),
+            to: 3,
+        });
+        let mut events = Vec::new();
+        execute(&s, Actor::Agent(Level::Control), &noop, &mut events).expect("no-op move on clean tab");
+        assert!(events.is_empty(), "no-op move on clean tab must emit no events: {events:?}");
+        assert!(
+            s.lock().unwrap().lists().get(TabId(1)).is_none(),
+            "no-op move on clean tab must not leave an idle PageEdits list allocated"
+        );
+
+        let rotate = Command::from(crate::commands::editing::PageRotate {
+            tab: tab(),
+            pages: "1".into(),
+            degrees: 90,
+        });
+        let mut events = Vec::new();
+        execute(&s, Actor::Agent(Level::Control), &rotate, &mut events).expect("real rotate");
+        assert_eq!(events.len(), 1, "real edit must emit edits_changed");
+
+        let mut events = Vec::new();
+        execute(&s, Actor::Agent(Level::Control), &noop, &mut events).expect("no-op move on edited tab");
+        assert!(events.is_empty(), "no-op move on edited tab must emit no events: {events:?}");
     }
 
     /// Failure: an edit through the agent interface is recorded as the user's, so it's protected from the agent that made it, or recorded as nobody's. Every edit command must be an agent's, however it gets to the session.
