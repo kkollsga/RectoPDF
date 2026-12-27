@@ -250,7 +250,7 @@ fn run(data: &[u8], root: &Path) {
     } else {
         name.clone()
     };
-    if local::write_private_file(&journals.join(&journal_name), &record::journal_start(&header, Some(&said))).is_err() {
+    if local::write_private_file_unsynced(&journals.join(&journal_name), &record::journal_start(&header, Some(&said))).is_err() {
         return;
     }
     let facts = Arc::new(facts_of(pages));

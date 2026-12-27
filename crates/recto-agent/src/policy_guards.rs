@@ -7,11 +7,11 @@
 
 use crate::actor::Stake;
 use crate::{Actor, Command, Condition, Level, commands, execute};
-use recto_session::Session;
+use recto_session::{DocLoader, Session};
 use recto_testpdf::{Page, TempPdf, pages, text_lines};
 use serde_json::Value;
 use std::path::Path;
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 
 fn locator_page() -> recto_core::locator::Locator {
     crate::commands::locating::made_up_locator(recto_core::locator::Target::Page)
@@ -604,14 +604,56 @@ fn arrangements_for(command: &Command) -> Vec<Arrangement> {
     ARRANGEMENTS.into_iter().filter(|arranged| names_a_tab || arranged.naming_locked).collect()
 }
 
+/// Cached generated PDF bytes and parsed [`recto_core::DocFacts`] for the policy walks: each command still gets a fresh [`Session`] and fresh files on
+/// disk, but skips thousands of identical `lopdf` parses (`open_with_facts` matches `Session::open` on a fresh session with no journal history).
+struct CachedPdf {
+    bytes: Vec<u8>,
+    facts: recto_core::DocFacts,
+}
+
+impl CachedPdf {
+    fn build(name: &str, bytes: Vec<u8>) -> Self {
+        let temp = TempPdf::new(name, &bytes);
+        let facts = crate::DrawableLoader.load(&temp.0).expect("valid fixture pdf");
+        Self { bytes, facts }
+    }
+}
+
+fn cached_secret(secret: u32) -> &'static CachedPdf {
+    static ONE: OnceLock<CachedPdf> = OnceLock::new();
+    static TWO: OnceLock<CachedPdf> = OnceLock::new();
+    match secret {
+        1 => ONE.get_or_init(|| CachedPdf::build("locked1.pdf", secret_pdf(1))),
+        2 => TWO.get_or_init(|| CachedPdf::build("locked2.pdf", secret_pdf(2))),
+        other => panic!("unexpected secret twin: {other}"),
+    }
+}
+
+fn cached_plain(count: usize) -> &'static CachedPdf {
+    static THREE: OnceLock<CachedPdf> = OnceLock::new();
+    static THIRTY: OnceLock<CachedPdf> = OnceLock::new();
+    match count {
+        3 => THREE.get_or_init(|| CachedPdf::build("plain3.pdf", pdf(3))),
+        30 => THIRTY.get_or_init(|| CachedPdf::build("plain30.pdf", pdf(30))),
+        other => panic!("unexpected plain page count: {other}"),
+    }
+}
+
+fn open_cached(session: &mut Session<crate::DrawableLoader>, path: &Path, cached: &CachedPdf) -> recto_session::TabId {
+    let stamp = recto_platform::file_stamp(path).ok();
+    session.open_with_facts(path, cached.facts.clone(), stamp, None).unwrap()
+}
+
 /// `locked.pdf` (`#1`, `secret`'s) opened with its password beside a plain tab (`#2`), the one `arranged` says being read; with the two files, which go
 /// when they're dropped.
 fn arranged_session(secret: u32, arranged: Arrangement) -> Made {
-    let locked = TempPdf::new("locked.pdf", &secret_pdf(secret));
-    let plain = TempPdf::new("plain.pdf", &pdf(3));
+    let locked_fixture = cached_secret(secret);
+    let plain_fixture = cached_plain(3);
+    let locked = TempPdf::new("locked.pdf", &locked_fixture.bytes);
+    let plain = TempPdf::new("plain.pdf", &plain_fixture.bytes);
     let mut session = Session::new(crate::DrawableLoader);
-    let id = session.open(&locked.0).unwrap();
-    let other = session.open(&plain.0).unwrap();
+    let id = open_cached(&mut session, &locked.0, locked_fixture);
+    let other = open_cached(&mut session, &plain.0, plain_fixture);
     session.tabs_mut().note_password_used(id);
     session.tap(if arranged.reading_locked { id } else { other }).unwrap();
     (Mutex::new(session), locked, plain)
@@ -792,11 +834,13 @@ const FOLLOWED: [Followed; 9] = [
 /// `followed` says: where following took it is the protected document's last page, so the twins differ in where the plain tab is, and in nothing else
 /// about it. With the two files, which go when they're dropped.
 fn following_session(secret: u32, followed: Followed) -> Made {
-    let locked = TempPdf::new("locked.pdf", &secret_pdf(secret));
-    let plain = TempPdf::new("plain.pdf", &pdf(30));
+    let locked_fixture = cached_secret(secret);
+    let plain_fixture = cached_plain(30);
+    let locked = TempPdf::new("locked.pdf", &locked_fixture.bytes);
+    let plain = TempPdf::new("plain.pdf", &plain_fixture.bytes);
     let mut session = Session::new(crate::DrawableLoader);
-    let id = session.open(&locked.0).unwrap();
-    let other = session.open(&plain.0).unwrap();
+    let id = open_cached(&mut session, &locked.0, locked_fixture);
+    let other = open_cached(&mut session, &plain.0, plain_fixture);
     session.tabs_mut().note_password_used(id);
     if matches!(followed, Followed::PersonWentBackFromIt) {
         session.jump_as(other, 2, 0.0, recto_session::Author::Owner).unwrap();
@@ -823,8 +867,9 @@ fn following_session(secret: u32, followed: Followed) -> Made {
     }
     match followed {
         Followed::SyncedWithAThird => {
-            std::fs::write(plain.0.with_file_name("third.pdf"), pdf(30)).unwrap();
-            let third = session.open(&plain.0.with_file_name("third.pdf")).unwrap();
+            let third_path = plain.0.with_file_name("third.pdf");
+            std::fs::write(&third_path, &plain_fixture.bytes).unwrap();
+            let third = open_cached(&mut session, &third_path, plain_fixture);
             session.compare(&[other, third], Some(third)).unwrap();
             session.set_compare_synced(true);
             session.go_to(third, 3).unwrap();

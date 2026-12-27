@@ -751,6 +751,11 @@ git checkout -qb doc-links-2
 echo d >> crates/gamma/src/lib.rs && git add . && git commit -qm gamma-only
 check "an unrelated change passes the quick check" "0" "$(quick)"
 check "without building any crate's docs" "0" "$(grep -c '^doc ' "$X/quick.calls")"
+check "and without running standalone helper clippy or tests" "0 0 0 0" "$(grep -c '^clippy --manifest-path crates/recto-headings' "$X/quick.calls") $(grep -c '^clippy --manifest-path crates/recto-doclang' "$X/quick.calls") $(grep -c '^test --locked --manifest-path crates/recto-headings' "$X/quick.calls") $(grep -c '^test --locked --manifest-path crates/recto-doclang' "$X/quick.calls")"
+git checkout -q main
+git checkout -qb helper-scope-1
+mkdir -p crates/recto-doclang/src && echo d >> crates/recto-doclang/src/lib.rs && git add . && git commit -qm doclang-change
+check "a change to recto-doclang runs doclang clippy and tests in quick, and skips headings" "0 0 1 0 1" "$(quick) $(grep -c '^clippy --manifest-path crates/recto-headings' "$X/quick.calls") $(grep -c '^clippy --manifest-path crates/recto-doclang' "$X/quick.calls") $(grep -c '^test --locked --manifest-path crates/recto-headings' "$X/quick.calls") $(grep -c '^test --locked --manifest-path crates/recto-doclang' "$X/quick.calls")"
 git checkout -q main
 
 }

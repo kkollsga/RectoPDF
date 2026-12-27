@@ -8,7 +8,7 @@
 
 use recto_agent::code::Next;
 use recto_agent::{Code, exit};
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 
 fn crates() -> PathBuf {
@@ -273,13 +273,58 @@ const NOT_A_CODE: &[(&str, &str)] = &[
     ("recto-control/src/structure.rs", "Some(\"changed\") => Ok(Said::Changed)"),
 ];
 
+/// Whether `line` compares against any quoted code word in `code_set` (same semantics as scanning every `Code::ALL`, in O(line len) instead of O(line len * |Code::ALL|)).
+fn compares_any_code(line: &str, code_set: &HashSet<&str>) -> bool {
+    if !line.contains('"') {
+        return false;
+    }
+    let bytes = line.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'"' {
+            let start = i + 1;
+            let mut j = start;
+            while j < bytes.len() && bytes[j] != b'"' {
+                if bytes[j] == b'\\' {
+                    j += 2;
+                } else {
+                    j += 1;
+                }
+            }
+            if j < bytes.len() {
+                let inner = &line[start..j];
+                if code_set.contains(inner) && compares(line, &line[i..=j]) {
+                    return true;
+                }
+                i = j + 1;
+                continue;
+            }
+            break;
+        }
+        i += 1;
+    }
+    false
+}
+
 /// Failure (review of R2.3, and of R2.5, F4): the window routes a refusal by comparing its code's string (`error.code == "unsaved_changes"`), or its
 /// message's words (`error.message == too_long.message`), or a piece of either (`.message.ends_with(…)`, `.code.as_str().starts_with("bad_")`), which a
 /// reworded message or a mistyped code breaks with nothing failing. No production line outside the table's
 /// own module compares a listed code's word or a refusal's message.
 #[test]
 fn nothing_decides_by_a_codes_string_or_a_messages_words() {
-    let words: Vec<String> = Code::ALL.iter().map(|code| format!("\"{}\"", code.as_str())).collect();
+    let code_set: HashSet<&str> = Code::ALL.iter().map(|code| code.as_str()).collect();
+    // Self-check: the fast scanner still catches each comparison shape and ignores non-comparisons.
+    for bad in [
+        "if error.code == \"unsaved_changes\" {",
+        "\"not_found\" != code",
+        "Some(\"busy\") => true",
+        "matches!(c, \"internal\")",
+    ] {
+        assert!(compares_any_code(bad, &code_set), "fast scanner missed: {bad}");
+    }
+    for ok in ["code: \"busy\",", "Err(_) => \"busy\","] {
+        assert!(!compares_any_code(ok, &code_set), "fast scanner false positive: {ok}");
+    }
     let mut found = Vec::new();
     let mut read = 0;
     for krate in ["recto-agent", "recto-app", "recto-control", "recto-cli", "recto-ffi"] {
@@ -313,14 +358,15 @@ fn nothing_decides_by_a_codes_string_or_a_messages_words() {
                 {
                     continue;
                 }
-                let by_message = [".message ==", ".message !=", "== error.message"].iter().any(|pattern| line.contains(pattern));
+                let by_message = line.contains(".message") && [".message ==", ".message !=", "== error.message"].iter().any(|pattern| line.contains(pattern));
                 // A piece of a message or of a code's word: `.message.ends_with(`, `.code.as_str().starts_with(` and the like, whatever is looked for.
-                let by_piece = [".message", ".code.as_str()", ".code.to_string()"].iter().any(|of| {
-                    [".contains(", ".starts_with(", ".ends_with(", ".strip_prefix(", ".strip_suffix(", ".find("]
-                        .iter()
-                        .any(|piece| line.contains(&format!("{of}{piece}")))
-                });
-                if by_message || by_piece || words.iter().any(|word| compares(line, word)) {
+                let by_piece = (line.contains(".message") || line.contains(".code."))
+                    && [".message", ".code.as_str()", ".code.to_string()"].iter().any(|of| {
+                        [".contains(", ".starts_with(", ".ends_with(", ".strip_prefix(", ".strip_suffix(", ".find("]
+                            .iter()
+                            .any(|piece| line.contains(&format!("{of}{piece}")))
+                    });
+                if by_message || by_piece || compares_any_code(line, &code_set) {
                     found.push(format!("{shown}:{line_number}: {}", line.trim()));
                 }
             }

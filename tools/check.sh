@@ -520,9 +520,9 @@ gate() {
   step() { if [ -n "${GATE_KEEP_GOING:-}" ]; then "$@" || echo "check: (warm gate) failed, going on: ${*:1:3}"; else "$@"; fi; }
   step cargo clippy --workspace --all-targets --locked -- -D warnings
   # The headings helper is a workspace of its own, kept apart so distillPDF's lopdf features never reach the app. Its own lints, then its tests below.
-  step cargo clippy --manifest-path crates/recto-headings/Cargo.toml --target-dir "${CARGO_TARGET_DIR:-target}" --all-targets --locked -- -D warnings
+  [ "${scope_headings:-1}" = 0 ] || step cargo clippy --manifest-path crates/recto-headings/Cargo.toml --target-dir "${CARGO_TARGET_DIR:-target}" --all-targets --locked -- -D warnings
   # The DocLang compiler helper is also a workspace of its own, keeping Typst + MiTeX out of the app binary.
-  step cargo clippy --manifest-path crates/recto-doclang/Cargo.toml --target-dir "${CARGO_TARGET_DIR:-target}" --all-targets --locked -- -D warnings
+  [ "${scope_doclang:-1}" = 0 ] || step cargo clippy --manifest-path crates/recto-doclang/Cargo.toml --target-dir "${CARGO_TARGET_DIR:-target}" --all-targets --locked -- -D warnings
   # Keeps the core buildable for Windows from the first commit. Skipped only if the target isn't installed. A compile error, so it goes before anything runs.
   # Clippy at the level above, so a warning fails it: code only a Windows build compiles is seen nowhere else, and an unused variable in it passed a plain
   # `cargo check` (916efaf). Clippy shares the check's artifacts for dependencies, so nothing more is built than before.
@@ -543,8 +543,10 @@ gate() {
 # its verdict is light's, so a failure here only says so, and each of the three commands runs even if an earlier one failed (GATE_KEEP_GOING).
 if [ "$mode" = --warm-gate ]; then
   doc_crates=""
+  scope_headings=1
+  scope_doclang=1
   GATE_KEEP_GOING=1
-  export doc_crates GATE_KEEP_GOING
+  export doc_crates scope_headings scope_doclang GATE_KEEP_GOING
   export -f gate
   HEAVY_CLASS=quick tools/sysguard/heavy.sh bash -c gate "check.sh --warm-gate" || echo "check: the warm gate failed; the gate's verdict is light's, so this run goes on."
   exit 0
@@ -616,10 +618,14 @@ run() {
     app/render-helper.sh --layout-structure "${CARGO_TARGET_DIR:-target}" "${CARGO_TARGET_DIR:-target}/debug/recto-headings" >/dev/null
     app/render-helper.sh --layout-doclang "${CARGO_TARGET_DIR:-target}" "${CARGO_TARGET_DIR:-target}/debug/recto-doclang" >/dev/null
   fi
-  stage headings-tests
-  [ "$runs_core" = 0 ] || cargo test --locked --manifest-path crates/recto-headings/Cargo.toml --target-dir "${CARGO_TARGET_DIR:-target}"
-  stage doclang-tests
-  [ "$runs_core" = 0 ] || cargo test --locked --manifest-path crates/recto-doclang/Cargo.toml --target-dir "${CARGO_TARGET_DIR:-target}"
+  if [ "$runs_core" = 1 ] && [ "${scope_headings:-1}" = 1 ]; then
+    stage headings-tests
+    cargo test --locked --manifest-path crates/recto-headings/Cargo.toml --target-dir "${CARGO_TARGET_DIR:-target}"
+  fi
+  if [ "$runs_core" = 1 ] && [ "${scope_doclang:-1}" = 1 ]; then
+    stage doclang-tests
+    cargo test --locked --manifest-path crates/recto-doclang/Cargo.toml --target-dir "${CARGO_TARGET_DIR:-target}"
+  fi
   # The app's own tests run below, against an app built from this tree. An older one lying around says nothing.
   if [ -n "$tests_first" ]; then
     stage changed-tests
@@ -763,7 +769,7 @@ for c in $DOC_LINK_CRATES; do
   if [ "${scope_all:-0}" = 1 ] || has_line "$(printf '%s\n' ${scope_changed:-})" "$c"; then doc_crates="$doc_crates${doc_crates:+ }$c"; fi
 done
 [ -n "${scope_key:-}" ] || doc_crates=""
-export doc_crates
+export doc_crates scope_headings scope_doclang
 export -f gate
 gate_status=0
 if [ "$runs_light" = 1 ]; then

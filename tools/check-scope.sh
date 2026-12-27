@@ -148,7 +148,7 @@ tool_tests_for() {
 # it selected and why, and what it skipped).
 select_scope() {
   local mode=$1 base files file c all_crates affected="" reasons="" skipped=""
-  scope_tools=0 scope_tools_which="" scope_tools_why="" scope_all=0 scope_changed="" scope_affected="" scope_window=0 scope_lifecycle=0 scope_app=0 scope_key="" scope_report=""
+  scope_tools=0 scope_tools_which="" scope_tools_why="" scope_all=0 scope_changed="" scope_affected="" scope_window=0 scope_lifecycle=0 scope_app=0 scope_headings=0 scope_doclang=0 scope_key="" scope_report=""
   all_crates=$(for folder in crates/*/; do echo "${folder}x"; done | crates_in)
   base=${CHECK_BASE:-}
   if [ -z "$base" ] && [ -n "${CI:-}" ]; then
@@ -177,8 +177,8 @@ select_scope() {
       scope_tools_which="$scope_tools_which $tool_tests"
     fi
     case "$file" in
-      crates/recto-headings/*) headings=1 ;;
-      crates/recto-doclang/*) headings=1 ;;
+      crates/recto-headings/*) headings=1; scope_headings=1 ;;
+      crates/recto-doclang/*) headings=1; scope_doclang=1 ;;
       crates/*/*)
         c=${file#crates/}
         c=${c%%/*}
@@ -204,7 +204,7 @@ select_scope() {
   fi
   scope_affected=$(printf '%s\n' $affected | sort -u | tr '\n' ' ' | sed 's/ $//')
   if [ "$scope_all" = 1 ]; then
-    scope_window=1 scope_lifecycle=1 scope_key=all
+    scope_window=1 scope_lifecycle=1 scope_headings=1 scope_doclang=1 scope_key=all
     scope_report="check: everything runs: $reasons."
     return 0
   fi
@@ -212,7 +212,7 @@ select_scope() {
     printf '%s\n' $scope_affected | grep -Fxq "$c" && scope_window=1
   done
   [ "$scope_app" = 0 ] || scope_window=1
-  scope_key="sel:$(printf '%s|%s|%s|%s' "$scope_affected" "$scope_window" "$scope_lifecycle" "$scope_app" | shasum | cut -c1-12)"
+  scope_key="sel:$(printf '%s|%s|%s|%s|%s|%s' "$scope_affected" "$scope_window" "$scope_lifecycle" "$scope_app" "$scope_headings" "$scope_doclang" | shasum | cut -c1-12)"
   [ "$scope_window" = 1 ] || skipped="$skipped window tier (drawing, AppKit, the bridge);"
   [ "$scope_lifecycle" = 1 ] || skipped="$skipped lifecycle tier (updates, Launch Services, long sessions);"
   {

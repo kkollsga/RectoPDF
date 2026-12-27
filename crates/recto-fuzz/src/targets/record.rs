@@ -175,13 +175,13 @@ fn use_a_store(record_bytes: &[u8], journal_bytes: &[u8], log_bytes: &[u8]) {
     let name = record::journal_file_name(None, Path::new("/fuzz/p12.pdf"), None);
     let _ = local::ensure_private_dir(&session_dir);
     let _ = local::ensure_private_dir(&session_dir.join("journals"));
-    let _ = local::write_private_file(&session_dir.join("record.a.json"), record_bytes);
-    let _ = local::write_private_file(&session_dir.join("places.log"), log_bytes);
-    let _ = local::write_private_file(&session_dir.join("journals").join(&name), journal_bytes);
+    let _ = local::write_private_file_unsynced(&session_dir.join("record.a.json"), record_bytes);
+    let _ = local::write_private_file_unsynced(&session_dir.join("places.log"), log_bytes);
+    let _ = local::write_private_file_unsynced(&session_dir.join("journals").join(&name), journal_bytes);
     // And again under another name: two journals with the same tab's id and path, a linked pair as a follow's crash leaves them (slice 2's
     // `record_store::followed`), so whichever way the input lands, the pair is judged and nothing comes back twice.
     let again = record::journal_file_name(None, Path::new("/fuzz/p12.pdf"), Some(2));
-    let _ = local::write_private_file(&session_dir.join("journals").join(&again), journal_bytes);
+    let _ = local::write_private_file_unsynced(&session_dir.join("journals").join(&again), journal_bytes);
     for _ in 0..2 {
         let store = RecordStore::open(&paths, Flavor::App);
         let loaded = store.load();
@@ -211,8 +211,8 @@ fn use_a_store(record_bytes: &[u8], journal_bytes: &[u8], log_bytes: &[u8]) {
         }
     }
     // `recto log`, on activity logs that are whatever's on disk: as many entries as asked for, and every word of ours cleaned to one line.
-    let _ = local::write_private_file(&paths.log, log_bytes);
-    let _ = local::write_private_file(&paths.other_log, record_bytes);
+    let _ = local::write_private_file_unsynced(&paths.log, log_bytes);
+    let _ = local::write_private_file_unsynced(&paths.other_log, record_bytes);
     for last in [None, Some(1), Some(u32::MAX)] {
         let recent = recto_control::log::recent(&paths, last);
         let entries = recent["entries"].as_array().expect("entries are a list");
@@ -360,9 +360,9 @@ fn use_a_linked_pair(data: &[u8]) {
     ];
     // Written as a launch finds them, with no store's write (and its flushes) to pay for each input.
     let main = pair_record(&file, first, &pair[0].0, byte(9) & 1 == 1);
-    let _ = local::write_private_file(&root.join("session").join("record.a.json"), &record::encode_record(&main, 1));
+    let _ = local::write_private_file_unsynced(&root.join("session").join("record.a.json"), &record::encode_record(&main, 1));
     for (name, shape) in &pair {
-        let _ = local::write_private_file(&journals.join(name), &shape.bytes());
+        let _ = local::write_private_file_unsynced(&journals.join(name), &shape.bytes());
     }
     if let Loaded::Restored(restored) = RecordStore::open(&paths, Flavor::App).load() {
         linked_pair_holds(*restored, &pair, &journals, now);
@@ -486,9 +486,9 @@ fn use_a_went_back_pair(data: &[u8]) {
     };
     let mut main = pair_record(&file, stamp, &older, false);
     main.tabs[0].notice = (byte(19) & 2 != 0).then_some(record::FileNotice::EditsUnreadable);
-    let _ = local::write_private_file(&root.join("session").join("record.a.json"), &record::encode_record(&main, 1));
-    let _ = local::write_private_file(&journals.join(&n_name), &n_bytes);
-    let _ = local::write_private_file(&journals.join(&older), &o);
+    let _ = local::write_private_file_unsynced(&root.join("session").join("record.a.json"), &record::encode_record(&main, 1));
+    let _ = local::write_private_file_unsynced(&journals.join(&n_name), &n_bytes);
+    let _ = local::write_private_file_unsynced(&journals.join(&older), &o);
     if byte(19) & 1 == 1 {
         let _ = std::fs::write(&file, b"another program's version, longer than the first");
     }

@@ -289,4 +289,144 @@ mod tests {
         // Source `.dclg` file bytes were never modified by any operation.
         assert_eq!(std::fs::read_to_string(&dclg_path).unwrap(), updated);
     }
+
+    fn crc32(bytes: &[u8]) -> u32 {
+        let mut crc = 0xffff_ffffu32;
+        for &b in bytes {
+            crc ^= u32::from(b);
+            for _ in 0..8 {
+                crc = (crc >> 1) ^ (0xedb8_8320u32 & 0u32.wrapping_sub(crc & 1));
+            }
+        }
+        !crc
+    }
+
+    /// Minimal uncompressed (Stored) ZIP builder for `.dclx` archive tests without adding a dev-dependency.
+    fn stored_zip(entries: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut central = Vec::new();
+        for &(name, data) in entries {
+            let offset = out.len() as u32;
+            let crc = crc32(data);
+            let len = data.len() as u32;
+            let name_bytes = name.as_bytes();
+            let nlen = name_bytes.len() as u16;
+            out.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
+            out.extend_from_slice(&20u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes()); // Stored
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&crc.to_le_bytes());
+            out.extend_from_slice(&len.to_le_bytes());
+            out.extend_from_slice(&len.to_le_bytes());
+            out.extend_from_slice(&nlen.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(name_bytes);
+            out.extend_from_slice(data);
+
+            central.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
+            central.extend_from_slice(&20u16.to_le_bytes());
+            central.extend_from_slice(&20u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&crc.to_le_bytes());
+            central.extend_from_slice(&len.to_le_bytes());
+            central.extend_from_slice(&len.to_le_bytes());
+            central.extend_from_slice(&nlen.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u32.to_le_bytes());
+            central.extend_from_slice(&offset.to_le_bytes());
+            central.extend_from_slice(name_bytes);
+        }
+        let cd_offset = out.len() as u32;
+        let cd_size = central.len() as u32;
+        let count = entries.len() as u16;
+        out.extend_from_slice(&central);
+        out.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&count.to_le_bytes());
+        out.extend_from_slice(&count.to_le_bytes());
+        out.extend_from_slice(&cd_size.to_le_bytes());
+        out.extend_from_slice(&cd_offset.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out
+    }
+
+    /// Failure: a `.dclx` ZIP package with an embedded figure fails to open, misses TOC or `search` hits,
+    /// fails `export pdf`, or lets `export pdf` write to a non-`.pdf` extension.
+    #[test]
+    fn doclang_dclx_archive_search_and_extension_refusal() {
+        if recto_render_service::doclang::find_helper().is_none() {
+            assert!(
+                std::env::var_os("CI").is_none() && std::env::var_os("RECTO_REQUIRE_APP").is_none(),
+                "walled RectoDocLang.app must be laid out in target/Helpers/"
+            );
+            return;
+        }
+        let dir = recto_testpdf::TempDir::new("recto-doclang-dclx-");
+        let _cache_guard = CacheDirGuard(recto_render_service::doclang::swap_cache_dir(Some(dir.path().join("doclang.noindex"))));
+
+        // Valid 1x1 red PNG for the archive's embedded figure.
+        let png_1x1: &[u8] = &[
+            0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+            0x08, 0x02, 0x00, 0x00, 0x00, 0x90, 0x77, 0x53, 0xDE, 0x00, 0x00, 0x00, 0x0C, 0x49, 0x44, 0x41, 0x54, 0x08, 0xD7, 0x63, 0xF8, 0xCF, 0xC0, 0x00,
+            0x00, 0x03, 0x01, 0x01, 0x00, 0x18, 0xDD, 0x8D, 0xB0, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+        ];
+        let xml = br#"<doclang version="0.11">
+  <heading level="1">Archive Findings</heading>
+  <text>Unique needle xylophone42 inside a bundled dclx document.</text>
+  <picture src="assets/fig.png"><caption>Sample Figure</caption></picture>
+</doclang>"#;
+        let dclx_path = dir.path().join("bundle.dclx");
+        std::fs::write(&dclx_path, stored_zip(&[("document.xml", xml), ("assets/fig.png", png_1x1)])).unwrap();
+
+        let session = Mutex::new(Session::new(crate::loader::DrawableLoader));
+        let open_cmd = Command::from(crate::commands::tabs::Open {
+            path: dclx_path.clone(),
+            page: None,
+        });
+        let opened = execute(&session, Actor::Person, &open_cmd, &mut Vec::new()).expect("open .dclx");
+        assert_eq!(opened["pages"], 1);
+
+        // Search finds the unique phrase inside the compiled `.dclx`.
+        let search_cmd = Command::from(crate::commands::text::Search {
+            tab: TabRef::default(),
+            query: "xylophone42".into(),
+            pages: None,
+            limit: None,
+            scan: true,
+            regex: false,
+            rank: false,
+            context: None,
+        });
+        let found = execute(&session, Actor::Agent(Level::ReadOnly), &search_cmd, &mut Vec::new()).expect("search .dclx");
+        let hits = found["hits"].as_array().expect("hits array");
+        assert!(!hits.is_empty(), "search must find phrase in .dclx: {found}");
+
+        // Reject non-.pdf output extension.
+        let bad_ext = Command::from(ExportPdf {
+            tab: TabRef::default(),
+            out: dir.path().join("wrong.txt"),
+        });
+        let err = execute(&session, Actor::Person, &bad_ext, &mut Vec::new()).unwrap_err();
+        assert_eq!(err.code, Code::BAD_OUTPUT);
+
+        // Export to PDF succeeds and carries the outline.
+        let out_pdf = dir.path().join("bundle-out.pdf");
+        let export_cmd = Command::from(ExportPdf {
+            tab: TabRef::default(),
+            out: out_pdf.clone(),
+        });
+        let exported = execute(&session, Actor::Person, &export_cmd, &mut Vec::new()).expect("export .dclx pdf");
+        assert_eq!(exported["pages"], 1);
+        let facts = recto_core::inspect(&out_pdf).expect("valid exported pdf");
+        assert_eq!(facts.toc.title(&facts.toc.entries()[0]), "Archive Findings");
+    }
 }

@@ -63,7 +63,7 @@ fn local_files(data: &[u8]) {
         return;
     }
     let file = folder.join("file.json");
-    if recto_platform::local::write_private_file(&file, data).is_ok() {
+    if recto_platform::local::write_private_file_unsynced(&file, data).is_ok() {
         if let Some(plan) = Plan::read(&file) {
             assert!(plan.open.len() <= MAX_OPEN && plan.open.iter().all(|path| path.is_absolute()));
             assert!(parse_version(&plan.from).is_some() && parse_version(&plan.to).is_some());

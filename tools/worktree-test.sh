@@ -20,14 +20,19 @@ echo 'fn main() {}' > crates/a/lib.rs
 git add . && git commit -q -m one
 git worktree add -q --no-track -b behind "$work/behind" main
 # The main checkout builds after that worktree was checked out: its build files are newer than the worktree's sources.
-mkdir -p target/debug/deps
+mkdir -p target/debug/deps/stale.dSYM
 sleep 1
 echo built > target/debug/built
 echo dep > target/debug/deps/a.rlib
+echo sym > target/debug/deps/stale.dSYM/dwarf
 "$tool" seed "$work/behind" >/dev/null 2>&1
 if [ ! -f "$work/behind/target/debug/built" ]; then
   echo "worktree-test: skipped, the seed didn't clone here (not one APFS volume)"
   exit 0
+fi
+if [ -e "$work/behind/target/debug/deps/stale.dSYM" ]; then
+  echo "worktree-test: FAIL: seed cloned .dSYM bundles from deps, which are rebuilt anyway"
+  exit 1
 fi
 seeded=$(stat -f %m "$work/behind/target/debug/built")
 source=$(stat -f %m "$work/behind/crates/a/lib.rs")

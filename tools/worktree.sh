@@ -26,11 +26,23 @@ clone_dir() {
   local src=$1 dst=$2
   shift 2
   mkdir -p "$dst"
-  # -p keeps the times: the seed must look older than the worktree's sources (above). One at a time, so a file that can't be cloned costs
-  # only itself: it's said, and the build makes it again.
-  find "$src" -mindepth 1 -maxdepth 1 "$@" -print0 | while IFS= read -r -d '' entry; do
-    cp -c -p -R "$entry" "$dst/" || echo "worktree: couldn't clone $entry, so it's left for the build." >&2
-  done
+  # -p keeps the times: the seed must look older than the worktree's sources (above). Clones in batches of 200 to avoid spawning thousands of `cp`
+  # processes; if a batch fails (e.g. an in-flight or unreadable file), falls back to one-at-a-time for that batch so only the failing file is skipped.
+  local batch=() entry
+  flush_batch() {
+    [ "${#batch[@]}" -gt 0 ] || return 0
+    if ! cp -c -p -R "${batch[@]}" "$dst/" 2>/dev/null; then
+      for entry in "${batch[@]}"; do
+        cp -c -p -R "$entry" "$dst/" || echo "worktree: couldn't clone $entry, so it's left for the build." >&2
+      done
+    fi
+    batch=()
+  }
+  while IFS= read -r -d '' entry; do
+    batch+=("$entry")
+    if [ "${#batch[@]}" -ge 200 ]; then flush_batch; fi
+  done < <(find "$src" -mindepth 1 -maxdepth 1 "$@" -print0)
+  flush_batch
 }
 
 seed() {
@@ -66,8 +78,8 @@ seed() {
     case "$rel" in tmp/* | dev*/*) continue ;; esac
     # Top level: binaries, rlibs and their dep files, but not the incremental caches.
     clone_dir "$profile" "$to/$rel" ! -name incremental ! -name deps ! -name examples ! -name '.cargo-*lock'
-    # The workspace's object files, kept for line numbers in backtraces, are almost all the files and are rebuilt here anyway.
-    [ -d "$profile/deps" ] && clone_dir "$profile/deps" "$to/$rel/deps" ! -name '*.o'
+    # The workspace's object files and .dSYM bundles, kept for line numbers in backtraces, are rebuilt here anyway (dependencies have debug = false).
+    [ -d "$profile/deps" ] && clone_dir "$profile/deps" "$to/$rel/deps" ! -name '*.o' ! -name '*.dSYM'
   done
   if [ -f "$from/CACHEDIR.TAG" ]; then cp -c -p "$from/CACHEDIR.TAG" "$to/" || true; fi
   echo "worktree: seeded $to from $from in $(($(date +%s) - started)) s ($(find "$to" -type f | wc -l | tr -d ' ') files, cloned, so no disk until written)."

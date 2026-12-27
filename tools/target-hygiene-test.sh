@@ -45,4 +45,26 @@ out=$(H)
 check "nothing is swept while a build runs in the folder" "30" "$(count debug '*.o')"
 has "and it says so" "a build is running" "$out"
 
+# Failure: stale .dSYM bundles, librecto_ffi-*.a archives, and dead hashed test executables pile up across rebuilds and are never pruned.
+fresh
+mkdir -p "$X/target/debug/deps/old-0123456789abcdef.dSYM" "$X/target/debug/deps/new-0123456789abcdef.dSYM"
+: > "$X/target/debug/deps/librecto_ffi-0123456789abcdef.a"
+: > "$X/target/debug/deps/librecto_ffi-fedcba9876543210.a"
+: > "$X/target/debug/deps/oldbin-0123456789abcdef"
+: > "$X/target/debug/deps/newbin-fedcba9876543210"
+: > "$X/target/debug/deps/linked-0123456789abcdef"
+ln "$X/target/debug/deps/linked-0123456789abcdef" "$X/target/debug/linked"
+: > "$X/target/debug/deps/libold.rlib"
+touch -t 202501010000 "$X/target/debug/deps/old-0123456789abcdef.dSYM" \
+  "$X/target/debug/deps/librecto_ffi-0123456789abcdef.a" \
+  "$X/target/debug/deps/oldbin-0123456789abcdef" \
+  "$X/target/debug/deps/linked-0123456789abcdef" \
+  "$X/target/debug/deps/libold.rlib"
+out=$(H)
+check "stale .dSYM bundle is pruned, fresh stays" "0 1" "$(count debug 'old-*.dSYM') $(count debug 'new-*.dSYM')"
+check "stale librecto_ffi-*.a is pruned, fresh stays" "0 1" "$(count debug 'librecto_ffi-0123*.a') $(count debug 'librecto_ffi-fedc*.a')"
+check "stale unlinked hashed bin is pruned, fresh and hard-linked stay" "0 1 1" "$(count debug 'oldbin-*') $(count debug 'newbin-*') $(count debug 'linked-*')"
+check "old .rlib dependency cache is never touched" "1" "$(count debug 'libold.rlib')"
+has "pruning says how many stale artifacts went" "pruned 3 stale artifacts" "$out"
+
 [ "$fails" = 0 ] || { echo "$fails failed"; exit 1; }
