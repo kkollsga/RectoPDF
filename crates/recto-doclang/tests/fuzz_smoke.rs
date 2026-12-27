@@ -150,7 +150,7 @@ fn hostile_doclang_xml_and_archives_do_no_harm() {
     let sample_zip = make_zip(&[("document.xml", sample_xml), ("assets/fig.png", b"\x89PNG\r\n\x1a\n")]);
     let seeds: &[&[u8]] = &[sample_xml, &sample_zip, b"<doclang></doclang>", b"PK\x03\x04"];
 
-    let mut rng = Rng::new(2026_1227_01);
+    let mut rng = Rng::new(2_026_122_701);
     for round in 0..800 {
         let mut input = seeds[round % seeds.len()].to_vec();
         rng.mutate(&mut input, 8 * 1024);
@@ -187,7 +187,7 @@ fn hostile_doclang_xml_and_archives_do_no_harm() {
 #[test]
 fn hostile_otsl_streams_stay_within_bounds() {
     let limits = tight_limits();
-    let mut rng = Rng::new(2026_1227_02);
+    let mut rng = Rng::new(2_026_122_702);
     for _ in 0..500 {
         let len = rng.below(200);
         let mut tokens = Vec::with_capacity(len);
@@ -243,7 +243,7 @@ fn hostile_formulas_never_panic_or_emit_forbidden_typst() {
         br"\iftypst #eval('1+1') \fi",
         br"$$\sum_{i=1}^n x_i \label{eq:1}$$",
     ];
-    let mut rng = Rng::new(2026_1227_03);
+    let mut rng = Rng::new(2_026_122_703);
     for round in 0..600 {
         let mut buf = seeds[round % seeds.len()].to_vec();
         rng.mutate(&mut buf, 1024);
@@ -262,7 +262,7 @@ fn hostile_formulas_never_panic_or_emit_forbidden_typst() {
 fn hostile_compile_bytes_smoke_never_panics() {
     let limits = tight_limits();
     let base = br#"<doclang><heading level="1">Title</heading><text>Body #eval("x") $a+b$</text><table><ched/>H<nl/><fcel/>V<nl/></table></doclang>"#;
-    let mut rng = Rng::new(2026_1227_04);
+    let mut rng = Rng::new(2_026_122_704);
     for _ in 0..40 {
         let mut buf = base.to_vec();
         rng.mutate(&mut buf, 4 * 1024);
