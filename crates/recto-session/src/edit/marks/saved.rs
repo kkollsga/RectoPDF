@@ -16,7 +16,8 @@
 //! are taken as written and their steps go, a turned page's go, and every step about a file's highlight goes, all counted.
 
 use super::{FileKey, FileMark, Hide, Mark, MarkRect, MarkStep, Unhide};
-use crate::edit::{Author, PageEdits, PageSlot, Step};
+use crate::edit::instances::{self, PageInstanceId};
+use crate::edit::{Author, EditError, PageEdits, PageSlot, Step};
 use std::collections::{HashMap, HashSet};
 
 /// **What a save is asked to do with highlights,** taken with its snapshot: each highlight made as an edit on each position its page has, as the
@@ -31,16 +32,21 @@ pub struct SaveMarks {
 }
 
 impl SaveMarks {
-    /// What a list asks of a save now.
-    pub fn of(edits: &PageEdits) -> Self {
+    /// What a list asks of a save now, refusing if legacy placement expansion or hidden-highlight expansion
+    /// would exceed the save caps (never silently truncating highlights or allocating unbounded removals).
+    pub fn try_of(edits: &PageEdits) -> Result<Self, EditError> {
         let mut out = Self::default();
-        for (position, mark) in edits.marks.on_positions(&edits.slots) {
+        let placed = edits
+            .marks
+            .on_positions_checked(&edits.slots, instances::slot_ids(edits))
+            .map_err(|_| EditError::TooManyHighlights)?;
+        for (position, mark) in placed {
             out.highlights
                 .push((position, mark.rects.iter().map(|rect| [rect.x, rect.y, rect.width, rect.height]).collect()));
             out.ids.push(mark.id);
         }
         if edits.marks.hidden.is_empty() {
-            return out;
+            return Ok(out);
         }
         let pages: HashSet<u32> = edits.marks.hidden.iter().map(|key| key.page).collect();
         let mut positions: HashMap<u32, Vec<u32>> = HashMap::new();
@@ -49,6 +55,16 @@ impl SaveMarks {
                 positions.entry(slot.page).or_default().push(u32::try_from(position).unwrap_or(u32::MAX));
             }
         }
+        let total_gone: usize = edits
+            .marks
+            .hidden
+            .iter()
+            .map(|key| positions.get(&key.page).map_or(0, Vec::len))
+            .fold(0usize, usize::saturating_add);
+        if total_gone > recto_core::save::MAX_GONE {
+            return Err(EditError::TooManyHighlights);
+        }
+        out.gone.reserve(total_gone);
         for key in &edits.marks.hidden {
             for position in positions.get(&key.page).into_iter().flatten() {
                 out.gone.push(recto_core::save::GoneHighlight {
@@ -58,7 +74,13 @@ impl SaveMarks {
                 });
             }
         }
-        out
+        Ok(out)
+    }
+
+    /// Test convenience wrapper around [`Self::try_of`].
+    #[cfg(test)]
+    pub fn of(edits: &PageEdits) -> Self {
+        Self::try_of(edits).expect("test save marks within caps")
     }
 }
 
@@ -114,6 +136,8 @@ enum Place {
 /// What [`saved`] works from: where each page went, and what the save said.
 struct Rebase<'a> {
     first: HashMap<(u16, u32), u32>,
+    by_instance: HashMap<PageInstanceId, u32>,
+    slot_instances: Option<&'a [PageInstanceId]>,
     slots: &'a [PageSlot],
     own: Own<'a>,
     written: Option<&'a SavedMarks>,
@@ -127,9 +151,16 @@ struct Rebase<'a> {
 }
 
 impl Rebase<'_> {
-    fn place(&self, source: u16, page: u32) -> Place {
-        if let Some(position) = self.first.get(&(source, page)) {
-            return Place::Saved(*position);
+    fn saved_position(&self, source: u16, page: u32, instance: Option<PageInstanceId>) -> Option<u32> {
+        match instance {
+            Some(inst) => self.by_instance.get(&inst).copied(),
+            None => self.first.get(&(source, page)).copied(),
+        }
+    }
+
+    fn place(&self, source: u16, page: u32, instance: Option<PageInstanceId>) -> Place {
+        if let Some(position) = self.saved_position(source, page, instance) {
+            return Place::Saved(position);
         }
         match (source, self.own) {
             (0, Some((kept, None))) => Place::Kept(kept, page),
@@ -155,7 +186,7 @@ impl Rebase<'_> {
 
     /// A highlight made as an edit, on its page after the save; `None` if it can't be.
     fn moved(&self, mark: &Mark) -> Option<Mark> {
-        match self.place(mark.source, mark.page) {
+        match self.place(mark.source, mark.page, mark.instance) {
             Place::Saved(position) => Some(Mark {
                 source: 0,
                 page: position,
@@ -172,7 +203,10 @@ impl Rebase<'_> {
         match self.written {
             Some(written) => written.placed.contains_key(&id),
             // No report: one on a page the save had is taken as written.
-            None => self.before.get(&id).is_some_and(|mark| self.first.contains_key(&(mark.source, mark.page))),
+            None => self
+                .before
+                .get(&id)
+                .is_some_and(|mark| self.saved_position(mark.source, mark.page, mark.instance).is_some()),
         }
     }
 
@@ -196,13 +230,18 @@ impl Rebase<'_> {
             .collect()
     }
 
-    fn fresh_id(&mut self, key: FileKey) -> u32 {
-        let next = &mut self.next_id;
-        *self.fresh.entry((key.page, key.index)).or_insert_with(|| {
-            let id = *next;
-            *next = next.saturating_add(1);
-            id
-        })
+    fn fresh_id(&mut self, key: FileKey) -> Option<u32> {
+        if let Some(id) = self.fresh.get(&(key.page, key.index)) {
+            return Some(*id);
+        }
+        // Keep `next_id < u32::MAX` (matching `MarkRecord::fits` and `validate_edits`).
+        if self.next_id >= u32::MAX - 1 {
+            return None;
+        }
+        let id = self.next_id;
+        self.next_id += 1;
+        self.fresh.insert((key.page, key.index), id);
+        Some(id)
     }
 
     /// A file's highlight as the new file has it: still there at its new place, or taken out by this save, when it's a highlight made as an edit
@@ -212,10 +251,12 @@ impl Rebase<'_> {
         let removed = self.written?.removed.get(&position).map_or(&[][..], Vec::as_slice);
         let rects = self.lines_at(position, &file.rects)?;
         if self.taken_out.contains(&(file.key.page, file.key.index)) {
+            let instance = self.slot_instances.and_then(|ids| ids.get(position as usize).copied());
             return Some(Err(Mark {
-                id: self.fresh_id(file.key),
+                id: self.fresh_id(file.key)?,
                 source: 0,
                 page: position,
+                instance,
                 rects,
                 by: Author::Owner,
             }));
@@ -315,9 +356,13 @@ pub(in crate::edit) fn saved(edits: &mut PageEdits, own: Own<'_>, written: Optio
         .filter(|key| first.contains_key(&(0, key.page)))
         .map(|key| (key.page, key.index))
         .collect();
+    let by_instance = instances::by_position(edits);
+    let slot_instances = edits.instances.as_deref().map(instances::Instances::slice);
     let list = std::mem::take(&mut edits.marks.list);
     let mut rebase = Rebase {
         first,
+        by_instance,
+        slot_instances,
         slots: &edits.slots,
         own,
         written,
@@ -394,12 +439,20 @@ pub fn drops_owner_steps(edits: &PageEdits) -> bool {
     pages.len() != there.len()
 }
 
-/// Works out whether a highlight in the list is on a page the document has: one look along the pages, only when there are any.
+/// Works out whether a highlight in the list is on a page the document has: indexes the smaller mark set and short-circuits on the first matching slot,
+/// avoiding allocating a full-document slot set on every edit.
 pub(in crate::edit) fn settle(edits: &mut PageEdits) {
     let marks = &edits.marks;
     let shown = !marks.list.is_empty() && {
-        let pages: HashSet<(u16, u32)> = marks.list.iter().map(|mark| (mark.source, mark.page)).collect();
-        edits.slots.iter().any(|slot| pages.contains(&(slot.source, slot.page)))
+        let mark_instances: HashSet<PageInstanceId> = marks.list.iter().filter_map(|mark| mark.instance).collect();
+        let legacy_pages: HashSet<(u16, u32)> = marks
+            .list
+            .iter()
+            .filter(|mark| mark.instance.is_none())
+            .map(|mark| (mark.source, mark.page))
+            .collect();
+        let any_instance = !mark_instances.is_empty() && instances::slot_ids(edits).is_some_and(|ids| ids.iter().any(|id| mark_instances.contains(id)));
+        any_instance || (!legacy_pages.is_empty() && edits.slots.iter().any(|slot| legacy_pages.contains(&(slot.source, slot.page))))
     };
     edits.marks.shown = shown;
     if !edits.marks.list.is_empty() {
@@ -427,6 +480,7 @@ mod tests {
         let pages = vec![MarkPage {
             source: 0,
             page,
+            instance: None,
             rects: vec![rect()],
         }];
         edits.mark(MarkChange::Add { pages }).unwrap();

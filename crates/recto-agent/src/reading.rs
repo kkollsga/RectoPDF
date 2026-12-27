@@ -20,10 +20,11 @@ pub(crate) struct TabFile {
     pages: u32,
     edited: bool,
     renderer_only: bool,
-    /// For each of the file's pages, its place now (`u32::MAX` when unsaved edits removed it). Only for a tab with an edit list. Each file page has at
-    /// most one place: the list's slots of the file itself are made only by the file's own pages and what undo puts back of them, and
-    /// `JournalOp::Insert` refuses source 0, so no edit makes a second slot of a file page (review 2, S3).
+    /// For each of the file's pages, its first place now (`u32::MAX` when unsaved edits removed it). Only for a tab with an edit list.
     positions: Option<Vec<u32>>,
+    /// For each tab slot position, the file's page there (`u32::MAX` when that slot is from an added or synthetic page). Only for a tab with an
+    /// edit list. Handles a file page appearing in multiple slots cleanly (Edit Mode M0).
+    slot_file_pages: Option<Vec<u32>>,
     /// The pages whose entries' places mean something in the view the reader has.
     placed: recto_session::Placed,
     /// The file isn't the one those edits' page numbers came from.
@@ -68,12 +69,12 @@ impl TabFile {
         place_in(self.positions.as_deref(), file_page)
     }
 
-    /// The file's page (from 0) that stands at `position` in the tab now (from 0), the inverse of [`Self::place_of`]: `None` when no page of the file does,
+    /// The file's page (from 0) that stands at `position` in the tab now (from 0): `None` when no page of the file does,
     /// as at a page added from another PDF, and for a position past the tab's end, with an edit list or without.
     pub(crate) fn file_page_at(&self, position: u32) -> Option<u32> {
-        match &self.positions {
+        match &self.slot_file_pages {
             None => (position < self.pages).then_some(position),
-            Some(positions) => positions.iter().position(|place| *place == position).map(|file_page| file_page as u32),
+            Some(slots) => slots.get(position as usize).copied().filter(|page| *page != u32::MAX),
         }
     }
 
@@ -103,8 +104,8 @@ fn place_in(positions: Option<&[u32]>, file_page: u32) -> Option<u32> {
     }
 }
 
-/// For each page of the saved file, its place now in tab `id` (`u32::MAX` when unsaved edits removed it): `None` for a tab with no edit list, where the
-/// numbers are the same. Sized by the record's page count; reads nothing but the session's own state.
+/// For each page of the saved file, its first place now in tab `id` (`u32::MAX` when unsaved edits removed it): `None` for a tab with no edit list,
+/// where the numbers are the same. Sized by the record's page count; reads nothing but the session's own state.
 pub(crate) fn positions_of<L: DocLoader>(s: &Session<L>, id: TabId) -> Option<Vec<u32>> {
     let record = s.tabs().tab(id)?;
     s.lists().get(id).map(|edits| {
@@ -112,22 +113,20 @@ pub(crate) fn positions_of<L: DocLoader>(s: &Session<L>, id: TabId) -> Option<Ve
         for (position, slot) in edits.slots().iter().enumerate() {
             if slot.source == 0
                 && let Some(place) = positions.get_mut(slot.page as usize)
+                && *place == u32::MAX
             {
                 *place = u32::try_from(position).unwrap_or(u32::MAX);
             }
         }
-        debug_assert!(
-            {
-                let mut placed: Vec<u32> = positions.iter().copied().filter(|place| *place != u32::MAX).collect();
-                let before = placed.len();
-                placed.sort_unstable();
-                placed.dedup();
-                placed.len() == before
-            },
-            "two pages of the file stand at one place"
-        );
         positions
     })
+}
+
+/// For each tab slot position, the file's page there (`u32::MAX` for added/synthetic pages): `None` when no edit list exists.
+fn slot_file_pages_of<L: DocLoader>(s: &Session<L>, id: TabId) -> Option<Vec<u32>> {
+    s.lists()
+        .get(id)
+        .map(|edits| edits.slots().iter().map(|slot| if slot.source == 0 { slot.page } else { u32::MAX }).collect())
 }
 
 pub(crate) fn tab_file<A: SessionAccess>(access: &A, tab: &TabRef) -> Result<TabFile, AgentError> {
@@ -139,6 +138,7 @@ pub(crate) fn tab_file<A: SessionAccess>(access: &A, tab: &TabRef) -> Result<Tab
                 .tab(id)
                 .ok_or_else(|| AgentError::new(Code::NO_SUCH_TAB, "That tab isn't open.", exit::NOT_FOUND))?;
             let positions = positions_of(s, id);
+            let slot_file_pages = slot_file_pages_of(s, id);
             Ok(TabFile {
                 id: id.0,
                 path: s
@@ -150,6 +150,7 @@ pub(crate) fn tab_file<A: SessionAccess>(access: &A, tab: &TabRef) -> Result<Tab
                 edited: s.lists().is_edited(id),
                 renderer_only: record.renderer_only,
                 positions,
+                slot_file_pages,
                 placed: recto_session::placed_of(s, id).ok_or_else(|| AgentError::new(Code::NO_SUCH_TAB, "That tab isn't open.", exit::NOT_FOUND))?,
                 changed: false,
                 check_against: s.notices().own_file_expected(id),
@@ -506,5 +507,42 @@ mod tests {
         let nothing_placed = OutlineShape::of([(0, recto_core::NONE), (1, recto_core::NONE)].into_iter());
         assert_eq!(nothing_placed.sections_at, 0);
         assert_eq!(OutlineShape::of(std::iter::empty()).depth_that_fits(200), 0);
+    }
+
+    /// Failure (Edit Mode M0): `positions_of` / `slot_file_pages_of` / `TabFile::file_page_at` drop
+    /// own-file pages or confuse added pages with own-file pages after moves and inserts.
+    #[test]
+    fn tab_file_maps_moved_and_added_slots_through_real_builders() {
+        let main_pdf = recto_testpdf::TempPdf::new(
+            "main_tab_file.pdf",
+            &recto_testpdf::pages(&[recto_testpdf::Page::new(""), recto_testpdf::Page::new("")]),
+        );
+        let added_pdf = recto_testpdf::TempPdf::new("added_tab_file.pdf", &recto_testpdf::pages(&[recto_testpdf::Page::new("")]));
+        let mut session = Session::new(crate::DrawableLoader);
+        let id = session.open(&main_pdf.0).unwrap();
+        // Move page 0 past page 1 and insert an added PDF at position 1: slots = [(0,1), (1,0), (0,0)].
+        session.edit_pages(id, |edits| edits.move_pages(0, 1, 1)).unwrap();
+        session.insert_pdf(id, 1, &added_pdf.0).unwrap();
+
+        let file = TabFile {
+            id: id.0,
+            path: main_pdf.0.clone(),
+            name: "main_tab_file.pdf".into(),
+            pages: session.pages().count(id),
+            edited: session.lists().is_edited(id),
+            renderer_only: false,
+            positions: positions_of(&session, id),
+            slot_file_pages: slot_file_pages_of(&session, id),
+            placed: recto_session::placed_of(&session, id).unwrap(),
+            changed: false,
+            check_against: None,
+            withheld: false,
+        };
+        assert_eq!(file.place_of(0), Some(2));
+        assert_eq!(file.place_of(1), Some(0));
+        assert_eq!(file.file_page_at(0), Some(1));
+        assert_eq!(file.file_page_at(1), None, "added PDF slot has no own file page");
+        assert_eq!(file.file_page_at(2), Some(0));
+        assert_eq!(file.file_page_at(3), None);
     }
 }

@@ -22,7 +22,7 @@ use names::Kind;
 use recto_core::removal::{ArtifactKey, Format, Found, Lineage, Owner, Refusal, Sides, Store, Survey, TargetMode};
 use recto_platform::folder::{Entry, Folder, Opened};
 use recto_session::edit::identity::sidecar;
-use recto_session::record::{MARKED_JOURNAL_VERSION, journal_header};
+use recto_session::record::{INSTANCED_JOURNAL_VERSION, journal_header};
 use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::io::Read as _;
@@ -375,7 +375,7 @@ impl Run<'_> {
     /// A journal by its first line: the version of its file and its path must both be found, and what a `saving` version adds is added.
     fn journal(&self, bytes: &[u8]) -> Placed {
         let Some(header) = journal_header(bytes) else { return Placed::unknown() };
-        if header.version > MARKED_JOURNAL_VERSION {
+        if header.version > INSTANCED_JOURNAL_VERSION {
             return Placed {
                 sides: None,
                 format: Format::Foreign,

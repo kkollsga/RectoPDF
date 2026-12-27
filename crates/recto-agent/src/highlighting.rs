@@ -96,7 +96,8 @@ fn moved_meanwhile() -> AgentError {
 pub(crate) fn add<A: SessionAccess>(access: &A, actor: Actor, events: &mut Vec<Event>, pick: &Pick) -> Result<Value, AgentError> {
     let (id, before) = access.with(|s| {
         let id = select(s, pick.tab)?;
-        Ok::<_, AgentError>((id, s.lists().list_mark(id)))
+        let mark = s.lists().get(id).map_or(0, recto_session::edit::instances::arrangement_mark);
+        Ok::<_, AgentError>((id, mark))
     })?;
     let pages = picked(access, pick)?;
     if pages.is_empty() {
@@ -123,14 +124,19 @@ pub(crate) fn add<A: SessionAccess>(access: &A, actor: Actor, events: &mut Vec<E
         crate::locating::still_located(access, found)?;
     }
     let result = crate::edit(access, actor, &TabRef::Id(id), events, did, |edits| {
-        if edits.order_mark() != before {
+        if edits.arrangement_mark() != before {
             moved.set(true);
             return Err(EditError::OutOfRange);
         }
         let mut on = Vec::with_capacity(pages.len());
         for (position, rects) in pages {
-            let (source, page) = edits.page_at(position).ok_or(EditError::OutOfRange)?;
-            on.push(MarkPage { source, page, rects });
+            let (source, page, instance) = edits.slot_at(position).ok_or(EditError::OutOfRange)?;
+            on.push(MarkPage {
+                source,
+                page,
+                instance: Some(instance),
+                rects,
+            });
         }
         edits.mark(MarkChange::Add { pages: on })
     });
@@ -162,9 +168,7 @@ fn overlaps(a: MarkRect, b: MarkRect) -> bool {
 fn edits_where<A: SessionAccess>(access: &A, id: TabId, mut wanted: impl FnMut(u32, &[MarkRect]) -> bool) -> Vec<u32> {
     access.with(|s| {
         let Some(list) = s.lists().get(id) else { return Vec::new() };
-        let mut ids: Vec<u32> = list
-            .marks()
-            .on_positions(list.slots())
+        let mut ids: Vec<u32> = recto_session::edit::marks::on_positions(list)
             .into_iter()
             .filter(|(position, mark)| wanted(*position, &mark.rects))
             .map(|(_, mark)| mark.id)
@@ -287,7 +291,7 @@ pub(crate) fn list<A: SessionAccess>(access: &A, tab: &TabRef, page: Option<u32>
         let Some(list) = s.lists().get(id) else {
             return Ok::<_, AgentError>((id, Vec::new(), Vec::new()));
         };
-        let first = list.marks().first_positions(list.slots());
+        let first = recto_session::edit::marks::first_positions(list);
         let edits: Vec<Value> = list
             .marks()
             .iter()

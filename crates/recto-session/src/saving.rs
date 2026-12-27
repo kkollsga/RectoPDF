@@ -121,7 +121,7 @@ impl<L: DocLoader> Session<L> {
                 added: list.added_sources().to_vec(),
                 holds_owner_edits: list.holds_owner_edits(),
                 needs_own_pages: list.needs_own_pages(),
-                marks: edit::marks::SaveMarks::of(list),
+                marks: edit::marks::SaveMarks::try_of(list).map_err(SessionError::Edit)?,
             },
             // A Save As of the document as it is: every page in its place.
             None if even_unedited => {

@@ -215,7 +215,7 @@ fn make_marks<L: DocLoader>(session: &Session<L>, id: TabId, list: &recto_sessio
     #[cfg(test)]
     BUILT.set(BUILT.get() + 1);
     let mut pages: Vec<(u32, Vec<Rect>)> = Vec::new();
-    for (position, mark) in list.marks().on_positions(list.slots()) {
+    for (position, mark) in recto_session::edit::marks::on_positions(list) {
         let rects = mark.rects.iter().map(|rect| Rect {
             x: rect.x,
             y: rect.y,

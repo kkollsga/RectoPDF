@@ -68,6 +68,7 @@ fn a_highlight_names_its_page() {
             pages: vec![crate::edit::marks::MarkPage {
                 source: 0,
                 page: 4,
+                instance: None,
                 rects: vec![crate::edit::marks::MarkRect {
                     x: 1.0,
                     y: 1.0,

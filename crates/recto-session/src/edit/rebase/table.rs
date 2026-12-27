@@ -106,6 +106,7 @@ fn edited(kind: Kind) -> PageEdits {
                 pages: vec![MarkPage {
                     source: 0,
                     page: 4,
+                    instance: None,
                     rects: vec![RECT],
                 }],
             })

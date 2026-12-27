@@ -32,9 +32,21 @@ impl crate::parts::PartMut<'_, PageEdits> {
         self.0.slots().get(position as usize).map(|slot| (slot.source, slot.page))
     }
 
+    /// Which page is at a position, together with its logical [`crate::edit::instances::PageInstanceId`] (non-mutating preview).
+    pub fn slot_at(&self, position: u32) -> Option<(u16, u32, crate::edit::instances::PageInstanceId)> {
+        let slot = self.0.slots().get(position as usize)?;
+        let instance = crate::edit::instances::instance_at(self.0, position)?;
+        Some((slot.source, slot.page, instance))
+    }
+
     /// [`PageEdits::order_mark`]: whether the pages are in the order a read of them was made in.
     pub fn order_mark(&self) -> u64 {
         self.0.order_mark()
+    }
+
+    /// [`crate::edit::instances::arrangement_mark`]: order fingerprint that also changes when two identical copies are swapped.
+    pub fn arrangement_mark(&self) -> u64 {
+        crate::edit::instances::arrangement_mark(self.0)
     }
 
     /// How many pages the tab has now, for an edit of all of them. Never none, as a document can't lose its last page, so there's no `is_empty`.
@@ -95,16 +107,20 @@ impl<L: DocLoader> Session<L> {
         result.map_err(SessionError::Edit)
     }
 
-    /// What the reader is looking at: which file, which page there, and where it is now.
+    /// What the reader is looking at: which file, which page there, its logical instance (previewed deterministically even if
+    /// instances are not yet materialized, so an edit that materializes instances keeps reading place and trail exact), and where it is now.
     pub(crate) fn place_of(&self, id: TabId) -> Before {
         let source_of = |position: u32| match self.lists.get(id) {
-            Some(edits) => edits.slots().get(position as usize).map(|slot| (slot.source, slot.page)),
-            None => Some((0, position)),
+            Some(edits) => edits
+                .slots()
+                .get(position as usize)
+                .map(|slot| (slot.source, slot.page, edit::instances::instance_at(edits, position))),
+            None => Some((0, position, edit::instances::PageInstanceId::new(position.saturating_add(1)))),
         };
         let place = self
             .tabs
             .tab(id)
-            .and_then(|tab| source_of(tab.page).map(|(source, page)| (source, page, tab.page)));
+            .and_then(|tab| source_of(tab.page).map(|(source, page, inst)| (source, page, inst, tab.page)));
         // Where each stop of the trail's page comes from, so it can follow it through the edit.
         let stops = self.tabs.trail_of(id).map(|trail| {
             trail
@@ -170,12 +186,15 @@ impl<L: DocLoader> Session<L> {
             let now: HashMap<u32, Option<u32>> = stops
                 .into_iter()
                 .map(|(was, source)| {
-                    let found = source.and_then(|(source, page)| match self.lists.get(id) {
-                        Some(edits) => edits
-                            .slots()
-                            .iter()
-                            .position(|slot| slot.source == source && slot.page == page)
-                            .and_then(|at| u32::try_from(at).ok()),
+                    let found = source.and_then(|(source, page, inst)| match self.lists.get(id) {
+                        Some(edits) => match inst.filter(|_| edit::instances::slot_ids(edits).is_some()) {
+                            Some(inst) => edit::instances::position_of(edits, inst),
+                            None => edits
+                                .slots()
+                                .iter()
+                                .position(|slot| slot.source == source && slot.page == page)
+                                .and_then(|at| u32::try_from(at).ok()),
+                        },
                         None => (source == 0 && page < pages).then_some(page),
                     });
                     (was, found)
@@ -188,11 +207,14 @@ impl<L: DocLoader> Session<L> {
         self.mail.forget_draws(id);
         self.drop_list_if_idle(id);
         let pages = self.pages().count(id);
-        let found = place.and_then(|(source, page, near)| match self.lists.get(id) {
-            Some(edits) => edits.nearest_position(source, page, near),
+        let found = place.and_then(|(source, page, inst, near)| match self.lists.get(id) {
+            Some(edits) => match inst.filter(|_| edit::instances::slot_ids(edits).is_some()) {
+                Some(inst) => edit::instances::position_of(edits, inst),
+                None => edits.nearest_position(source, page, near),
+            },
             None => (source == 0 && page < pages).then_some(page),
         });
-        let near = place.map_or(0, |(_, _, near)| near);
+        let near = place.map_or(0, |(_, _, _, near)| near);
         self.mail.set_place_lost(place.is_some() && found.is_none());
         let last = pages.saturating_sub(1);
         if let Some(tab) = self.tabs.tab_mut(id) {

@@ -128,6 +128,7 @@ fn highlight() -> JournalOp {
         pages: vec![MarkPage {
             source: 0,
             page: 3,
+            instance: None,
             rects: vec![MarkRect {
                 x: 10.0,
                 y: 10.0,

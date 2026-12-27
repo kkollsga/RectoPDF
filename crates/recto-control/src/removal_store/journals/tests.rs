@@ -315,7 +315,11 @@ fn a_hostile_first_line_places_nothing() {
     }
     // A header of a newer version: unknown, and a format this build can't rewrite.
     let dir = root();
-    put(&folder(&dir), &name, &line(&header_json(|h| h.version = MARKED_JOURNAL_VERSION + 1)));
+    put(
+        &folder(&dir),
+        &name,
+        &line(&header_json(|h| h.version = recto_session::record::INSTANCED_JOURNAL_VERSION + 1)),
+    );
     let s = survey(&dir, TargetMode::Save).unwrap();
     assert_eq!(plan_of(&s, TargetMode::Save).unwrap_err(), Refusal::Incomplete(Store::Journal));
     let artifact = s.inventory().artifacts().iter().find(|a| a.store == Store::Journal).copied().unwrap();

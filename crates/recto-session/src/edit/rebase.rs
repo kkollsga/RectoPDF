@@ -253,6 +253,9 @@ pub fn rebase(edits: &PageEdits, found: &[(u32, Found)], new_pages: u32, refound
     let Some((slots, positions)) = build(placement, &gone, new_pages, edits.slots.len()) else {
         return Outcome::held(Edit::Move { page: 0 }, Held::Unsound);
     };
+    if !super::instances::can_remap(edits, &positions, slots.len()) {
+        return Outcome::held(Edit::Move { page: 0 }, Held::TooLong);
+    }
     let named = found.iter().filter_map(|(_, verdict)| verdict.page()).collect();
     Outcome {
         edits: verdicts,
@@ -487,10 +490,11 @@ pub fn apply(edits: &mut PageEdits, onto: Onto, document: Option<recto_core::pag
         marks,
         hidden,
         named,
-        positions: _,
+        positions,
     } = onto;
     edits.file_pages = file_pages as usize;
     edits.slots = slots;
+    super::instances::remap(edits, &positions, edits.slots.len()).expect("preflighted in rebase");
     edits.marks.onto(|mark| marks.get(&mark.id).copied(), hidden);
     edits.changes += 1;
     // What the named pages are in the new version, for its journal's sidecar (written whole, under the new journal's name, after it: slice 1's), and
@@ -498,8 +502,8 @@ pub fn apply(edits: &mut PageEdits, onto: Onto, document: Option<recto_core::pag
     super::identity::followed(edits, &named, document);
     super::identity::name_neighbours(edits);
     let let_go = edits.drop_history();
-    edits.differs = edits.differs_from_the_file();
-    edits.rewrites = edits.rewrites_the_file();
+    edits.flags.differs = edits.differs_from_the_file();
+    edits.flags.rewrites = edits.rewrites_the_file();
     super::marks::settle(edits);
     let_go
 }

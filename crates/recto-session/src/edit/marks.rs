@@ -18,6 +18,7 @@
 //! (`saved`): a highlight a save wrote is then a file's highlight, so undoing it takes it out of the file.
 
 use super::Author;
+use super::instances::{self, PageInstanceId};
 use crate::record::{AddedRecord, AuthorName};
 use serde::{Deserialize, Serialize};
 
@@ -142,6 +143,8 @@ pub struct Mark {
     pub source: u16,
     /// Zero-based, in that PDF.
     pub page: u32,
+    /// Logical page-instance identity of the slot this highlight belongs to (`None` only for legacy v2 records/ops without instance identity).
+    pub instance: Option<PageInstanceId>,
     pub rects: Box<[MarkRect]>,
     pub by: Author,
 }
@@ -153,7 +156,10 @@ impl Mark {
     }
 
     fn is_sound(&self) -> bool {
-        !self.rects.is_empty() && self.rects.len() <= MAX_MARK_RECTS && self.rects.iter().all(|rect| rect.is_sound())
+        self.instance.is_none_or(PageInstanceId::is_valid)
+            && !self.rects.is_empty()
+            && self.rects.len() <= MAX_MARK_RECTS
+            && self.rects.iter().all(|rect| rect.is_sound())
     }
 
     pub fn to_record(&self) -> MarkRecord {
@@ -161,6 +167,7 @@ impl Mark {
             id: self.id,
             source: self.source,
             page: self.page,
+            instance: self.instance,
             rects: self.rects.to_vec(),
             by: self.by.into(),
         }
@@ -172,6 +179,7 @@ impl Mark {
             id: record.id,
             source: record.source,
             page: record.page,
+            instance: record.instance,
             rects: record.rects.clone().into_boxed_slice(),
             by: record.by.into(),
         };
@@ -179,11 +187,13 @@ impl Mark {
     }
 }
 
-/// One page's part of a highlight being made: which page, by what it is, and its lines there.
+/// One page's part of a highlight being made: which page, by what it is, its logical instance (when present), and its lines there.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MarkPage {
     pub source: u16,
     pub page: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instance: Option<PageInstanceId>,
     #[serde(deserialize_with = "crate::record::capped::<_, _, MAX_MARK_RECTS>")]
     pub rects: Vec<MarkRect>,
 }
@@ -414,13 +424,23 @@ impl Marks {
         self.list.iter().find(|mark| mark.id == id)
     }
 
+    /// The next highlight number to be assigned (high-water mark persisted in checkpoints).
+    pub(super) fn next_id(&self) -> u32 {
+        self.next_id
+    }
+
+    /// Raises the high-water mark to at least `next` (used when restoring from a checkpoint).
+    pub(super) fn count_past_raw(&mut self, next: u32) {
+        self.next_id = self.next_id.max(next);
+    }
+
     /// The step a change makes, checked, with the numbers new ones take. Nothing changes until it's applied.
-    pub(super) fn step_for(&mut self, change: MarkChange, by: Author) -> Result<MarkStep, MarkRefusal> {
+    pub(super) fn step_for(&self, change: MarkChange, by: Author) -> Result<MarkStep, MarkRefusal> {
         self.step_within(change, by, CAPS)
     }
 
-    /// [`Self::step_for`] under caps the tests set small.
-    fn step_within(&mut self, change: MarkChange, by: Author, cap: Caps) -> Result<MarkStep, MarkRefusal> {
+    /// [`Self::step_for`] under caps the tests set small. Takes `&self` so a refused commit never advances `next_id`.
+    fn step_within(&self, change: MarkChange, by: Author, cap: Caps) -> Result<MarkStep, MarkRefusal> {
         match change {
             MarkChange::Add { pages } => {
                 if pages.is_empty() || pages.len() > MAX_MARK_PAGES {
@@ -431,9 +451,11 @@ impl Marks {
                     return Err(MarkRefusal::TooMany);
                 }
                 let first = self.next_id;
+                // Keep `last < u32::MAX` so `next_id` never reaches the reserved sentinel `u32::MAX` (validated in `validate_edits`).
                 let last = u32::try_from(pages.len())
                     .ok()
                     .and_then(|count| first.checked_add(count))
+                    .filter(|last| *last < u32::MAX)
                     .ok_or(MarkRefusal::TooMany)?;
                 let marks: Box<[Mark]> = pages
                     .into_iter()
@@ -442,6 +464,7 @@ impl Marks {
                         id,
                         source: page.source,
                         page: page.page,
+                        instance: page.instance,
                         rects: page.rects.into_boxed_slice(),
                         by,
                     })
@@ -449,7 +472,6 @@ impl Marks {
                 if !marks.iter().all(Mark::is_sound) {
                     return Err(MarkRefusal::Unsound);
                 }
-                self.next_id = last;
                 Ok(MarkStep::Add(marks))
             }
             MarkChange::Remove { ids } => {
@@ -551,32 +573,151 @@ impl Marks {
         self.list.iter().map(Mark::to_record).collect()
     }
 
-    /// **Each highlight on the positions its page has in `slots`** (a page that's there twice has it twice, and one that isn't there has none), in
-    /// position order, as `(position, highlight)`. A look along the pages and one through the list (review of R4.3: it was the list for every page).
-    pub fn on_positions<'m>(&'m self, slots: &[super::PageSlot]) -> Vec<(u32, &'m Mark)> {
+    /// **Each highlight on the positions its page has in `slots`** (an instance-bound highlight matches only its own slot; a legacy highlight
+    /// without an instance falls back to `(source, page)`), in position order, as `(position, highlight)`.
+    /// Returns `Err(MarkRefusal::TooMany)` if placement count exceeds [`MAX_MARKS`] or line count exceeds [`MAX_MARK_LINES`], so callers like Save refuse
+    /// rather than silently dropping highlights.
+    pub fn on_positions_checked<'m>(
+        &'m self,
+        slots: &[super::PageSlot],
+        slot_instances: Option<&[PageInstanceId]>,
+    ) -> Result<Vec<(u32, &'m Mark)>, MarkRefusal> {
+        if self.list.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut by_instance: std::collections::HashMap<PageInstanceId, Vec<&Mark>> = std::collections::HashMap::new();
+        let mut by_page: std::collections::HashMap<(u16, u32), Vec<&Mark>> = std::collections::HashMap::new();
+        for mark in &self.list {
+            match mark.instance {
+                Some(inst) => by_instance.entry(inst).or_default().push(mark),
+                None => by_page.entry((mark.source, mark.page)).or_default().push(mark),
+            }
+        }
+        let mut out = Vec::new();
+        let mut lines = 0usize;
+        for (position, slot) in slots.iter().enumerate() {
+            let pos = u32::try_from(position).unwrap_or(u32::MAX);
+            if let Some(inst) = slot_instances.and_then(|ids| ids.get(position).copied())
+                && let Some(marks) = by_instance.get(&inst)
+            {
+                for mark in marks {
+                    if out.len() >= MAX_MARKS || lines + mark.rects.len() > MAX_MARK_LINES {
+                        return Err(MarkRefusal::TooMany);
+                    }
+                    lines += mark.rects.len();
+                    out.push((pos, *mark));
+                }
+            }
+            if let Some(marks) = by_page.get(&(slot.source, slot.page)) {
+                for mark in marks {
+                    if out.len() >= MAX_MARKS || lines + mark.rects.len() > MAX_MARK_LINES {
+                        return Err(MarkRefusal::TooMany);
+                    }
+                    lines += mark.rects.len();
+                    out.push((pos, *mark));
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Bounded display helper: returns all placements up to [`MAX_MARKS`] / [`MAX_MARK_LINES`].
+    pub fn on_positions_in<'m>(&'m self, slots: &[super::PageSlot], slot_instances: Option<&[PageInstanceId]>) -> Vec<(u32, &'m Mark)> {
         if self.list.is_empty() {
             return Vec::new();
         }
+        let mut by_instance: std::collections::HashMap<PageInstanceId, Vec<&Mark>> = std::collections::HashMap::new();
         let mut by_page: std::collections::HashMap<(u16, u32), Vec<&Mark>> = std::collections::HashMap::new();
         for mark in &self.list {
-            by_page.entry((mark.source, mark.page)).or_default().push(mark);
+            match mark.instance {
+                Some(inst) => by_instance.entry(inst).or_default().push(mark),
+                None => by_page.entry((mark.source, mark.page)).or_default().push(mark),
+            }
         }
         let mut out = Vec::new();
+        let mut lines = 0usize;
         for (position, slot) in slots.iter().enumerate() {
+            let pos = u32::try_from(position).unwrap_or(u32::MAX);
+            if let Some(inst) = slot_instances.and_then(|ids| ids.get(position).copied())
+                && let Some(marks) = by_instance.get(&inst)
+            {
+                for mark in marks {
+                    if out.len() >= MAX_MARKS || lines + mark.rects.len() > MAX_MARK_LINES {
+                        return out;
+                    }
+                    lines += mark.rects.len();
+                    out.push((pos, *mark));
+                }
+            }
             if let Some(marks) = by_page.get(&(slot.source, slot.page)) {
-                out.extend(marks.iter().map(|mark| (u32::try_from(position).unwrap_or(u32::MAX), *mark)));
+                for mark in marks {
+                    if out.len() >= MAX_MARKS || lines + mark.rects.len() > MAX_MARK_LINES {
+                        return out;
+                    }
+                    lines += mark.rects.len();
+                    out.push((pos, *mark));
+                }
             }
         }
         out
     }
 
-    /// Where each highlight's page is first in `slots`, by number: one look along the pages. A highlight whose page isn't there has none.
-    pub fn first_positions(&self, slots: &[super::PageSlot]) -> std::collections::HashMap<u32, u32> {
-        let mut out = std::collections::HashMap::new();
-        for (position, mark) in self.on_positions(slots) {
-            out.entry(mark.id).or_insert(position);
+    /// [`Self::on_positions_in`] without slot instance IDs (legacy `(source, page)` matching only; test-only so production callers
+    /// cannot silently omit instance-bound highlights).
+    #[cfg(test)]
+    pub(crate) fn on_positions<'m>(&'m self, slots: &[super::PageSlot]) -> Vec<(u32, &'m Mark)> {
+        self.on_positions_in(slots, None)
+    }
+
+    /// Where each highlight's page is first in `slots`, by number. Computed directly in O(slots + marks) without expanding all placements.
+    pub fn first_positions_in(&self, slots: &[super::PageSlot], slot_instances: Option<&[PageInstanceId]>) -> std::collections::HashMap<u32, u32> {
+        if self.list.is_empty() {
+            return std::collections::HashMap::new();
+        }
+        let mut first_by_instance: std::collections::HashMap<PageInstanceId, u32> = std::collections::HashMap::new();
+        if let Some(ids) = slot_instances {
+            for (pos, id) in ids.iter().enumerate() {
+                first_by_instance.entry(*id).or_insert(u32::try_from(pos).unwrap_or(u32::MAX));
+            }
+        }
+        let mut first_by_page: std::collections::HashMap<(u16, u32), u32> = std::collections::HashMap::new();
+        if self.list.iter().any(|mark| mark.instance.is_none()) {
+            for (pos, slot) in slots.iter().enumerate() {
+                first_by_page.entry((slot.source, slot.page)).or_insert(u32::try_from(pos).unwrap_or(u32::MAX));
+            }
+        }
+        let mut out = std::collections::HashMap::with_capacity(self.list.len());
+        for mark in &self.list {
+            let pos = match mark.instance {
+                Some(inst) => first_by_instance.get(&inst).copied(),
+                None => first_by_page.get(&(mark.source, mark.page)).copied(),
+            };
+            if let Some(pos) = pos {
+                out.insert(mark.id, pos);
+            }
         }
         out
+    }
+
+    /// Binds legacy (`instance: None`) marks whose `(source, page)` appears at a unique slot in `unique`.
+    pub(super) fn bind_legacy(&mut self, unique: &std::collections::HashMap<(u16, u32), Option<PageInstanceId>>) {
+        for mark in &mut self.list {
+            if mark.instance.is_none()
+                && let Some(Some(id)) = unique.get(&(mark.source, mark.page))
+            {
+                mark.instance = Some(*id);
+            }
+        }
+    }
+
+    /// Retains legacy marks and instance-bound marks whose instance is in `reachable`, recomputing line count.
+    pub(super) fn retain_instances(&mut self, reachable: &std::collections::HashSet<PageInstanceId>) {
+        let before = self.list.len();
+        self.list.retain(|mark| mark.instance.is_none_or(|id| reachable.contains(&id)));
+        if self.list.len() != before {
+            self.lines = self.list.iter().map(|mark| mark.rects.len()).sum();
+            self.changes = tick();
+        }
     }
 
     /// Which PDF each is on, for a list that renumbers its added PDFs.
@@ -635,6 +776,16 @@ impl Marks {
     }
 }
 
+/// Instance-aware highlights by slot position for `edits`.
+pub fn on_positions(edits: &super::PageEdits) -> Vec<(u32, &Mark)> {
+    edits.marks().on_positions_in(edits.slots(), instances::slot_ids(edits))
+}
+
+/// Instance-aware first slot position for each highlight in `edits`.
+pub fn first_positions(edits: &super::PageEdits) -> std::collections::HashMap<u32, u32> {
+    edits.marks().first_positions_in(edits.slots(), instances::slot_ids(edits))
+}
+
 /// **Whether a journal holds anything an app from before highlights can't read** (review of R4.3, should-fix 3): highlights in its base's list, or
 /// a highlight's step in its undo or redo. Such a journal says [`crate::record::MARKED_JOURNAL_VERSION`].
 pub fn record_has_marks(base: &crate::record::EditsRecord) -> bool {
@@ -656,15 +807,7 @@ pub fn ops_have_marks(ops: &[crate::record::JournalOp]) -> bool {
 /// a highlight's operation: its first line written again, the rest as it is. `None` if it says that version already, or its header doesn't read
 /// (which isn't this call's to judge: the append goes on as it would have).
 pub fn journal_marked(bytes: &[u8]) -> Option<Vec<u8>> {
-    let (json, used) = crate::record::read_line(bytes)?;
-    let mut header: crate::record::JournalHeader = serde_json::from_slice(json).ok()?;
-    if header.version >= crate::record::MARKED_JOURNAL_VERSION {
-        return None;
-    }
-    header.version = crate::record::MARKED_JOURNAL_VERSION;
-    let mut out = crate::record::journal_line(&serde_json::to_vec(&header).ok()?);
-    out.extend_from_slice(&bytes[used..]);
-    Some(out)
+    instances::journal_with_version(bytes, crate::record::MARKED_JOURNAL_VERSION)
 }
 
 /// Why a change to highlights wasn't made.
@@ -681,6 +824,8 @@ pub struct MarkRecord {
     pub id: u32,
     pub source: u16,
     pub page: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instance: Option<PageInstanceId>,
     #[serde(deserialize_with = "crate::record::capped::<_, _, MAX_MARK_RECTS>")]
     pub rects: Vec<MarkRect>,
     pub by: AuthorName,
@@ -696,9 +841,9 @@ fn page_fits(source: u16, page: u32, file_pages: u32, added: &[AddedRecord]) -> 
 }
 
 impl MarkRecord {
-    /// Sound, and on a page the document has.
+    /// Sound, and on a page the document has. Valid mark IDs are `< u32::MAX - 1` so `next_mark_id` never reaches `u32::MAX`.
     pub fn fits(&self, file_pages: u32, added: &[AddedRecord]) -> bool {
-        page_fits(self.source, self.page, file_pages, added) && self.id != u32::MAX && Mark::from_record(self).is_some()
+        page_fits(self.source, self.page, file_pages, added) && self.id < u32::MAX - 1 && Mark::from_record(self).is_some()
     }
 
     /// A record's whole list: each fits, at most [`MAX_MARKS`], and no number twice.
@@ -724,6 +869,15 @@ impl std::fmt::Debug for crate::record::EditsRecord {
         }
         if !self.hidden.is_empty() {
             out.field("hidden", &self.hidden);
+        }
+        if !self.slot_instances.is_empty() {
+            out.field("slot_instances", &self.slot_instances);
+        }
+        if self.next_instance_id != 0 {
+            out.field("next_instance_id", &self.next_instance_id);
+        }
+        if self.next_mark_id != 0 {
+            out.field("next_mark_id", &self.next_mark_id);
         }
         out.finish()
     }
@@ -766,6 +920,18 @@ impl MarkStepRecord {
             Self::RestoreFile { files: of, marks } => files(of) && marks.iter().all(|mark| mark.fits(file_pages, added)),
         }
     }
+
+    pub(crate) fn adds(&self) -> &[MarkRecord] {
+        match self {
+            Self::Add(marks) => marks,
+            Self::RestoreFile { marks, .. } => marks,
+            Self::Remove(_) | Self::RemoveFile { .. } => &[],
+        }
+    }
+
+    pub(crate) fn has_instances(&self) -> bool {
+        self.adds().iter().any(|mark| mark.instance.is_some())
+    }
 }
 
 /// What a journal notes of a change to highlights: what was asked, forwards, and by whom, to be asked again through the same checked call.
@@ -803,6 +969,7 @@ impl MarkOp {
                     .map(|mark| MarkPage {
                         source: mark.source,
                         page: mark.page,
+                        instance: mark.instance,
                         rects: mark.rects.to_vec(),
                     })
                     .collect(),
@@ -844,7 +1011,12 @@ mod tests {
 
     fn one(source: u16, page: u32, rects: Vec<MarkRect>) -> MarkChange {
         MarkChange::Add {
-            pages: vec![MarkPage { source, page, rects }],
+            pages: vec![MarkPage {
+                source,
+                page,
+                instance: None,
+                rects,
+            }],
         }
     }
 
@@ -894,7 +1066,7 @@ mod tests {
     /// Failure: a rectangle with a NaN, an infinite or enormous edge, or no area, from a hostile journal or a bad pick, reaches the drawing or the save.
     #[test]
     fn only_sound_rectangles_make_a_highlight() {
-        let mut marks = Marks::default();
+        let marks = Marks::default();
         for bad in [
             MarkRect { x: f32::NAN, ..rect() },
             MarkRect {
@@ -921,6 +1093,7 @@ mod tests {
             id: 3,
             source: 0,
             page: 1,
+            instance: None,
             rects: vec![rect()],
             by: AuthorName::Owner,
         };
@@ -1038,11 +1211,13 @@ mod tests {
                 MarkPage {
                     source: 0,
                     page: 0,
+                    instance: None,
                     rects: vec![rect()],
                 },
                 MarkPage {
                     source: 0,
                     page: 1,
+                    instance: None,
                     rects: vec![rect()],
                 },
             ],
@@ -1094,6 +1269,7 @@ mod tests {
                 id: 0,
                 source: 0,
                 page: 0,
+                instance: None,
                 rects: vec![rect()],
                 by: AuthorName::Owner
             };
@@ -1134,20 +1310,20 @@ mod tests {
         ];
         for change in changes {
             let step = edits.marks.clone().step_for(change.clone(), Author::Agent).unwrap();
-            let predicted = super::super::Step::Mark(Box::new(step)).inverse_held_bytes(&edits.marks);
+            let predicted = super::super::Step::Mark(Box::new(step)).inverse_held_bytes(&edits.marks, edits.instances.is_some());
             let before = edits.history.bytes;
             edits.mark(change).unwrap();
             assert_eq!(edits.history.bytes - before, predicted, "what it was asked against is what it holds");
         }
         for _ in 0..3 {
             let top = edits.history.undo.last().unwrap();
-            let predicted = edits.history.bytes - top.step.held_bytes() + top.step.inverse_held_bytes(&edits.marks);
+            let predicted = edits.history.bytes - top.step.held_bytes() + top.step.inverse_held_bytes(&edits.marks, edits.instances.is_some());
             assert!(edits.undo());
             assert_eq!(edits.history.bytes, predicted, "an undo, as try_undo asks");
         }
         for _ in 0..3 {
             let top = edits.history.redo.last().unwrap();
-            let predicted = edits.history.bytes - top.step.held_bytes() + top.step.inverse_held_bytes(&edits.marks);
+            let predicted = edits.history.bytes - top.step.held_bytes() + top.step.inverse_held_bytes(&edits.marks, edits.instances.is_some());
             assert!(edits.redo());
             assert_eq!(edits.history.bytes, predicted, "a redo, as try_redo asks");
         }

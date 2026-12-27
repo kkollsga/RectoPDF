@@ -50,7 +50,7 @@ fn use_a_record(bytes: &[u8]) {
 }
 
 fn use_a_journal(bytes: &[u8]) {
-    let parsed = match record::parse_journal(bytes, record::MARKED_JOURNAL_VERSION) {
+    let parsed = match record::parse_journal(bytes, record::INSTANCED_JOURNAL_VERSION) {
         Ok(parsed) => parsed,
         Err(RecordError::Newer(_) | RecordError::Damaged(_)) => return,
     };
@@ -441,6 +441,7 @@ fn use_a_went_back_pair(data: &[u8]) {
         pages: vec![recto_session::edit::marks::MarkPage {
             source: 0,
             page: 3,
+            instance: None,
             rects: vec![recto_session::edit::marks::MarkRect {
                 x: 1.0,
                 y: 1.0,

@@ -210,12 +210,12 @@ const _: () = {
     assert!(std::mem::size_of::<TabRecord>() <= 224);
 };
 
-/// A trail stop's page, and which file and file page that was, if it was any.
-type StopSource = (u32, Option<(u16, u32)>);
+/// A trail stop's page, and which file, file page, and logical instance that was, if any.
+type StopSource = (u32, Option<(u16, u32, Option<edit::instances::PageInstanceId>)>);
 
 /// What an edit needs of before it: where the reader's page came from, each trail stop's, and whether the edits fitted the file.
 struct Before {
-    place: Option<(u16, u32, u32)>,
+    place: Option<(u16, u32, Option<edit::instances::PageInstanceId>, u32)>,
     stops: Option<Vec<StopSource>>,
     fit: EditsFit,
 }

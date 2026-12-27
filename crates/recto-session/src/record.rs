@@ -47,13 +47,20 @@ pub const MAX_REPLAY_WORK: u64 = 1 << 34;
 pub const MAX_TAB_ID: u32 = 1 << 30;
 /// Slots a list's history may hold once its runs are expanded: what its caps allow, and a document over them. Checked before anything is expanded, as a run of a few bytes can claim billions.
 pub const MAX_EXPANDED_SLOTS: u64 = (MAX_HISTORY_BYTES / size_of::<crate::edit::PageSlot>()) as u64 + 2 * MAX_PAGES as u64;
+/// Total payload bytes (page slots plus optional instance IDs and boxed restore headers) a list's history may hold once expanded.
+pub const MAX_EXPANDED_HISTORY_BYTES: u64 = MAX_HISTORY_BYTES as u64
+    + 2 * (MAX_PAGES as u64) * (size_of::<crate::edit::PageSlot>() + size_of::<crate::edit::instances::PageInstanceId>()) as u64
+    + (MAX_JOURNAL_STEPS as u64) * 64;
 /// A kind of file: the main record.
 pub const MAIN_KIND: &str = "recto-session";
 /// A kind of file: one tab's journal.
 pub const JOURNAL_KIND: &str = "recto-journal";
 /// A journal whose base holds highlights says this version, so an app from before them leaves it as it is rather than reading it without them; one with
-/// none is [`CURRENT_VERSION`], which that app reads. [`parse_journal`] is asked with this to read both.
+/// none is [`CURRENT_VERSION`], which that app reads.
 pub const MARKED_JOURNAL_VERSION: u32 = 2;
+/// A journal carrying logical page-instance identity (Edit Mode M0) says this version, so pre-M0 builds do not silently discard instance bindings and
+/// alias highlights across duplicated pages. [`parse_journal`] is asked with this to read v1, v2, and v3 journals.
+pub const INSTANCED_JOURNAL_VERSION: u32 = 3;
 
 /// A window's or screen's place on the desktop, in the system's own points.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -803,6 +810,9 @@ pub enum StepRecord {
         start: u32,
         #[serde(deserialize_with = "capped::<_, _, MAX_RUNS>")]
         runs: Vec<SlotRun>,
+        /// Logical page-instance IDs for the restored slots, run-length encoded; empty when instances were not active.
+        #[serde(default, skip_serializing_if = "Vec::is_empty", deserialize_with = "capped::<_, _, MAX_RUNS>")]
+        instances: Vec<crate::edit::instances::InstanceRun>,
     },
     Mark(crate::edit::marks::MarkStepRecord),
 }
@@ -872,6 +882,19 @@ pub struct EditsRecord {
         deserialize_with = "capped::<_, _, { crate::edit::marks::MAX_HIDDEN }>"
     )]
     pub hidden: Vec<crate::edit::marks::FileKey>,
+    /// Logical page-instance IDs for each slot in `pages`, run-length encoded; empty when instances are not materialized.
+    #[serde(default, skip_serializing_if = "Vec::is_empty", deserialize_with = "capped::<_, _, MAX_RUNS>")]
+    pub slot_instances: Vec<crate::edit::instances::InstanceRun>,
+    /// High-water mark of the logical page-instance allocator, so compaction never forgets an ID that was undone/trimmed.
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub next_instance_id: u32,
+    /// High-water mark of the highlight ID allocator, so compaction never reuses a highlight number after removal/save.
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub next_mark_id: u32,
+}
+
+fn is_zero_u32(v: &u32) -> bool {
+    *v == 0
 }
 
 /// One thing that happened to a tab's edits, as a line of its journal. Only what was asked for, forwards: replaying these through the same checked calls brings back the page order and the whole of the history, with whose each step is, so what a hostile journal can do is limited to what those calls allow. A rotation is about 25 bytes, and an added PDF is a reference to it.
@@ -963,11 +986,12 @@ pub fn journal_lines(ops: &[JournalOp]) -> Vec<u8> {
 
 /// A new journal's beginning: its header, and a base if it's been compacted.
 pub fn journal_start(header: &JournalHeader, base: Option<&EditsRecord>) -> Vec<u8> {
-    let marked = base.is_some_and(crate::edit::marks::record_has_marks).then(|| JournalHeader {
-        version: MARKED_JOURNAL_VERSION,
+    let needed = base.map_or(header.version, crate::edit::instances::journal_version_for_record);
+    let upgraded = (needed > header.version).then(|| JournalHeader {
+        version: needed,
         ..header.clone()
     });
-    let mut out = journal_line(&serde_json::to_vec(marked.as_ref().unwrap_or(header)).unwrap_or_default());
+    let mut out = journal_line(&serde_json::to_vec(upgraded.as_ref().unwrap_or(header)).unwrap_or_default());
     if let Some(base) = base {
         let base = BaseLine { base: base.clone() };
         out.extend_from_slice(&journal_line(&serde_json::to_vec(&base).unwrap_or_default()));
@@ -1789,6 +1813,9 @@ mod tests {
             owner_step_dropped: false,
             marks: Vec::new(),
             hidden: Vec::new(),
+            slot_instances: Vec::new(),
+            next_instance_id: 0,
+            next_mark_id: 0,
         };
         assert!(validate_edits(&good).is_ok());
         let by = AuthorName::Owner;
@@ -1796,6 +1823,7 @@ mod tests {
             id: 0,
             source: 0,
             page,
+            instance: None,
             rects: vec![crate::edit::marks::MarkRect {
                 x: 1.0,
                 y: 1.0,
@@ -1879,6 +1907,7 @@ mod tests {
                     step: StepRecord::Restore {
                         start: 9,
                         runs: vec![SlotRun(0, 0, 1, 0)],
+                        instances: Vec::new(),
                     },
                 }],
                 ..good.clone()
@@ -1889,6 +1918,7 @@ mod tests {
                     step: StepRecord::Restore {
                         start: 0,
                         runs: vec![SlotRun(0, 0, u32::MAX, 0)],
+                        instances: Vec::new(),
                     },
                 }],
                 ..good.clone()
@@ -1908,6 +1938,7 @@ mod tests {
                     step: StepRecord::Restore {
                         start: 0,
                         runs: vec![SlotRun(0, 99_999, 1, 0)],
+                        instances: Vec::new(),
                     },
                 }],
                 ..good.clone()

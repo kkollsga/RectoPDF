@@ -1,6 +1,8 @@
 //! What a record's edits must be before a list is made of them, moved out of `record.rs` (R4.3), so the record had room for highlights.
 
 use super::*;
+use crate::edit::instances::{self, MAX_INSTANCE_ID};
+use crate::edit::marks::MarkRecord;
 
 fn runs_slots(runs: &[SlotRun]) -> u64 {
     runs.iter().map(|run| u64::from(run.2)).sum()
@@ -41,16 +43,106 @@ fn steps_fit(steps: &[EntryRecord], mut length: u64, file_pages: u32, added: &[A
             }
             StepRecord::Mark(step) if !step.fits(file_pages, added) => return Err(bad("a highlight out of range")),
             StepRecord::Mark(_) => {}
-            StepRecord::Restore { start, runs } => {
-                if !runs_fit(runs, file_pages, added) || u64::from(*start) > length {
+            StepRecord::Restore { start, runs, instances } => {
+                let run_len = runs_slots(runs);
+                if !runs_fit(runs, file_pages, added) || u64::from(*start) > length || (!instances.is_empty() && !instances::runs_fit(instances, run_len)) {
                     return Err(bad("a step out of range"));
                 }
-                length += runs_slots(runs);
+                length += run_len;
                 if length > MAX_PAGES as u64 {
                     return Err(bad("too many pages"));
                 }
             }
         }
+    }
+    Ok(())
+}
+
+/// Validates all logical page-instance invariants collectively across active slots, undo/redo restores, marks, and high-water marks:
+/// - No partial instance representation (if anything carries an instance or high-water mark, `slot_instances` must be present).
+/// - Zero overlapping instance IDs across `slot_instances` and all `StepRecord::Restore.instances`.
+/// - Instance-to-origin consistency: every `MarkRecord` with `instance: Some(id)` whose `id` exists in active slots or a restore step
+///   must name the exact `(source, page)` of that slot.
+/// - Sufficient ID space past the high-water mark for every legacy (`instances: []`) restore step that undo/redo could activate.
+fn validate_instances(edits: &EditsRecord, length: u64) -> Result<(), RecordError> {
+    let bad = RecordError::Damaged;
+    let has_slots = !edits.slot_instances.is_empty();
+    if has_slots && !instances::runs_fit(&edits.slot_instances, length) {
+        return Err(bad("slot instances out of range"));
+    }
+    if edits.next_instance_id > MAX_INSTANCE_ID.saturating_add(1) {
+        return Err(bad("instance allocator out of range"));
+    }
+    let any_mark_has_instance = edits.marks.iter().any(|m| m.instance.is_some())
+        || edits
+            .undo
+            .iter()
+            .chain(&edits.redo)
+            .any(|e| matches!(&e.step, StepRecord::Mark(s) if s.has_instances()));
+    let any_restore_has_instance = edits
+        .undo
+        .iter()
+        .chain(&edits.redo)
+        .any(|e| matches!(&e.step, StepRecord::Restore { instances, .. } if !instances.is_empty()));
+    if !has_slots && (edits.next_instance_id > 0 || any_mark_has_instance || any_restore_has_instance) {
+        return Err(bad("partial slot instances"));
+    }
+    if !has_slots {
+        return Ok(());
+    }
+
+    // Collect all instance ranges across active slots and all restores into an O((R + M) log R) index
+    // and verify global disjointness in one sort pass.
+    let mut index = instances::OriginIndex::new();
+    index.push(&edits.pages, &edits.slot_instances);
+    let mut legacy_restore_slots = 0u64;
+    for entry in edits.undo.iter().chain(&edits.redo) {
+        if let StepRecord::Restore { runs, instances, .. } = &entry.step {
+            if instances.is_empty() {
+                legacy_restore_slots = legacy_restore_slots.saturating_add(runs_slots(runs));
+            } else {
+                index.push(runs, instances);
+            }
+        }
+    }
+    if !index.finalize() {
+        return Err(bad("duplicate slot instance"));
+    }
+    let mut max_id = index.max_id();
+
+    // Check every mark's instance ID against active slots, restores, and the high-water mark in O(log R).
+    let check_mark = |mark: &MarkRecord, max_id: &mut u32| -> Result<(), RecordError> {
+        let Some(inst) = mark.instance else { return Ok(()) };
+        let raw = inst.get();
+        if raw > MAX_INSTANCE_ID {
+            return Err(bad("a highlight instance out of range"));
+        }
+        *max_id = (*max_id).max(raw);
+        if let Some(origin) = index.origin_of(raw)
+            && origin != (mark.source, mark.page)
+        {
+            return Err(bad("a highlight instance disagrees with its page"));
+        }
+        Ok(())
+    };
+    for mark in &edits.marks {
+        check_mark(mark, &mut max_id)?;
+    }
+    for entry in edits.undo.iter().chain(&edits.redo) {
+        if let StepRecord::Mark(step) = &entry.step {
+            for mark in step.adds() {
+                check_mark(mark, &mut max_id)?;
+            }
+        }
+    }
+
+    let min_next = max_id.saturating_add(1);
+    if edits.next_instance_id != 0 && edits.next_instance_id < min_next {
+        return Err(bad("instance allocator behind existing ids"));
+    }
+    let effective_next = u64::from(edits.next_instance_id.max(min_next));
+    if effective_next.saturating_add(legacy_restore_slots) > u64::from(MAX_INSTANCE_ID) + 1 {
+        return Err(bad("instance allocator exhausted by history"));
     }
     Ok(())
 }
@@ -72,21 +164,49 @@ pub fn validate_edits(edits: &EditsRecord) -> Result<(), RecordError> {
     if length > MAX_PAGES as u64 || edits.file_pages as usize > MAX_PAGES {
         return Err(bad("too many pages"));
     }
-    let held = edits.undo.iter().chain(&edits.redo).fold(0u64, |sum, entry| match &entry.step {
-        StepRecord::Restore { runs, .. } => sum.saturating_add(runs_slots(runs)),
-        _ => sum,
-    });
-    if held > MAX_EXPANDED_SLOTS {
+    let (mut held_slots, mut held_bytes) = (0u64, 0u64);
+    for entry in edits.undo.iter().chain(&edits.redo) {
+        if let StepRecord::Restore { runs, instances, .. } = &entry.step {
+            let slots = runs_slots(runs);
+            held_slots = held_slots.saturating_add(slots);
+            let slot_bytes = slots.saturating_mul(size_of::<crate::edit::PageSlot>() as u64);
+            let inst_bytes = if instances.is_empty() {
+                0
+            } else {
+                slots.saturating_mul(size_of::<crate::edit::instances::PageInstanceId>() as u64)
+            };
+            held_bytes = held_bytes.saturating_add(64).saturating_add(slot_bytes).saturating_add(inst_bytes);
+        }
+    }
+    if held_slots > MAX_EXPANDED_SLOTS || held_bytes > MAX_EXPANDED_HISTORY_BYTES {
         return Err(bad("too much history"));
     }
-    if !crate::edit::marks::MarkRecord::all_fit(&edits.marks, edits.file_pages, &edits.added) {
+    if !MarkRecord::all_fit(&edits.marks, edits.file_pages, &edits.added) {
         return Err(bad("a highlight out of range"));
+    }
+    if edits.next_mark_id == u32::MAX {
+        return Err(bad("highlight allocator out of range"));
+    }
+    let mut max_mark_next = 0u32;
+    for mark in &edits.marks {
+        max_mark_next = max_mark_next.max(mark.id.saturating_add(1));
+    }
+    for entry in edits.undo.iter().chain(&edits.redo) {
+        if let StepRecord::Mark(step) = &entry.step {
+            for mark in step.adds() {
+                max_mark_next = max_mark_next.max(mark.id.saturating_add(1));
+            }
+        }
+    }
+    if edits.next_mark_id != 0 && edits.next_mark_id < max_mark_next {
+        return Err(bad("highlight allocator behind existing marks"));
     }
     if !edits.hidden.iter().all(|key| key.is_sound() && key.page < edits.file_pages) {
         return Err(bad("a file's highlight out of range"));
     }
     steps_fit(&edits.undo, length, edits.file_pages, &edits.added)?;
     steps_fit(&edits.redo, length, edits.file_pages, &edits.added)?;
+    validate_instances(edits, length)?;
     for added in &edits.added {
         if !added_fits(added) {
             return Err(bad("an added file"));

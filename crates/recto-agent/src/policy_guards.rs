@@ -1298,7 +1298,7 @@ fn owner_highlights(access: &Mutex<Session<crate::DrawableLoader>>, id: recto_se
         &mut Vec::new(),
         String::from("Highlighted 1 line."),
         |edits| {
-            let (source, at) = edits.page_at(page - 1).ok_or(recto_session::edit::EditError::OutOfRange)?;
+            let (source, at, instance) = edits.slot_at(page - 1).ok_or(recto_session::edit::EditError::OutOfRange)?;
             let rect = MarkRect {
                 x: 10.0,
                 y: 10.0,
@@ -1309,6 +1309,7 @@ fn owner_highlights(access: &Mutex<Session<crate::DrawableLoader>>, id: recto_se
                 pages: vec![MarkPage {
                     source,
                     page: at,
+                    instance: Some(instance),
                     rects: vec![rect],
                 }],
             })

@@ -227,9 +227,10 @@ fn replace(path: &Path, bytes: &[u8], force: bool) -> std::io::Result<()> {
 
 /// What a journal's file reads as, if it's there.
 /// A journal's good bytes with its header saying the newer version, if it doesn't yet (`recto_session::edit::marks::journal_marked`).
-fn journal_marked_at(path: &Path, good: u64) -> Option<Vec<u8>> {
+/// A journal's good bytes with its header upgraded to at least `min_version`, if it isn't yet.
+fn journal_upgraded_at(path: &Path, good: u64, min_version: u32) -> Option<Vec<u8>> {
     let bytes = read_ours(path, MAX_JOURNAL_BYTES).ok()??;
-    recto_session::edit::marks::journal_marked(bytes.get(..usize::try_from(good).ok()?)?)
+    recto_session::edit::instances::journal_with_version(bytes.get(..usize::try_from(good).ok()?)?, min_version)
 }
 
 fn read_journal(path: &Path) -> Result<Option<(ParsedJournal, u64)>, RecordError> {
@@ -238,7 +239,7 @@ fn read_journal(path: &Path) -> Result<Option<(ParsedJournal, u64)>, RecordError
     };
     let Some(bytes) = bytes else { return Ok(None) };
     let length = bytes.len() as u64;
-    record::parse_journal(&bytes, record::MARKED_JOURNAL_VERSION).map(|parsed| Some((parsed, length)))
+    record::parse_journal(&bytes, record::INSTANCED_JOURNAL_VERSION).map(|parsed| Some((parsed, length)))
 }
 
 /// Whether a journal was saved away: it says a save was about to put a file of this identity in place, and that's what's there. So its edits are in the PDF, and it's stale, whether or not the crash let it be removed.
@@ -697,12 +698,12 @@ impl RecordStore {
                 continue;
             }
             let mut lines = Vec::new();
-            let marks = recto_session::edit::marks::ops_have_marks(&append.ops);
+            let ops_version = append.header.version.max(recto_session::edit::instances::journal_version_for_ops(&append.ops));
             if known.is_none() {
-                // New: its header goes first, for as many operations as came before these, saying the newer version if they hold a highlight's.
+                // New: its header goes first, for as many operations as came before these, saying the newer version if needed.
                 let header = JournalHeader {
                     base_seq: append.through.saturating_sub(append.ops.len() as u64),
-                    version: if marks { record::MARKED_JOURNAL_VERSION } else { append.header.version },
+                    version: ops_version,
                     ..append.header.clone()
                 };
                 lines.extend_from_slice(&record::journal_start(&header, None));
@@ -710,14 +711,17 @@ impl RecordStore {
             lines.extend_from_slice(&record::journal_lines(&append.ops));
             let path = folder.join(&name);
             let mut start = known.unwrap_or(0);
-            // A journal an app from before highlights reads is about to get one: its header says the newer version first, once, in one replace.
-            if let Some(marked) = known.filter(|_| marks).and_then(|good| journal_marked_at(&path, good)) {
-                if replace(&path, &marked, force).is_err() {
+            // A journal an older app could read is about to get a newer operation or instanced live state: upgrade its header first, once, in one replace.
+            if let Some(upgraded) = known
+                .filter(|_| ops_version > CURRENT_VERSION)
+                .and_then(|good| journal_upgraded_at(&path, good, ops_version))
+            {
+                if replace(&path, &upgraded, force).is_err() {
                     failed = Some(io_failed("written to"));
                     continue;
                 }
-                progress.wrote_bytes += marked.len() as u64;
-                start = marked.len() as u64;
+                progress.wrote_bytes += upgraded.len() as u64;
+                start = upgraded.len() as u64;
             }
             let result = (|| -> std::io::Result<()> {
                 let mut file = local::open_private_for_writing(&path, false)?;
@@ -2916,6 +2920,7 @@ mod tests {
                 pages: vec![recto_session::edit::marks::MarkPage {
                     source: 0,
                     page: 0,
+                    instance: None,
                     rects: vec![recto_session::edit::marks::MarkRect {
                         x: 1.0,
                         y: 1.0,
