@@ -263,7 +263,7 @@ The coordinator put thirteen recommendations to the owner in two lists, each wit
   - **Done** returns to reading mode with edits and undo history intact (never auto-saves or discards).
   - **Blank page size:** independent medians of displayed page widths and heights (physical PDF points after crop, rotation, and `/UserUnit`).
   - **Copy Page:** independent snapshot of the current edited page(s) (including rotation, highlights, and edits), usable within or across tabs/documents even after the source closes.
-  - **Encrypted Save:** implement encrypted saving now (preserving encryption on Save / Save As through `lopdf`; fork request filed in `lopdf-lazy-engine/inbox/unread/2026-12-27-from-rectopdf-encrypted-save.md`); passwords stay in memory for the person's tab only and never reach agents or disk.
+  - **Encrypted Save:** implement encrypted saving now (preserving encryption on Save / Save As directly in our `lopdf` fork, synced to latest upstream with fork changes kept strictly compartmentalized and maintainable); passwords stay in memory for the person's tab only and never reach agents or disk.
   - **Text Mode reflow & overflow:** natural reflow inside the verified block (paragraph, heading, list item, caption, or verified header); overflow is highlighted and keeps the draft editable while blocking commit until shortened (no silent font shrinking, clipping, or overlapping).
   - **Unmappable PDF text** (scans, broken fonts, clipping-path text): enable editing only where exact content-stream replacement is proved; show an actionable refusal otherwise.
   - **Text on blank pages / scans:** Add Text Box in the next editing milestone (M5), sharing the same Rust text/font engine.

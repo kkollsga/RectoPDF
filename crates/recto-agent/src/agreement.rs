@@ -16,7 +16,7 @@ use recto_core::agreement::{Disagreement, View, compare, compared_pages, structu
 use recto_platform::FileStamp;
 use recto_render_service::{DocRenderer, KillReason, MAX_BUSY, Policy, RenderFailure, ServiceConfig};
 use std::path::{Path, PathBuf};
-use std::sync::{Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 /// How many window looks run at once. Each holds a worker while it runs. A save's look counts toward it, and isn't held back by it.
@@ -42,13 +42,17 @@ pub fn look(path: &Path) -> Option<Disagreement> {
 /// [`look`] at the version `stamp` names, by `deadline`. The file opened isn't that version, a worker that can't start, a read that fails or a
 /// deadline passed is `Unchecked`, never agreement.
 fn look_at(path: &Path, stamp: FileStamp, deadline: Instant) -> Option<Disagreement> {
+    look_at_with_password(path, stamp, None, deadline)
+}
+
+fn look_at_with_password(path: &Path, stamp: FileStamp, password: Option<Arc<recto_core::Password>>, deadline: Instant) -> Option<Disagreement> {
     let Ok(config) = ServiceConfig::discover() else {
         return Some(Disagreement::Unchecked);
     };
-    let Ok(mut doc) = DocRenderer::new(path, None, config, Policy::default()) else {
+    let Ok(mut doc) = DocRenderer::new(path, password.clone(), config, Policy::default()) else {
         return Some(Disagreement::Unchecked);
     };
-    let answer = look_with(&mut doc, stamp, deadline);
+    let answer = look_with(&mut doc, stamp, password.as_deref(), deadline);
     doc.kill_worker();
     answer
 }
@@ -58,21 +62,21 @@ fn look_at(path: &Path, stamp: FileStamp, deadline: Instant) -> Option<Disagreem
 /// structure's: two files compared, which says nothing of either (CI run 43465773035: ten pages against five, kept as the old version's lasting disagreement).
 /// That's about the moment, as a failed read is: it doesn't grey the window's Save, and a save looks again. A file that keeps changing never makes a loop: the
 /// window keeps the answer for the version and doesn't ask again ([`known_or_start`]), and a save makes one look of its own ([`check`]).
-fn look_with(doc: &mut DocRenderer, stamp: FileStamp, deadline: Instant) -> Option<Disagreement> {
-    let answer = compared(doc, stamp, deadline);
+fn look_with(doc: &mut DocRenderer, stamp: FileStamp, password: Option<&recto_core::Password>, deadline: Instant) -> Option<Disagreement> {
+    let answer = compared(doc, stamp, password, deadline);
     if doc.file_seen_changed() {
         return Some(Disagreement::Unchecked);
     }
     answer
 }
 
-fn compared(doc: &mut DocRenderer, stamp: FileStamp, deadline: Instant) -> Option<Disagreement> {
+fn compared(doc: &mut DocRenderer, stamp: FileStamp, password: Option<&recto_core::Password>, deadline: Instant) -> Option<Disagreement> {
     let read = doc.read_structure(|file, _| {
         // The version the renderer opened, by its descriptor, not by whatever's at the path now.
         if recto_platform::open_file_stamp(&file).ok() != Some(stamp) {
             return None;
         }
-        Some(structure_view(file, None))
+        Some(structure_view(file, password.map(recto_core::Password::bytes)))
     });
     let structure = match read.flatten() {
         Some(Ok(view)) => view,
@@ -215,27 +219,32 @@ fn files_of<A: SessionAccess>(access: &A, tab: &TabRef) -> Result<Vec<(PathBuf, 
 
 /// **The gate, before a save holds its tab** (review round 1): a look can take seconds, and edits shouldn't be frozen for it. The save asks again
 /// once it holds the tab ([`save_refusal`]), which is then answered from what this kept.
-pub fn refusal_for<A: SessionAccess>(access: &A, tab: &TabRef) -> Result<Option<AgentError>, AgentError> {
+pub fn refusal_for<A: SessionAccess>(access: &A, tab: &TabRef, keys: Option<&crate::keys::PersonsKeys>) -> Result<Option<AgentError>, AgentError> {
     let files = files_of(access, tab)?;
-    Ok(refusal_among(files.iter().map(|(path, stamp, added)| (path.as_path(), *stamp, *added))))
+    Ok(refusal_among(files.iter().map(|(path, stamp, added)| (path.as_path(), *stamp, *added)), keys))
 }
 
 /// **The gate for a save,** of the file and of every PDF its pages were added from, as a copied page is written from lopdf's reading of its file too.
 /// A refusal names which file and what differs; nothing's been written.
-pub fn save_refusal(snapshot: &recto_session::SaveSnapshot) -> Option<AgentError> {
+pub fn save_refusal(snapshot: &recto_session::SaveSnapshot, keys: Option<&crate::keys::PersonsKeys>) -> Option<AgentError> {
     let own = std::iter::once((&*snapshot.path, snapshot.stamp, false));
     let added = snapshot.added.iter().map(|added| (&*added.path, added.stamp, true));
-    refusal_among(own.chain(added))
+    refusal_among(own.chain(added), keys)
 }
 
-fn refusal_among<'a>(files: impl Iterator<Item = (&'a Path, Option<FileStamp>, bool)>) -> Option<AgentError> {
+fn refusal_among<'a>(files: impl Iterator<Item = (&'a Path, Option<FileStamp>, bool)>, keys: Option<&crate::keys::PersonsKeys>) -> Option<AgentError> {
     files.into_iter().find_map(|(path, stamp, added)| {
         // A file with no stamp, or that's another version than the session has, is refused by the save itself: no look is spent on it. One that
         // can't be looked at just now isn't skipped: it can't be checked (review round 2).
         let stamp = stamp?;
+        let password = if added {
+            None
+        } else {
+            keys.and_then(|keys| keys.for_identity((stamp.device, stamp.inode)))
+        };
         let disagreement = match recto_platform::file_stamp(path) {
             Ok(now) if now != stamp => return None,
-            Ok(_) => check(path, stamp)?,
+            Ok(_) => check_with_password(path, stamp, password)?,
             Err(_) => Disagreement::Unchecked,
         };
         let message = if added {
@@ -343,7 +352,16 @@ fn run_look(path: &Path, stamp: FileStamp, looker: Box<Looker>, done: Option<Box
 /// **What a save asks,** on its own thread: the answer for this version of the file. One kept is the answer, unless it was only about the moment;
 /// a look under way for it is waited for, up to [`LOOK_DEADLINE`]; otherwise it's looked at now, which counts toward the window's cap.
 pub fn check(path: &Path, stamp: FileStamp) -> Option<Disagreement> {
-    check_by(path, stamp, Box::new(look_at))
+    check_with_password(path, stamp, None)
+}
+
+/// [`check`] with an optional password from the person's keyring so encrypted PDFs are genuinely compared by both readers.
+pub fn check_with_password(path: &Path, stamp: FileStamp, password: Option<Arc<recto_core::Password>>) -> Option<Disagreement> {
+    check_by(
+        path,
+        stamp,
+        Box::new(move |path, stamp, deadline| look_at_with_password(path, stamp, password, deadline)),
+    )
 }
 
 fn check_by(path: &Path, stamp: FileStamp, looker: Box<Looker>) -> Option<Disagreement> {
@@ -377,7 +395,22 @@ fn check_until(path: &Path, stamp: FileStamp, deadline: Instant, looker: Box<Loo
 /// **What the window asks:** the answer for this version if it's known, whatever it is; if not, `None`, and the look starts on a thread of its own,
 /// calling `done` once it's known. One look per version, and at most [`LOOKS_AT_ONCE`] at once: past that, `None` until one ends.
 pub fn known_or_start(path: &Path, stamp: FileStamp, done: impl FnOnce() + Send + 'static) -> Option<Option<Disagreement>> {
-    match known_or_start_by(path, stamp, Box::new(look_at), Box::new(done)) {
+    known_or_start_with_password(path, stamp, None, done)
+}
+
+/// [`known_or_start`] with an optional password from the person's keyring.
+pub fn known_or_start_with_password(
+    path: &Path,
+    stamp: FileStamp,
+    password: Option<Arc<recto_core::Password>>,
+    done: impl FnOnce() + Send + 'static,
+) -> Option<Option<Disagreement>> {
+    match known_or_start_by(
+        path,
+        stamp,
+        Box::new(move |path, stamp, deadline| look_at_with_password(path, stamp, password, deadline)),
+        Box::new(done),
+    ) {
         Ask::Known(answer) => Some(answer),
         Ask::Started | Ask::Busy => None,
     }
@@ -696,13 +729,13 @@ mod tests {
         let gone = std::path::Path::new("/nowhere/at/all.pdf");
         let before = LOOKS_RUN.load(std::sync::atomic::Ordering::SeqCst);
         for added in [false, true] {
-            let refused = refusal_among([(gone, Some(stamp), added)].into_iter()).expect("refused");
+            let refused = refusal_among([(gone, Some(stamp), added)].into_iter(), None).expect("refused");
             assert_eq!(refused.code, "parsers_disagree", "{}", refused.message);
             assert!(refused.next.contains("again"), "{}", refused.next);
         }
         let other = FileStamp { size: stamp.size + 1, ..stamp };
         assert!(
-            refusal_among([(file.0.as_path(), Some(other), false)].into_iter()).is_none(),
+            refusal_among([(file.0.as_path(), Some(other), false)].into_iter(), None).is_none(),
             "another version: the save's to refuse"
         );
         assert_eq!(LOOKS_RUN.load(std::sync::atomic::Ordering::SeqCst), before, "and no look was spent on either");
@@ -739,7 +772,7 @@ mod tests {
         let incoming = file.0.with_extension("incoming");
         std::fs::write(&incoming, recto_testpdf::pages(&page(5))).expect("the new version");
         std::fs::rename(&incoming, &file.0).expect("put in place");
-        let answer = look_with(&mut doc, stamp, Instant::now() + LOOK_DEADLINE);
+        let answer = look_with(&mut doc, stamp, None, Instant::now() + LOOK_DEADLINE);
         doc.kill_worker();
         assert_eq!(answer, Some(Disagreement::Unchecked), "about the moment, not the file");
     }

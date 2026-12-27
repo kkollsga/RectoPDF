@@ -406,20 +406,23 @@ pub fn reconcile(inner: &Inner, synced: &mut Synced, events: &mut Vec<Event>) {
 fn save_state_now(inner: &Inner, reading: &crate::model::ReadingFacts) -> crate::saving::SaveState {
     let core_queue = Arc::clone(&inner.core);
     let save_ui = inner.tools.save_ui();
+    let password = reading.file.as_ref().and_then(|(_, _, stamp)| inner.keys.get((stamp.device, stamp.inode)));
     let signature = if reading.edited {
         reading
             .file
             .as_ref()
-            .and_then(|(id, path, stamp)| save_ui.signature_facts(*id, path, *stamp, move || core_queue.push(CoreCall::Reconcile)))
+            .and_then(|(id, path, stamp)| {
+                save_ui.signature_facts_with_password(*id, path, *stamp, password.clone(), move || core_queue.push(CoreCall::Reconcile))
+            })
             .unwrap_or_default()
     } else {
         recto_core::save::SignatureFacts::default()
     };
     let core_queue = Arc::clone(&inner.core);
-    save_ui.save_state(
+    save_ui.save_state_with_password(
         signature,
         reading.needs_rewrite,
-        reading.protected,
+        password,
         reading
             .file
             .as_ref()

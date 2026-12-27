@@ -457,7 +457,7 @@ impl Context<'_> {
 pub(crate) fn dest_top(items: &[Object]) -> Option<f32> {
     let number = |at: usize| match items.get(at) {
         Some(Object::Integer(value)) => Some(*value as f32),
-        Some(Object::Real(value)) => Some(*value),
+        Some(Object::Real(value)) => Some(*value as f32),
         _ => None,
     };
     let top = match items.get(1) {
@@ -589,7 +589,7 @@ fn dict_at(reader: &IndexedReader, id: ObjectId) -> Option<Dictionary> {
 fn number_of(reader: &IndexedReader, object: &Object) -> Option<f32> {
     match deref(reader, object)? {
         Object::Integer(value) => Some(value as f32),
-        Object::Real(value) => Some(value),
+        Object::Real(value) => Some(value as f32),
         _ => None,
     }
 }

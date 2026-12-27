@@ -31,6 +31,11 @@ impl PersonsKeys {
         Self(Arc::new(by_identity))
     }
 
+    /// **The password typed for this file identity** (`(device, inode)`), when verified against a file's stamp.
+    pub fn for_identity(&self, identity: (u64, u64)) -> Option<Arc<Password>> {
+        (self.0)(identity)
+    }
+
     /// **The password typed for this open file,** by the file's own identity: not for whatever is at its path now. None for a file nobody typed one for,
     /// or one whose identity can't be read.
     pub fn for_file(&self, file: &std::fs::File) -> Option<Arc<Password>> {

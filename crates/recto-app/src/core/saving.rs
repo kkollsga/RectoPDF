@@ -61,6 +61,12 @@ impl SaveSupport for AppSaving {
         self.saver.write_soon();
     }
 
+    fn remember_password(&self, identity: (u64, u64), password: Arc<recto_core::Password>) {
+        if let Some(inner) = self.saver.inner() {
+            inner.keys.set(identity, password);
+        }
+    }
+
     fn step(&self, _tab: TabId, step: SaveStep) {
         #[cfg(test)]
         if matches!(step, SaveStep::Writing) {

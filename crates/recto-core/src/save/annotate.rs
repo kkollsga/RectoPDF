@@ -532,7 +532,7 @@ fn annotation(frame: Frame, rects: &[[f32; 4]]) -> Option<Made> {
     let points = quads.iter().flatten();
     let (left, bottom) = points.clone().fold((f32::MAX, f32::MAX), |(l, b), (x, y)| (l.min(*x), b.min(*y)));
     let (right, top) = points.fold((f32::MIN, f32::MIN), |(r, t), (x, y)| (r.max(*x), t.max(*y)));
-    let rect = Object::Array([left, bottom, right, top].map(Object::Real).to_vec());
+    let rect = Object::Array([left, bottom, right, top].map(Object::from).to_vec());
     let [red, green, blue] = [16, 8, 0].map(|shift| ((HIGHLIGHT_RGB >> shift) & 0xFF) as f32 / 255.0);
     let mut content = format!("/G0 gs {} {} {} rg\n", number(red), number(green), number(blue));
     for [top_left, top_right, bottom_left, bottom_right] in &quads {
@@ -560,9 +560,9 @@ fn annotation(frame: Frame, rects: &[[f32; 4]]) -> Option<Made> {
     annotation.set("Rect", rect);
     annotation.set(
         "QuadPoints",
-        Object::Array(quads.iter().flatten().flat_map(|(x, y)| [Object::Real(*x), Object::Real(*y)]).collect()),
+        Object::Array(quads.iter().flatten().flat_map(|(x, y)| [Object::from(*x), Object::from(*y)]).collect()),
     );
-    annotation.set("C", Object::Array([red, green, blue].map(Object::Real).to_vec()));
+    annotation.set("C", Object::Array([red, green, blue].map(Object::from).to_vec()));
     // Printed, as a highlight on paper would be.
     annotation.set("F", Object::Integer(4));
     Some(Made {

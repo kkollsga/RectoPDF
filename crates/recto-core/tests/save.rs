@@ -1652,25 +1652,59 @@ fn encrypted_with_password(user_password: &str) -> Vec<u8> {
     out
 }
 
-/// Failure (2026-11-13, with the sleep files' rule for encrypted files): a file anyone may open with no password, encrypted for its permissions only, was
-/// refused with "This PDF is password-protected", which nobody asked it for, and a page added from one the same; and a file that does need a password was
-/// refused as damaged. Both are still refused, nothing written, and the words are true of each: only the one that needs a password says a password
-/// protects it, and the code an agent reads is `protected` for both.
+/// Failure (2026-11-13 / updated 2026-12-27 with encrypted save): a password-protected file opened without its password is refused with `protected`
+/// and a message mentioning password protection, while an unsupported-encryption error (`password: false`) says "encrypted" without mentioning a password.
+/// A permissions-only encrypted file (empty user password) now opens and saves while keeping its encryption.
 #[test]
 fn an_encrypted_file_is_refused_in_words_true_of_it() {
     let dir = Dir::new();
     let open_to_anyone = dir.write("open-to-anyone.pdf", &encrypted_with_password(""));
     let locked = dir.write("locked.pdf", &encrypted_with_password("right"));
-    let refused = |path: &Path| save::open_for_save(path).err().expect("an encrypted file isn't saved");
-    let (anyone, needs) = (refused(&open_to_anyone), refused(&locked));
-    assert_eq!((anyone.code(), needs.code()), ("protected", "protected"));
+
+    let needs = save::open_for_save(&locked)
+        .err()
+        .expect("a password-protected file without password isn't opened");
+    assert_eq!(needs.code(), "protected");
+    assert!(needs.message().to_lowercase().contains("password"), "{}", needs.message());
+
+    let anyone = SaveError::Protected { password: false };
+    assert_eq!(anyone.code(), "protected");
     assert!(!anyone.message().to_lowercase().contains("password"), "{}", anyone.message());
     assert!(
         anyone.message().contains("encrypted") && anyone.message().contains("Nothing was written"),
         "{}",
         anyone.message()
     );
-    assert!(needs.message().to_lowercase().contains("password"), "{}", needs.message());
+    // A permissions-only encrypted file opens without a password and saves while staying encrypted.
+    let reader = save::open_for_save(&open_to_anyone).expect("permissions-only encrypted opens");
+    assert!(reader.is_encrypted());
+    let stamp = recto_platform::file_stamp(&open_to_anyone).unwrap();
+    let page_list = [
+        PageRef {
+            source: 0,
+            page: 0,
+            quarter_turns: 1,
+        },
+        PageRef {
+            source: 0,
+            page: 1,
+            quarter_turns: 0,
+        },
+    ];
+    let request = SaveRequest {
+        path: &open_to_anyone,
+        stamp: Some(stamp),
+        file_pages: 2,
+        pages: &page_list,
+        added: &[],
+        highlights: &[],
+        highlights_gone: &[],
+    };
+    let outcome = save::save(&request, Target::Same, None, &mut save::NoHooks).expect("permissions-only encrypted saves");
+    assert_eq!(outcome.writer, Writer::Append);
+    let reopened = save::open_for_save(&open_to_anyone).expect("reopens after save");
+    assert!(reopened.is_encrypted(), "saved permissions-only file stays encrypted");
+
     // A page added from one says the same of it, by name.
     let added = |password: bool| {
         SaveError::AddedFileProtected {
@@ -1685,6 +1719,117 @@ fn an_encrypted_file_is_refused_in_words_true_of_it() {
         added(false)
     );
     assert!(added(true).to_lowercase().contains("password"), "{}", added(true));
+}
+
+/// Failure (2026-12-27): saving a password-protected PDF either fails, strips its encryption, or succeeds without the password.
+/// Verifies both append (rotate) and rewrite (delete page via Save As) preserve encryption and require the password on reopen.
+#[test]
+#[allow(clippy::disallowed_methods)] // Fixture setup with lopdf's eager writer; never over a user's file.
+fn encrypted_save_and_save_as_preserve_encryption_and_refuse_without_password() {
+    let dir = Dir::new();
+    let mut doc = lopdf::Document::load_mem(&pages(&[
+        Page::new(text_lines(&["one"])),
+        Page::new(text_lines(&["two"])),
+        Page::new(text_lines(&["three"])),
+    ]))
+    .unwrap();
+    doc.trailer.set(
+        "ID",
+        Object::Array(vec![
+            Object::String(b"0123456789abcdef".to_vec(), lopdf::StringFormat::Hexadecimal),
+            Object::String(b"fedcba9876543210".to_vec(), lopdf::StringFormat::Hexadecimal),
+        ]),
+    );
+    let state = lopdf::EncryptionState::try_from(lopdf::EncryptionVersion::V2 {
+        document: &doc,
+        owner_password: "owner",
+        user_password: "right",
+        key_length: 128,
+        permissions: lopdf::Permissions::PRINTABLE | lopdf::Permissions::MODIFIABLE,
+    })
+    .unwrap();
+    doc.encrypt(&state).unwrap();
+    let mut encrypted = Vec::new();
+    doc.save_to(&mut encrypted).unwrap();
+    let file = dir.write("secret.pdf", &encrypted);
+    let stamp = recto_platform::file_stamp(&file).unwrap();
+
+    // Rotate page 0 (append path).
+    let rotated = [
+        PageRef {
+            source: 0,
+            page: 0,
+            quarter_turns: 1,
+        },
+        PageRef {
+            source: 0,
+            page: 1,
+            quarter_turns: 0,
+        },
+        PageRef {
+            source: 0,
+            page: 2,
+            quarter_turns: 0,
+        },
+    ];
+    let request = SaveRequest {
+        path: &file,
+        stamp: Some(stamp),
+        file_pages: 3,
+        pages: &rotated,
+        added: &[],
+        highlights: &[],
+        highlights_gone: &[],
+    };
+
+    // Without password: refused, bytes unchanged.
+    assert_eq!(
+        save::save(&request, Target::Same, None, &mut save::NoHooks),
+        Err(SaveError::Protected { password: true })
+    );
+    assert_eq!(std::fs::read(&file).unwrap(), encrypted);
+
+    // With password: append succeeds, stays encrypted, page 0 rotated 90°.
+    let pw = recto_core::Password::new("right").unwrap();
+    let outcome = save::save_with_password(&request, Some(&pw), Target::Same, None, &mut save::NoHooks).expect("encrypted append save");
+    assert_eq!(outcome.writer, Writer::Append);
+    assert_eq!(save::open_for_save(&file).err(), Some(SaveError::Protected { password: true }));
+    let reopened = save::open_for_save_with_password(&file, Some(pw.bytes())).expect("reopens with password");
+    assert!(reopened.is_encrypted());
+    assert_eq!(reopened.page_map().unwrap().len(), 3);
+    let p0 = reopened.resolve_object(reopened.page_map().unwrap().get(0).unwrap().id()).unwrap();
+    assert_eq!(p0.as_dict().unwrap().get(b"Rotate").unwrap().as_i64().unwrap(), 90);
+
+    // Delete page 1 via Save As (rewrite path).
+    let stamp2 = outcome.stamp.unwrap();
+    let copy_path = dir.0.join("secret-copy.pdf");
+    let deleted = [
+        PageRef {
+            source: 0,
+            page: 0,
+            quarter_turns: 0,
+        },
+        PageRef {
+            source: 0,
+            page: 2,
+            quarter_turns: 0,
+        },
+    ];
+    let rewrite_req = SaveRequest {
+        path: &file,
+        stamp: Some(stamp2),
+        file_pages: 3,
+        pages: &deleted,
+        added: &[],
+        highlights: &[],
+        highlights_gone: &[],
+    };
+    let outcome2 = save::save_with_password(&rewrite_req, Some(&pw), Target::NewFile(&copy_path), None, &mut save::NoHooks).expect("encrypted rewrite save-as");
+    assert_eq!(outcome2.writer, Writer::Rewrite);
+    assert_eq!(save::open_for_save(&copy_path).err(), Some(SaveError::Protected { password: true }));
+    let reopened2 = save::open_for_save_with_password(&copy_path, Some(pw.bytes())).expect("copy reopens with password");
+    assert!(reopened2.is_encrypted());
+    assert_eq!(reopened2.page_map().unwrap().len(), 2);
 }
 
 /// Two pages sharing one named `/Annots` list with a link in it; the second turned a quarter and cropped.

@@ -161,7 +161,7 @@ fn highlights_at(reader: &IndexedReader, entry: &lopdf::PageMapEntry, limits: Li
 fn number(reader: &IndexedReader, object: &Object) -> Option<f32> {
     match deref(reader, object)? {
         Object::Integer(value) => Some(value as f32),
-        Object::Real(value) => Some(value),
+        Object::Real(value) => Some(value as f32),
         _ => None,
     }
     .filter(|value| value.is_finite())

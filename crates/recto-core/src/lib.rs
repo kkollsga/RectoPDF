@@ -319,7 +319,16 @@ fn open_document_file(path: &Path) -> Result<std::fs::File, OpenError> {
 
 /// Opens a file for the lazy reader, through the file wall ([`open_source`]).
 fn open_reader(path: &Path) -> Result<IndexedReader, OpenError> {
-    checked_reader(IndexedReader::open(open_source(path)?))
+    open_reader_with_password(path, None)
+}
+
+/// [`open_reader`] with an optional password for encrypted PDFs.
+pub(crate) fn open_reader_with_password(path: &Path, password: Option<&[u8]>) -> Result<IndexedReader, OpenError> {
+    let options = lopdf::IndexedReaderOptions {
+        password: password.map(<[u8]>::to_vec),
+        ..lopdf::IndexedReaderOptions::default()
+    };
+    checked_reader(IndexedReader::open_with_options(open_source(path)?, options))
 }
 
 /// [`open_reader`] with a small cache of objects and object streams, for one read that resolves many objects packed in the same streams, as a page of links does: without it each is a fresh inflate of its stream. It lives as long as the reader, which is one read.

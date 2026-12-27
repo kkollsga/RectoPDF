@@ -18,8 +18,8 @@ name = "recto-headings"
 path = "src/main.rs"
 
 [dependencies]
-# The owner's library, at its published 0.1.7 commit, with no Python and no OCR. Its own lopdf pin is taken to RectoPDF's by the patch below.
-distillpdf = { git = "https://github.com/kkollsga/distillPDF", rev = "fbf5b22f641982a41374507466aafdb615fbf512", default-features = false }
+# The owner's library, synced to lopdf 0.48 (`4707b4f`), with no Python and no OCR.
+distillpdf = { git = "https://github.com/kkollsga/distillPDF", rev = "f8636d36cae98b29b9233aacd86eb15e99e369ac", default-features = false }
 recto-index = { path = "../recto-index" }
 recto-platform = { path = "../recto-platform" }
 serde_json = { version = "1", default-features = false, features = ["std", "float_roundtrip"] }
@@ -50,7 +50,4 @@ recto-testpdf = { path = "../recto-testpdf" }
 # The sample example prints a file's own contents beside the generated ones.
 recto-core = { path = "../recto-core" }
 
-# distillPDF pins lopdf `0e89b89`; RectoPDF's crates are on `e5f4971`, the fork's `main`. One lopdf here, as `tests/lockfile.rs` holds: distillPDF's is
-# taken to the app's commit. The URL names `www.github.com`, which GitHub sends on to the same repository, because Cargo won't patch a source to itself.
-[patch."https://github.com/kkollsga/lopdf.git"]
-lopdf = { git = "https://www.github.com/kkollsga/lopdf.git", rev = "e5f497163b364fae5217f9b1288ccacd39a9870a" }
+# Both distillPDF and RectoPDF pin `4707b4f` on `https://github.com/kkollsga/lopdf.git`, so Cargo unifies them into one `lopdf` package (verified by `tests/lockfile.rs`).

@@ -28,8 +28,8 @@ recto-reader = { path = "crates/recto-reader" }
 recto-indexer = { path = "crates/recto-indexer" }
 recto-testpdf = { path = "crates/recto-testpdf" }
 recto-update = { path = "crates/recto-update" }
-# The owner's fork, on lopdf 0.47: its lazy IndexedReader, append writer and streaming rewrite (its `main` at `e5f4971`: the streaming rewrite, usage rights removed in place, and blank signature fields kept through a rewrite). Pinned to a revision so builds repeat.
-lopdf = { git = "https://github.com/kkollsga/lopdf.git", rev = "e5f497163b364fae5217f9b1288ccacd39a9870a", default-features = false }
+# The owner's fork, on lopdf 0.48 (synced with upstream 1f9e13d): its lazy IndexedReader, append writer, streaming rewrite, and compartmentalized encrypted save (`4707b4f`). `saslprep` keeps ISO 32000-2 Unicode AES-256 password normalization. Pinned to a revision so builds repeat.
+lopdf = { git = "https://github.com/kkollsga/lopdf.git", rev = "4707b4fb4b01896488352b00b6d8a148f93ab154", default-features = false, features = ["saslprep"] }
 serde = { version = "1", default-features = false, features = ["derive", "std"] }
 serde_json = { version = "1", default-features = false, features = ["std", "float_roundtrip"] }
 libc = { version = "0.2", default-features = false }

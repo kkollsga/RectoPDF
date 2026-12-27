@@ -478,7 +478,12 @@ pub(crate) fn value_is_signature(reader: &IndexedReader, field: &Dictionary) -> 
 /// which is what the rewrite refuses by: so Save is off exactly when a save over the file would be refused. Reads the whole file, so never on the UI thread or the
 /// session's. A file that won't open says nothing.
 pub fn signature_facts_of(path: &Path) -> Result<SignatureFacts, OpenError> {
-    let reader = crate::open_reader(path)?;
+    signature_facts_of_with_password(path, None)
+}
+
+/// [`signature_facts_of`] with an optional password for encrypted PDFs.
+pub fn signature_facts_of_with_password(path: &Path, password: Option<&[u8]>) -> Result<SignatureFacts, OpenError> {
+    let reader = crate::open_reader_with_password(path, password)?;
     let mut facts = signature_facts(&reader);
     facts.signed |= persons_signature(&reader);
     Ok(facts)

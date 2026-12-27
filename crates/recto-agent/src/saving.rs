@@ -68,6 +68,8 @@ pub trait SaveSupport: Sync {
     fn keep_pages(&self, _tab: TabId, _original: &Path, _target: FileStamp, _pages: &[u32]) -> Option<recto_session::edit::AddedSource> {
         None
     }
+    /// Registers the person's password under the newly saved file's `(device, inode)` identity so the tab stays unlocked after atomic replace or Save As.
+    fn remember_password(&self, _identity: (u64, u64), _password: std::sync::Arc<recto_core::Password>) {}
     /// How a save is going, for progress on a big file.
     fn step(&self, _tab: TabId, _step: SaveStep) {}
 }
@@ -318,9 +320,10 @@ pub fn save<A: SessionAccess>(access: &A, actor: Actor, tab: &TabRef, to: &SaveT
         }
     }
     let to = &to;
+    let persons_keys = access.persons_keys(actor);
     // The agreement gate (SPEC section 3), before the tab's held, as a look can take seconds (review round 1); asked again below, from what this kept.
     let something = matches!(to, SaveTo::As { .. }) || access.with(|s| select(s, tab).map(|id| s.lists().is_edited(id)))?;
-    if something && let Some(refusal) = crate::agreement::refusal_for(access, tab)? {
+    if something && let Some(refusal) = crate::agreement::refusal_for(access, tab, persons_keys.as_ref())? {
         return Err(refusal);
     }
     let (id, snapshot) = access.with(|s| {
@@ -339,10 +342,14 @@ pub fn save<A: SessionAccess>(access: &A, actor: Actor, tab: &TabRef, to: &SaveT
         note_starting(support, &snapshot.path, snapshot.stamp, &SaveTo::Same);
     }
     // The agreement gate again, now the tab's held: anything added since is looked at, the rest is what was kept.
-    if let Some(refusal) = crate::agreement::save_refusal(&snapshot) {
+    if let Some(refusal) = crate::agreement::save_refusal(&snapshot, persons_keys.as_ref()) {
         drop(ending);
         return Err(refusal);
     }
+    let password = persons_keys
+        .as_ref()
+        .zip(snapshot.stamp)
+        .and_then(|(keys, stamp)| keys.for_identity((stamp.device, stamp.inode)));
     let (pages, added, highlights) = request_parts(&snapshot);
     let request = SaveRequest {
         path: &snapshot.path,
@@ -382,23 +389,45 @@ pub fn save<A: SessionAccess>(access: &A, actor: Actor, tab: &TabRef, to: &SaveT
         kept: None,
         actor,
     };
-    let saved = recto_core::save::save(&request, target, backups.as_deref(), &mut hooks);
+    let saved = recto_core::save::save_with_password(&request, password.as_deref(), target, backups.as_deref(), &mut hooks);
     let kept = hooks.kept.take();
     let outcome = match saved {
         Ok(outcome) => outcome,
-        Err(SaveError::RewriteNotAllowed) => {
-            drop(ending);
-            return Err(Rewrite::WritesAnew.refusal());
-        }
-        Err(SaveError::SignedNeedsCopy) if onto_itself => {
-            drop(ending);
-            return Err(AgentError::new(Code::SIGNED_ORIGINAL, "This document is signed, so it isn't saved over, even by Save As onto its own name. Choose another name for the new copy, which won't be signed. Nothing was written, and the original keeps its signature.", exit::FAILED).then("Choose a new name: `recto save-as --out <new.pdf>`."));
-        }
         Err(error) => {
             drop(ending);
-            return Err(from_save(&as_said(error, &request, to)));
+            return Err(map_save_error(error, &request, to, onto_itself));
         }
     };
+    Ok(finish_save(access, actor, id, &snapshot, outcome, kept, password, to, &ending, support, events))
+}
+
+fn map_save_error(error: SaveError, request: &SaveRequest<'_>, to: &SaveTo, onto_itself: bool) -> AgentError {
+    match error {
+        SaveError::RewriteNotAllowed => Rewrite::WritesAnew.refusal(),
+        SaveError::SignedNeedsCopy if onto_itself => AgentError::new(
+            Code::SIGNED_ORIGINAL,
+            "This document is signed, so it isn't saved over, even by Save As onto its own name. Choose another name for the new copy, which won't be signed. Nothing was written, and the original keeps its signature.",
+            exit::FAILED,
+        )
+        .then("Choose a new name: `recto save-as --out <new.pdf>`."),
+        error => from_save(&as_said(error, request, to)),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finish_save<A: SessionAccess>(
+    access: &A,
+    actor: Actor,
+    id: TabId,
+    snapshot: &recto_session::SaveSnapshot,
+    outcome: SaveOutcome,
+    kept: Option<recto_session::edit::AddedSource>,
+    password: Option<std::sync::Arc<recto_core::Password>>,
+    to: &SaveTo,
+    ending: &Ending<'_, A>,
+    support: Option<&dyn SaveSupport>,
+    events: &mut Vec<Event>,
+) -> Value {
     let saved_as = match to {
         SaveTo::Same => None,
         SaveTo::As { out, .. } => Some(out.clone()),
@@ -407,6 +436,10 @@ pub fn save<A: SessionAccess>(access: &A, actor: Actor, tab: &TabRef, to: &SaveT
     let stamp = outcome
         .stamp
         .or_else(|| recto_platform::file_stamp(saved_as.as_deref().unwrap_or(&snapshot.path)).ok());
+    // Atomic replace or Save As gives the saved file a new inode; carry the person's in-memory password over to it before the tab reconciles or re-renders.
+    if let (Some(support), Some(password), Some(new_stamp)) = (support, password, stamp) {
+        support.remember_password((new_stamp.device, new_stamp.inode), password);
+    }
     let data = access.with(|s| {
         let rolled_off = match stamp {
             Some(now) => {
@@ -425,7 +458,7 @@ pub fn save<A: SessionAccess>(access: &A, actor: Actor, tab: &TabRef, to: &SaveT
         support.after_save(id);
         note_landed(support, &snapshot.path, saved_as.as_deref(), stamp, outcome.backup.as_deref());
     }
-    Ok(data)
+    data
 }
 
 /// Tells the host the save is about to write (`SaveNote::Starting`), naming where a Save As or a Replace is going (sent twice for those: the source first, then with

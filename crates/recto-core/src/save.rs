@@ -117,18 +117,20 @@ fn file_label(path: &Path) -> String {
 
 /// Opens a file the way a save reads it: with the 1 MiB limit on an object. One that can't be opened can't be read.
 pub fn open_for_save(path: &Path) -> Result<IndexedReader, SaveError> {
+    open_for_save_with_password(path, None)
+}
+
+/// [`open_for_save`] with an optional password for saving encrypted PDFs while preserving their encryption.
+pub fn open_for_save_with_password(path: &Path, password: Option<&[u8]>) -> Result<IndexedReader, SaveError> {
     // Through the file wall, as every read of a document by its path is: a page added from a file with no name, or from `/dev`, can't be read.
     let file = recto_platform::document_file::open(path).map_err(|_| SaveError::Unreadable)?;
     let source = FileSource::from_file(file).map_err(|_| SaveError::Unreadable)?;
     let options = IndexedReaderOptions {
         object_bytes: SAVE_OBJECT_BYTES,
+        password: password.map(<[u8]>::to_vec),
         ..IndexedReaderOptions::default()
     };
-    let reader = IndexedReader::open_with_options(source, options).map_err(refused_on_open)?;
-    if reader.is_encrypted() {
-        return Err(SaveError::Protected { password: false });
-    }
-    Ok(reader)
+    IndexedReader::open_with_options(source, options).map_err(refused_on_open)
 }
 
 mod annotate;
@@ -140,7 +142,7 @@ pub use in_memory::{HIGHLIGHTS_DONT_HOLD, highlights_in_memory, plan_in_memory, 
 mod copying;
 mod streams;
 mod temps;
-pub use crate::signatures::{SignatureFacts, persons_signature, signature_facts, signature_facts_of};
+pub use crate::signatures::{SignatureFacts, persons_signature, signature_facts, signature_facts_of, signature_facts_of_with_password};
 pub use backups::{backup_name, backup_of, keep_backup, prune_backups};
 use catalog::{catalog_additions, update_catalog};
 use copying::*;
@@ -294,13 +296,26 @@ impl SaveHooks for NoHooks {
 
 /// **Saves the document as edited.** Checks every page against the real files, decides the writer, writes beside the target, reads the result back, lets the caller note it, and moves it into place. `backups` is where the one backup of an original goes on its first save over itself.
 pub fn save(request: &SaveRequest<'_>, target: Target<'_>, backups: Option<&Path>, hooks: &mut dyn SaveHooks) -> Result<SaveOutcome, SaveError> {
+    save_with_password(request, None, target, backups, hooks)
+}
+
+/// [`save`] with an optional password for saving encrypted PDFs while preserving their encryption.
+/// The password never lives in [`SaveRequest`] (which is `Debug`) and is only passed by the person's own route.
+pub fn save_with_password(
+    request: &SaveRequest<'_>,
+    password: Option<&crate::Password>,
+    target: Target<'_>,
+    backups: Option<&Path>,
+    hooks: &mut dyn SaveHooks,
+) -> Result<SaveOutcome, SaveError> {
     hooks.step(SaveStep::Checking);
     // With no stamp nothing can say the file is still the one the edits are about, so it isn't saved from.
     let known = request.stamp.ok_or(SaveError::FileChanged)?;
     let unchanged =
         || recto_platform::file_stamp(request.path).is_ok_and(|now| now.same_contents(known) && now.inode == known.inode && now.device == known.device);
     unchanged().then_some(()).ok_or(SaveError::FileChanged)?;
-    let reader = open_for_save(request.path)?;
+    let password_bytes = password.map(crate::Password::bytes);
+    let reader = open_for_save_with_password(request.path, password_bytes)?;
     // Looked at again once it's open: a file swapped in between the look and the open would be read as this one. The writer then checks that what it opened is
     // what's at the path, so what it writes from is the file the tab knows.
     unchanged().then_some(()).ok_or(SaveError::FileChanged)?;
@@ -358,6 +373,21 @@ pub fn save(request: &SaveRequest<'_>, target: Target<'_>, backups: Option<&Path
     };
     hooks.step(SaveStep::Writing);
     pause_for_a_kill("writing");
+    write_prepared_save(
+        (&reader, &map, &sources),
+        (request, password_bytes, target, writer),
+        (&plan, &removed, backup),
+        hooks,
+    )
+}
+
+fn write_prepared_save(
+    (reader, map, sources): (&IndexedReader, &lopdf::PageMap, &[Opened]),
+    (request, password_bytes, target, writer): (&SaveRequest<'_>, Option<&[u8]>, Target<'_>, Writer),
+    (plan, removed, backup): (&Plan, &[usize], Option<PathBuf>),
+    hooks: &mut dyn SaveHooks,
+) -> Result<SaveOutcome, SaveError> {
+    let copy = target != Target::Same;
     let destination = match target {
         Target::Same => AppendDestination::SameFile(request.path),
         Target::NewFile(path) => AppendDestination::NewFile(path),
@@ -377,7 +407,7 @@ pub fn save(request: &SaveRequest<'_>, target: Target<'_>, backups: Option<&Path
             Target::NewFile(_) | Target::Replace(_) => recto_platform::local::carry_origin(&original, written),
         };
         attributes_missed.set(!matches!(carried, Ok(0)));
-        plan.check_written(written, &expected.borrow(), (&reader, &map, request.pages, writer))?;
+        plan.check_written(written, &expected.borrow(), (reader, map, request.pages, writer), password_bytes)?;
         let stamp = recto_platform::file_stamp(written)?;
         prepared_stamp = Some(stamp);
         let mut hooks = hooks_cell.borrow_mut();
@@ -392,11 +422,11 @@ pub fn save(request: &SaveRequest<'_>, target: Target<'_>, backups: Option<&Path
     let outcome = match writer {
         Writer::Append => {
             let options = AppendOptions::new().prepare_replacement(prepare);
-            let appended = lopdf::append_atomically(&reader, destination, options, |writer| {
+            let appended = lopdf::append_atomically(reader, destination, options, |writer| {
                 // The temporary file exists here, with the original copied into it and the update not yet written.
                 pause_for_a_kill("copying");
                 let began = writer.position();
-                match plan.write(&reader, &sources, &mut AppendSink { writer, began }) {
+                match plan.write(reader, sources, &mut AppendSink { writer, began }) {
                     Ok(ids) => {
                         *expected.borrow_mut() = ids;
                         Ok(())
@@ -437,11 +467,11 @@ pub fn save(request: &SaveRequest<'_>, target: Target<'_>, backups: Option<&Path
             };
             let options = RewriteOptions::new().policy(policy).prepare_replacement(prepare);
             let cap = plan.append_cap.min(MAX_REWRITE_HELD_BYTES);
-            let rewritten = lopdf::rewrite_atomically(&reader, destination, options, |changes| {
-                for index in &removed {
+            let rewritten = lopdf::rewrite_atomically(reader, destination, options, |changes| {
+                for index in removed {
                     changes.remove_page(*index);
                 }
-                match plan.write(&reader, &sources, &mut RewriteSink { changes, held: 0, cap }) {
+                match plan.write(reader, sources, &mut RewriteSink { changes, held: 0, cap }) {
                     Ok(ids) => {
                         *expected.borrow_mut() = ids;
                         Ok(())
@@ -1406,9 +1436,10 @@ impl Plan {
         written: &Path,
         expected: &[ObjectId],
         (original, map, pages, writer): (&IndexedReader, &lopdf::PageMap, &[PageRef], Writer),
+        password: Option<&[u8]>,
     ) -> std::io::Result<()> {
         let bad = |what: &str| std::io::Error::new(std::io::ErrorKind::InvalidData, what.to_string());
-        let reader = open_for_save(written).map_err(|_| bad("doesn't open"))?;
+        let reader = open_for_save_with_password(written, password).map_err(|_| bad("doesn't open"))?;
         let written_map = reader.page_map().map_err(|_| bad("no page tree"))?;
         if written_map.len() != expected.len() || written_map.iter().zip(expected).any(|(entry, id)| entry.id() != *id) {
             return Err(bad("pages out of place"));

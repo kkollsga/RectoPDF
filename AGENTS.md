@@ -42,8 +42,8 @@ Read this first. `docs/agent-instructions/rust_app_development.md` is the owner'
 - **Never `git stash`** (shared across all worktrees). Set work aside with a temporary commit on your branch. Never `git switch --orphan`, never `git add -A` without checking `git status`, and check commit sizes before pushing.
 - **Pushing `main` of `kkollsga/RectoPDF`:** coordinator pushes automatically after each merge that passes `tools/check.sh --full` (enforced by `tools/hooks/pre-push`; never `--no-verify`). Workers commit on their own branch with their trailer and never push or merge; coordinator merges with `--no-ff`.
 - **Merge gate (2026-11-12):** merge on local `CHECK_ALL=1 tools/check.sh --full` plus `tools/check.sh --like-ci` for lifecycle/launch/quit/update/sleep changes. GitHub CI runs post-push and is watched by `tools/push-main.sh`; real CI failures are fixed before the next merge.
-- **Needs owner go-ahead each time:** force-pushing, pushing non-`main` branches, modifying/pushing the lopdf fork, creating repos, tagging, publishing.
-- **lopdf fork requests** (owner, 2026-11-16): write one markdown file in `/Volumes/EksternalHome/Koding/Rust/lopdf-lazy-engine/inbox/unread/` with evidence, call sites, constraints, and what's needed. Never modify, commit or push that checkout from here.
+- **Needs owner go-ahead each time:** force-pushing, pushing non-`main` branches, creating repos, tagging, publishing.
+- **lopdf fork (`/Volumes/EksternalHome/Koding/Rust/lopdf-lazy-engine`)** (owner, 2026-12-27, replacing 2026-11-16 inbox rule): we own the fork and may update it directly when authorized for the task (no inbox request needed). Keep all fork additions strictly compartmentalized in dedicated modules with minimal hooks in upstream files so syncing with upstream `J-F-Liu/lopdf` stays clean and maintainable.
 
 ## Workflow & quality
 - **Impatient developers** (owner, 2026-11-13): keep pace up without trading away checks, seeded proofs, rules 5–6, access levels, or owner decisions. Check quiet workers within 30 min; state dates and call slips immediately with cause and new date.

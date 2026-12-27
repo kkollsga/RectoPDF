@@ -31,7 +31,7 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 /// What made the candidates the blocks were mapped from: the pinned distillPDF and the scan. `recto-headings`'s `lockfile` test holds that the pin still starts with this revision.
-pub const BLOCKS_RULES: &str = "distillpdf fbf5b22 typography";
+pub const BLOCKS_RULES: &str = "distillpdf f8636d3 typography";
 /// What stands for the mapping rule and the record format in the header's tag.
 const FORMAT_NAME: &str = "recto-blocks/2";
 /// What the header holds before its table: the tag, three counts, two tallies of eight, the bin's length and the corpus's retries.

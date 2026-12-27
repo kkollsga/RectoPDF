@@ -177,8 +177,18 @@ impl SaveUi {
     /// `None` when its readers agree or it isn't known yet. Not known starts the look off this thread (`recto_agent::agreement`), and `done` is
     /// called when it's known. The save asks again itself, so a file not known yet is still never saved from a disagreeing reading.
     pub fn disagreement(&self, file: Option<(&std::path::Path, FileStamp)>, done: impl FnOnce() + Send + 'static) -> Option<String> {
+        self.disagreement_with_password(file, None, done)
+    }
+
+    /// [`Self::disagreement`] with an optional password from the person's keyring.
+    pub fn disagreement_with_password(
+        &self,
+        file: Option<(&std::path::Path, FileStamp)>,
+        password: Option<Arc<recto_core::Password>>,
+        done: impl FnOnce() + Send + 'static,
+    ) -> Option<String> {
         let why = file
-            .and_then(|(path, stamp)| recto_agent::agreement::known_or_start(path, stamp, done))
+            .and_then(|(path, stamp)| recto_agent::agreement::known_or_start_with_password(path, stamp, password, done))
             .flatten()
             .and_then(|disagreement| greys_save(&disagreement).then(|| disagreement.message()));
         crate::lock(&self.disagreement).clone_from(&why);
@@ -186,8 +196,8 @@ impl SaveUi {
     }
 
     /// **What the window's Save is, for the tab showing:** off when a Save over the file would break a signature (Save As then makes an unsigned
-    /// copy, and the sheet says so) or when nothing can save the file: it's protected by its password, or its two readers disagree (Save As is off
-    /// too, and the tooltip says why, which comes first). `file` is the tab's file with edits to save, or `None`.
+    /// copy, and the sheet says so) or when its two readers disagree (Save As is off too, and the tooltip says why, which comes first). `file` is
+    /// the tab's file with edits to save, or `None`.
     pub fn save_state(
         &self,
         facts: recto_core::save::SignatureFacts,
@@ -196,13 +206,20 @@ impl SaveUi {
         file: Option<(&std::path::Path, FileStamp)>,
         done: impl FnOnce() + Send + 'static,
     ) -> SaveState {
-        let disagreement = if protected {
-            let why = Some(PROTECTED_SAVE_OFF.to_string());
-            crate::lock(&self.disagreement).clone_from(&why);
-            why
-        } else {
-            self.disagreement(file, done)
-        };
+        let _ = protected;
+        self.save_state_with_password(facts, needs_rewrite, None, file, done)
+    }
+
+    /// [`Self::save_state`] with an optional password from the person's keyring.
+    pub fn save_state_with_password(
+        &self,
+        facts: recto_core::save::SignatureFacts,
+        needs_rewrite: bool,
+        password: Option<Arc<recto_core::Password>>,
+        file: Option<(&std::path::Path, FileStamp)>,
+        done: impl FnOnce() + Send + 'static,
+    ) -> SaveState {
+        let disagreement = self.disagreement_with_password(file, password, done);
         let signed_off = save_needs_copy(facts, needs_rewrite);
         let tooltip = match (&disagreement, signed_off) {
             (Some(why), _) => why.clone(),
@@ -231,7 +248,25 @@ impl SaveUi {
         stamp: FileStamp,
         done: impl FnOnce() + Send + 'static,
     ) -> Option<recto_core::save::SignatureFacts> {
-        self.signature_facts_by(id, path, stamp, recto_core::save::signature_facts_of, done)
+        self.signature_facts_with_password(id, path, stamp, None, done)
+    }
+
+    /// [`Self::signature_facts`] with an optional password from the person's keyring.
+    pub fn signature_facts_with_password(
+        &self,
+        id: TabId,
+        path: &std::path::Path,
+        stamp: FileStamp,
+        password: Option<Arc<recto_core::Password>>,
+        done: impl FnOnce() + Send + 'static,
+    ) -> Option<recto_core::save::SignatureFacts> {
+        self.signature_facts_by(
+            id,
+            path,
+            stamp,
+            move |path| recto_core::save::signature_facts_of_with_password(path, password.as_deref().map(recto_core::Password::bytes)),
+            done,
+        )
     }
 
     /// [`Self::signature_facts`], with what does the looking given, so a test can make it slow or panic.
