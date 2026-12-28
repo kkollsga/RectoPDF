@@ -15,6 +15,7 @@
 use super::{EditError, PageEdits, PageSlot, Step};
 use crate::record::{
     CURRENT_VERSION, EditsRecord, INSTANCED_JOURNAL_VERSION, JournalOp, MARKED_JOURNAL_VERSION, MULTI_EDIT_JOURNAL_VERSION, SlotRun, StepRecord,
+    TEXT_EDIT_JOURNAL_VERSION,
 };
 use serde::{Deserialize, Deserializer, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -299,6 +300,54 @@ impl<'a> OriginIndex<'a> {
     }
 }
 
+/// Advances materialized instance allocator past every ID referenced by loaded marks, text edits, and history steps.
+pub(super) fn sync_after_load(edits: &mut PageEdits) {
+    let Some(inst) = edits.instances.as_deref_mut() else {
+        return;
+    };
+    for mark in edits.marks.iter() {
+        if let Some(id) = mark.instance {
+            inst.count_past(id);
+        }
+    }
+    if let Some(store) = edits.text.as_deref() {
+        for entry in store.iter() {
+            inst.count_past(entry.instance);
+        }
+    }
+    for entry in edits.history.undo.iter().chain(&edits.history.redo) {
+        match &entry.step {
+            Step::Mark(step) => {
+                for mark in step.adds() {
+                    if let Some(id) = mark.instance {
+                        inst.count_past(id);
+                    }
+                }
+            }
+            Step::Restore { restored, .. } => {
+                if let Some(ids) = restored.instances.as_deref() {
+                    for id in ids {
+                        inst.count_past(*id);
+                    }
+                }
+            }
+            Step::Multi(multi) => {
+                if let super::multi::MultiStep::RestoreRuns { runs } = &**multi {
+                    for (_, restored) in runs {
+                        if let Some(ids) = restored.instances.as_deref() {
+                            for id in ids {
+                                inst.count_past(*id);
+                            }
+                        }
+                    }
+                }
+            }
+            Step::Text(step) => inst.count_past(step.instance),
+            _ => {}
+        }
+    }
+}
+
 /// Returns the active slot instance IDs if materialized, or `None` if this list has not materialized instances yet.
 pub fn slot_ids(edits: &PageEdits) -> Option<&[PageInstanceId]> {
     edits.instances.as_deref().map(Instances::slice)
@@ -566,10 +615,12 @@ pub(super) fn remap(edits: &mut PageEdits, positions: &[Option<u32>], new_len: u
     Ok(())
 }
 
-/// Prunes instance-bound marks in `edits.marks` whose logical instance is neither in active `slots` nor in any
-/// remaining `Step::Restore` in `undo`/`redo`, freeing mark capacity and letting unused added sources be dropped.
+/// Prunes instance-bound marks and staged text edits whose logical instance is neither in active `slots`
+/// nor in any remaining restore step in `undo`/`redo`, freeing capacity and letting unused added sources drop.
 pub(super) fn prune_unreachable_marks(edits: &mut PageEdits) {
-    if edits.marks.is_empty() || !edits.marks.iter().any(|mark| mark.instance.is_some()) {
+    let has_marks = !edits.marks.is_empty() && edits.marks.iter().any(|mark| mark.instance.is_some());
+    let has_text = super::text::has_any(edits);
+    if !has_marks && !has_text {
         return;
     }
     let mut reachable: HashSet<PageInstanceId> = slot_ids(edits).map_or_else(HashSet::new, |ids| ids.iter().copied().collect());
@@ -592,7 +643,22 @@ pub(super) fn prune_unreachable_marks(edits: &mut PageEdits) {
             _ => {}
         }
     }
-    edits.marks.retain_instances(&reachable);
+    if has_marks {
+        edits.marks.retain_instances(&reachable);
+    }
+    if has_text {
+        super::text::prune_unreachable(edits, &reachable);
+    }
+}
+
+/// Whether a checkpoint record carries Edit Mode M3 (v5) logical text edits.
+pub fn record_has_text_edit(base: &EditsRecord) -> bool {
+    !base.text_edits.is_empty() || base.undo.iter().chain(&base.redo).any(|entry| matches!(entry.step, StepRecord::Text(_)))
+}
+
+/// Whether journal operations carry Edit Mode M3 (v5) logical text edits.
+pub fn ops_have_text_edit(ops: &[JournalOp]) -> bool {
+    ops.iter().any(|op| matches!(op, JournalOp::Text(_)))
 }
 
 /// Whether a checkpoint record carries Edit Mode M1 (v4) features (multi-range steps, blank pages, or managed sources)
@@ -632,7 +698,9 @@ pub fn ops_have_instances(ops: &[JournalOp]) -> bool {
 
 /// Minimum journal version required to faithfully read `base`.
 pub fn journal_version_for_record(base: &EditsRecord) -> u32 {
-    if record_has_multi_edit(base) {
+    if record_has_text_edit(base) {
+        TEXT_EDIT_JOURNAL_VERSION
+    } else if record_has_multi_edit(base) {
         MULTI_EDIT_JOURNAL_VERSION
     } else if record_has_instances(base) {
         INSTANCED_JOURNAL_VERSION
@@ -645,6 +713,15 @@ pub fn journal_version_for_record(base: &EditsRecord) -> u32 {
 
 /// Minimum journal version required to faithfully represent the live state of `edits`.
 pub fn journal_version_for_edits(edits: &PageEdits) -> u32 {
+    if super::text::has_any_or_history(edits) {
+        TEXT_EDIT_JOURNAL_VERSION
+    } else {
+        journal_version_for_edits_redacted(edits)
+    }
+}
+
+/// Minimum journal version required to represent `edits` when protected text edits are redacted from disk.
+pub(crate) fn journal_version_for_edits_redacted(edits: &PageEdits) -> u32 {
     if edits.added.iter().any(|a| a.blank.is_some() || a.managed)
         || edits
             .history
@@ -672,7 +749,9 @@ pub fn journal_version_for_edits(edits: &PageEdits) -> u32 {
 
 /// Minimum journal version required to faithfully read `ops`.
 pub fn journal_version_for_ops(ops: &[JournalOp]) -> u32 {
-    if ops_have_multi_edit(ops) {
+    if ops_have_text_edit(ops) {
+        TEXT_EDIT_JOURNAL_VERSION
+    } else if ops_have_multi_edit(ops) {
         MULTI_EDIT_JOURNAL_VERSION
     } else if ops_have_instances(ops) {
         INSTANCED_JOURNAL_VERSION

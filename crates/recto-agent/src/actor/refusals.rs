@@ -23,6 +23,8 @@ pub(crate) enum Stake {
     /// A save of this tab that leaves out a page the owner's steps about the file's highlights name, which can't be carried past it (coordinator,
     /// 2026-11-14). Such a save is a rewrite too, which below Full is refused anyway; this says why.
     SaveDropsSteps(TabId),
+    /// A save of this tab that rewrites in-place text edits carrying the owner's undo/redo steps, which can't be carried past a content-stream rewrite.
+    SaveDropsTextSteps(TabId),
 }
 
 impl Stake {
@@ -34,6 +36,7 @@ impl Stake {
             Self::Discard(id) => lists.summary(id).is_some_and(|summary| summary.holds_owner_edits),
             Self::Restore => lists.holds_owner_edits(),
             Self::SaveDropsSteps(id) => lists.get(id).is_some_and(recto_session::edit::marks::drops_owner_steps),
+            Self::SaveDropsTextSteps(id) => lists.get(id).is_some_and(recto_session::edit::text::drops_owner_steps),
         }
     }
 
@@ -75,6 +78,12 @@ impl Stake {
                 exit::PERMISSION,
             )
             .then("Ask them to save, or put the page back first."),
+            Self::SaveDropsTextSteps(_) => AgentError::new(
+                Code::OWNER_EDITS_AT_STAKE,
+                "Nothing was saved: this save rewrites text edits that have user undo history, which it would drop.",
+                exit::PERMISSION,
+            )
+            .then("Ask them to save first."),
         }
     }
 }
@@ -100,6 +109,8 @@ pub(crate) enum Rewrite {
     RemovesPages,
     /// A rewrite, as the edits ask for one, that takes out a highlight of the file's.
     TakesOutHighlight,
+    /// A rewrite, as the edits ask for one, that writes in-place text edits into the file.
+    EditsText,
     /// A rewrite the writer chose once it read the file (a signed or certified file's copy).
     WritesAnew,
 }
@@ -111,6 +122,7 @@ impl Rewrite {
             Self::ReplacesAnotherFile => "Replacing another file",
             Self::RemovesPages => "A save that removes pages for good",
             Self::TakesOutHighlight => "A save that takes a highlight out of the file for good",
+            Self::EditsText => "A save that writes text edits into the PDF",
             Self::WritesAnew => "A save that writes the file anew",
         };
         let mut error = AgentError::new(Code::PERMISSION_DENIED, format!("{what} needs Full access."), exit::PERMISSION);

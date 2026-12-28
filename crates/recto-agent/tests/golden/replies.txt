@@ -2276,3 +2276,51 @@ null
   refused cmd=unknown code=bad_command
 {"cmd":"page_duplicate"}
   refused cmd=unknown code=bad_command
+{"cmd":"text_edit_blocks","page":1}
+  reply {"cmd":"text_edit_blocks","data":{"blocks":[],"count":0,"page":1,"tab":"#4"},"ok":true,"v":1}
+  events 
+  words "Page 1: 0 text block(s) (0 editable)."
+{"cmd":"text_edit_blocks","tab":"#2","page":3}
+  reply {"cmd":"text_edit_blocks","error":{"candidates":[],"code":"no_such_tab","exit":3,"message":"That tab isn't open.","next":"`recto tabs` lists what's open. `recto open <file.pdf>` opens a file."},"ok":false,"v":1}
+  events 
+  words ""
+{"cmd":"text_edit_blocks","page":1,"extra":1}
+  refused cmd=unknown code=bad_command
+{"cmd":"text_edit_blocks"}
+  refused cmd=unknown code=bad_command
+{"cmd":"text_edit_preview","block":"blk-0123456789abcdef","page":1,"text":"Hello"}
+  reply {"cmd":"text_edit_preview","error":{"candidates":[],"code":"no_such_block","exit":3,"message":"No text block on that page matches that ID.","next":"`recto text-edit blocks <page>` lists editable text blocks and their IDs."},"ok":false,"v":1}
+  events 
+  words ""
+{"cmd":"text_edit_preview","tab":"#2","block":"blk-0123456789abcdef","page":2,"text":"Hi","chars":"0-3"}
+  reply {"cmd":"text_edit_preview","error":{"candidates":[],"code":"no_such_tab","exit":3,"message":"That tab isn't open.","next":"`recto tabs` lists what's open. `recto open <file.pdf>` opens a file."},"ok":false,"v":1}
+  events 
+  words ""
+{"cmd":"text_edit_preview","block":"blk-0123456789abcdef","page":1,"text":"Hello","extra":1}
+  refused cmd=unknown code=bad_command
+{"cmd":"text_edit_preview","page":1}
+  refused cmd=unknown code=bad_command
+{"cmd":"text_edit_replace","block":"blk-0123456789abcdef","page":1,"text":"Updated"}
+  reply {"cmd":"text_edit_replace","error":{"candidates":[],"code":"edits_version_unknown","exit":1,"message":"Which version of this file these edits were made on isn't known, so saving them could put them on the wrong pages. Nothing was written, and your edits are kept.","next":"Tell the user: which version of the file these edits were made on isn't known, so they can't be saved, here or as a copy. The edits are kept until the user discards them."},"ok":false,"v":1}
+  events 
+  words ""
+{"cmd":"text_edit_replace","tab":"#2","block":"blk-0123456789abcdef","page":2,"text":"New","chars":"0-4"}
+  reply {"cmd":"text_edit_replace","error":{"candidates":[],"code":"no_such_tab","exit":3,"message":"That tab isn't open.","next":"`recto tabs` lists what's open. `recto open <file.pdf>` opens a file."},"ok":false,"v":1}
+  events 
+  words ""
+{"cmd":"text_edit_replace","block":"blk-0123456789abcdef","page":1,"text":"Updated","extra":1}
+  refused cmd=unknown code=bad_command
+{"cmd":"text_edit_replace","page":1}
+  refused cmd=unknown code=bad_command
+{"cmd":"text_edit_delete","block":"blk-0123456789abcdef","page":1}
+  reply {"cmd":"text_edit_delete","error":{"candidates":[],"code":"edits_version_unknown","exit":1,"message":"Which version of this file these edits were made on isn't known, so saving them could put them on the wrong pages. Nothing was written, and your edits are kept.","next":"Tell the user: which version of the file these edits were made on isn't known, so they can't be saved, here or as a copy. The edits are kept until the user discards them."},"ok":false,"v":1}
+  events 
+  words ""
+{"cmd":"text_edit_delete","tab":"#2","block":"blk-0123456789abcdef","page":2}
+  reply {"cmd":"text_edit_delete","error":{"candidates":[],"code":"no_such_tab","exit":3,"message":"That tab isn't open.","next":"`recto tabs` lists what's open. `recto open <file.pdf>` opens a file."},"ok":false,"v":1}
+  events 
+  words ""
+{"cmd":"text_edit_delete","block":"blk-0123456789abcdef","page":1,"extra":1}
+  refused cmd=unknown code=bad_command
+{"cmd":"text_edit_delete","page":1}
+  refused cmd=unknown code=bad_command

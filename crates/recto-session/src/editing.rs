@@ -52,6 +52,12 @@ impl crate::parts::PartMut<'_, PageEdits> {
         self.0.mark(change)
     }
 
+    /// [`crate::edit::text::replace_block`]: stages a verified in-place text replacement (`Some(text)`) or restores
+    /// the original PDF text (`None`, clearing any staged override).
+    pub fn replace_text_block(&mut self, position: u32, block_id: String, original_hash: [u8; 8], new_text: Option<String>) -> Result<bool, EditError> {
+        crate::edit::text::replace_block(self.0, position, block_id, original_hash, new_text)
+    }
+
     /// Which page is at a position, by what it is (`source`, page there): what a highlight is held by.
     pub fn page_at(&self, position: u32) -> Option<(u16, u32)> {
         self.0.slots().get(position as usize).map(|slot| (slot.source, slot.page))
@@ -116,14 +122,24 @@ impl<L: DocLoader> Session<L> {
         }
         let place = self.place_of(id);
         let journaling = self.journals.journaling();
+        let protected = self.tabs.withheld_from_agents(id);
+        let had_protected_text = protected && self.lists.get(id).is_some_and(edit::text::has_any_or_history);
+        let seq_floor = self.journals.seq_floor(id);
         let may_push_owner = self.lists.may_push_owner(by);
         let edits = self.lists.get_or_new(id, page_count);
         let before_changes = edits.changes();
-        if journaling {
-            edits.journal_from_now();
+        if journaling && edits.journal_waiting().is_none() {
+            edits.set_journal_seq(seq_floor);
         }
         let result = change(&mut crate::parts::PartMut(&mut edits.acting(by, may_push_owner)));
         let changed = self.lists.get(id).is_some_and(|edits| edits.changes() != before_changes);
+        // Never write decrypted text of a password-protected document into a plaintext journal or checkpoint on disk.
+        // Instead of disabling journaling (which would break Save's crash-recovery marker, risk resurrecting undone
+        // non-text edits on restart, or reset sequence numbers), keep journaling alive in redacted-checkpoint mode
+        // with a strictly monotonic sequence via `history_starts_again()` + `start_fresh()`.
+        if result.is_ok() && changed && journaling && protected && (had_protected_text || self.lists.get(id).is_some_and(edit::text::has_any_or_history)) {
+            refresh_protected_text_journal(&mut self.lists, &mut self.journals, id);
+        }
         if result.is_ok() && changed {
             self.after_change(
                 id,
@@ -277,6 +293,7 @@ impl<L: DocLoader> Session<L> {
 
     /// A tab's list is done with: its journal goes, and any files kept for it.
     pub(crate) fn let_go_of_list(&mut self, id: TabId) {
+        let prev_seq = self.lists.get(id).map_or(0, PageEdits::journal_seq);
         if let Some(list) = self.lists.remove(id) {
             // With one that a save said it kept and that hasn't been confirmed, which nothing else names.
             let kept: Vec<Box<Path>> = list
@@ -286,6 +303,7 @@ impl<L: DocLoader> Session<L> {
                 .collect();
             self.journals.retire_kept(kept);
         }
+        self.journals.mark_retired_through(id, prev_seq);
         self.journals.let_go_of_fresh(id);
         self.journals.retire(id);
     }
@@ -393,6 +411,9 @@ impl<L: DocLoader> Session<L> {
         let place = self.place_of(id);
         let undone = self.lists.get_mut(id).is_some_and(PageEdits::undo);
         if undone {
+            if self.journals.journaling() && self.tabs.withheld_from_agents(id) && self.lists.get(id).is_some_and(edit::text::has_any_or_history) {
+                refresh_protected_text_journal(&mut self.lists, &mut self.journals, id);
+            }
             self.after_change(
                 id,
                 Before {
@@ -448,6 +469,9 @@ impl<L: DocLoader> Session<L> {
         let result = step(&mut edits.acting(by, may_push_owner));
         let stepped = result.map_err(SessionError::Edit)?;
         if stepped {
+            if self.journals.journaling() && self.tabs.withheld_from_agents(id) && self.lists.get(id).is_some_and(edit::text::has_any_or_history) {
+                refresh_protected_text_journal(&mut self.lists, &mut self.journals, id);
+            }
             self.after_change(
                 id,
                 Before {
@@ -468,6 +492,9 @@ impl<L: DocLoader> Session<L> {
         let place = self.place_of(id);
         let redone = self.lists.get_mut(id).is_some_and(PageEdits::redo);
         if redone {
+            if self.journals.journaling() && self.tabs.withheld_from_agents(id) && self.lists.get(id).is_some_and(edit::text::has_any_or_history) {
+                refresh_protected_text_journal(&mut self.lists, &mut self.journals, id);
+            }
             self.after_change(
                 id,
                 Before {
@@ -482,6 +509,21 @@ impl<L: DocLoader> Session<L> {
     /// Throws away a tab's unsaved page edits, and its history with them.
     pub fn discard_edits(&mut self, id: TabId) {
         self.clear_history(id, ClearReason::Discard);
+    }
+}
+
+/// Advances the journal sequence monotonically, discards any raw queued ops (which could include protected text
+/// ops or desynced undo/redo ops), and schedules a fresh redacted checkpoint on disk.
+pub(crate) fn refresh_protected_text_journal(lists: &mut Lists, journals: &mut Journals, id: TabId) {
+    let floor = journals.seq_floor(id);
+    if let Some(edits) = lists.get_mut(id) {
+        if edits.journal_waiting().is_none() {
+            edits.set_journal_seq(floor);
+        }
+        edits.history_starts_again();
+        let seq = edits.journal_seq();
+        journals.note_seq(id, seq);
+        journals.start_fresh(id, seq, None);
     }
 }
 

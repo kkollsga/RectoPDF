@@ -124,6 +124,7 @@ impl<L: DocLoader> Session<L> {
                 holds_owner_edits: list.holds_owner_edits(),
                 needs_own_pages: list.needs_own_pages(),
                 marks: edit::marks::SaveMarks::try_of(list).map_err(SessionError::Edit)?,
+                text_edits: edit::text::for_save(list),
             },
             // A Save As of the document as it is: every page in its place.
             None if even_unedited => {
@@ -143,6 +144,7 @@ impl<L: DocLoader> Session<L> {
                     holds_owner_edits: false,
                     needs_own_pages: false,
                     marks: edit::marks::SaveMarks::default(),
+                    text_edits: Vec::new(),
                 }
             }
             None => return Ok(None),
@@ -159,11 +161,16 @@ impl<L: DocLoader> Session<L> {
         }
         if self.saves.end(id) {
             self.sleeper().let_go(id);
+            let mut abandoned_protected_text = false;
             if let Some(list) = self.lists.get_mut(id)
                 && list.saving().is_some()
             {
                 let kept = list.save_abandoned();
                 self.journals.retire_kept(kept.into_iter().collect());
+                abandoned_protected_text = self.journals.journaling() && self.tabs.withheld_from_agents(id) && edit::text::has_any_or_history(list);
+            }
+            if abandoned_protected_text {
+                crate::editing::refresh_protected_text_journal(&mut self.lists, &mut self.journals, id);
             }
         }
     }
@@ -187,6 +194,9 @@ impl<L: DocLoader> Session<L> {
         self.sleeper().wake_list(id);
         if let Some(edits) = self.lists.get_mut(id) {
             edits.note_saving(target, keeping);
+        }
+        if self.journals.journaling() && self.tabs.withheld_from_agents(id) && self.lists.get(id).is_some_and(edit::text::has_any_or_history) {
+            crate::editing::refresh_protected_text_journal(&mut self.lists, &mut self.journals, id);
         }
     }
 

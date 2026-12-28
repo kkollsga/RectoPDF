@@ -50,7 +50,7 @@ fn use_a_record(bytes: &[u8]) {
 }
 
 fn use_a_journal(bytes: &[u8]) {
-    let parsed = match record::parse_journal(bytes, record::MULTI_EDIT_JOURNAL_VERSION) {
+    let parsed = match record::parse_journal(bytes, record::TEXT_EDIT_JOURNAL_VERSION) {
         Ok(parsed) => parsed,
         Err(RecordError::Newer(_) | RecordError::Damaged(_)) => return,
     };
@@ -69,12 +69,17 @@ fn use_a_journal(bytes: &[u8]) {
     while edits.undo() {
         assert!(back.undo());
         assert_eq!(back.slots(), edits.slots());
+        assert_eq!(back.history_bytes(), edits.history_bytes());
+        assert_eq!(recto_session::edit::text::for_save(&back), recto_session::edit::text::for_save(&edits));
         steps += 1;
     }
     for _ in 0..steps {
         assert!(edits.redo());
+        assert!(back.redo());
+        assert_eq!(back.history_bytes(), edits.history_bytes());
     }
     assert_eq!(edits.slots(), start.as_slice(), "redo undoes undo");
+    assert_eq!(edits.to_record(), whole, "undo/redo round-trips full record including text edits");
     // A save of whatever this is, and clearing it: each has to leave a list that reads back.
     let mut saved = edits.clone();
     let pages = saved.len();

@@ -5,6 +5,9 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
 
+#[derive(Default)]
+struct SeqBounds(HashMap<TabId, (u64, u64)>);
+
 /// Each edited tab's journal, and where a PDF's history is read from. What's public here says whether edits go to journals and where history comes from,
 /// or reads a journal's name; naming, retiring and what goes out to them stay the crate's, as they go with the lists and the tabs.
 pub struct Journals {
@@ -20,6 +23,9 @@ pub struct Journals {
     departing: Vec<JournalAppend>,
     /// Where a PDF's history is, for one being opened.
     history: Option<Arc<dyn HistorySource>>,
+    /// Per-tab `(seq_floor, retired_through)` monotonic sequence bounds, lazily boxed (8 bytes inline, 0 heap
+    /// until a tab edits) so stale in-flight journal acknowledgements across discards never collide with a new list.
+    seq_bounds: Option<Box<SeqBounds>>,
 }
 
 impl Journals {
@@ -32,6 +38,7 @@ impl Journals {
             retired_journals: Vec::new(),
             departing: Vec::new(),
             history: None,
+            seq_bounds: None,
         }
     }
 
@@ -144,6 +151,50 @@ impl Journals {
         self.fresh_journals.retain(|(tab, seq, _)| !(*tab == id && *seq <= through));
     }
 
+    pub(crate) fn written_departing(&mut self, id: TabId, through: u64) {
+        self.departing.retain(|append| !(append.tab == id && append.through == through));
+    }
+
+    pub(crate) fn seq_floor(&self, id: TabId) -> u64 {
+        self.seq_bounds.as_deref().and_then(|m| m.0.get(&id)).map_or(0, |&(floor, _)| floor)
+    }
+
+    pub(crate) fn note_seq(&mut self, id: TabId, seq: u64) {
+        if seq > 0 {
+            let entry = self.seq_bounds.get_or_insert_with(Box::default).0.entry(id).or_insert((0, 0));
+            if seq > entry.0 {
+                entry.0 = seq;
+            }
+        }
+    }
+
+    pub(crate) fn mark_retired_through(&mut self, id: TabId, seq: u64) {
+        let floor = self.seq_floor(id).max(seq).max(1);
+        let entry = self.seq_bounds.get_or_insert_with(Box::default).0.entry(id).or_insert((0, 0));
+        if floor > entry.0 {
+            entry.0 = floor;
+        }
+        if floor > entry.1 {
+            entry.1 = floor;
+        }
+    }
+
+    pub(crate) fn is_stale_outcome(&self, id: TabId, through: u64) -> bool {
+        self.seq_bounds
+            .as_deref()
+            .and_then(|m| m.0.get(&id))
+            .is_some_and(|&(_, retired)| retired > 0 && through <= retired)
+    }
+
+    pub(crate) fn forget_tab_seq(&mut self, id: TabId) {
+        if let Some(map) = self.seq_bounds.as_deref_mut() {
+            map.0.remove(&id);
+            if map.0.is_empty() {
+                self.seq_bounds = None;
+            }
+        }
+    }
+
     /// Whether a journal's to be removed, a closed tab's to be written, or one's to start again, which wants writing at once.
     pub fn has_pending(&self) -> bool {
         !self.retired_journals.is_empty() || !self.departing.is_empty() || !self.fresh_journals.is_empty()
@@ -153,6 +204,7 @@ impl Journals {
     pub(crate) fn restored(&mut self) {
         self.journals.clear();
         self.fresh_journals.clear();
+        self.seq_bounds = None;
     }
 
     /// Every part that holds something of this tab, by name.

@@ -182,7 +182,7 @@ pub fn run(plan: &FindPlan, needle: &str, indexing: Option<&dyn Indexing>, stop:
         if Instant::now() >= deadline {
             return (End::OutOfTime(position), progress);
         }
-        let got = match reader.read(file, page, &mut slot) {
+        let got = match reader.read_at(position, file, page, &mut slot) {
             Ok(got) => got,
             Err(error) => return (End::Failed(error.message), progress),
         };
@@ -202,7 +202,7 @@ pub fn run(plan: &FindPlan, needle: &str, indexing: Option<&dyn Indexing>, stop:
                 search::fold_into(view.text, &mut folded);
                 if folded.contains(needle) {
                     // Only a page with hits kept is checked, from its corpus if it has one and otherwise by drawing it, as `search` checks the pages it shows.
-                    let hidden = (kept < MAX_HITS).then(|| reader.hidden(file, page, &view));
+                    let hidden = (kept < MAX_HITS).then(|| reader.hidden_at(position, file, page, &view));
                     let is_hidden = |range: &std::ops::Range<usize>| hidden.as_ref().is_some_and(|hidden| hidden.overlaps(range) == Some(true));
                     let (total, made) = page_hits(view.text, needle, position, MAX_HITS - kept, &is_hidden);
                     progress.total += total as u64;

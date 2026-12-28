@@ -351,6 +351,7 @@ fn expanded_history_bytes_and_legacy_placements_are_bounded() {
             slot_instances: vec![InstanceRun(1, 1)],
             next_instance_id: 20_000_000,
             next_mark_id: 0,
+            text_edits: Vec::new(),
         }
     };
     // 10 pairs (~24 MB) passes both steps_fit and MAX_EXPANDED_HISTORY_BYTES.
@@ -411,6 +412,7 @@ fn expanded_history_bytes_and_legacy_placements_are_bounded() {
         slot_instances: Vec::new(),
         next_instance_id: 0,
         next_mark_id: 0,
+        text_edits: Vec::new(),
     };
     let heavy_hidden = PageEdits::from_record(&rec).unwrap();
     assert_eq!(
@@ -729,6 +731,7 @@ fn legacy_checkpoint_with_duplicates_materializes_on_structural_edit() {
         slot_instances: Vec::new(),
         next_instance_id: 0,
         next_mark_id: 0,
+        text_edits: Vec::new(),
     };
     let mut edits = PageEdits::from_record(&rec).unwrap();
     assert!(slot_ids(&edits).is_none(), "from_record round-trips unchanged");
@@ -805,6 +808,7 @@ fn deleted_legacy_highlight_does_not_resurrect_on_newly_inserted_copy() {
         slot_instances: Vec::new(),
         next_instance_id: 0,
         next_mark_id: 1,
+        text_edits: Vec::new(),
     };
     let mut from_v2 = PageEdits::from_record(&rec).unwrap();
     from_v2.insert_pdf_noting(1, Path::new("/d/a.pdf"), 1, None, false).unwrap();
@@ -846,6 +850,7 @@ fn mark_allocator_refuses_overflow_consistently_with_validator() {
         slot_instances: Vec::new(),
         next_instance_id: 0,
         next_mark_id: u32::MAX - 1,
+        text_edits: Vec::new(),
     };
     assert!(validate_edits(&rec).is_ok());
     let mut edits = PageEdits::from_record(&rec).unwrap();

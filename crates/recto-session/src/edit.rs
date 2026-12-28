@@ -22,6 +22,7 @@ pub mod matcher;
 pub mod multi;
 pub mod rebase;
 mod step;
+pub mod text;
 
 /// Most pages one edited document may have.
 pub const MAX_PAGES: usize = 200_000;
@@ -194,6 +195,8 @@ pub struct PageEdits {
     identities: Option<Box<identity::Identities>>,
     /// Independent logical page-instance identities for `slots` ([`instances`]). `None` until an instance-bound edit materializes them.
     instances: Option<Box<Instances>>,
+    /// Staged logical in-place text edits per page instance ([`text`]). `None` until a text edit is staged.
+    text: Option<Box<text::TextEdits>>,
 }
 
 /// **A list's undo and redo,** and what they hold against the caps. One part of [`PageEdits`], so the list's fields say what it is (R4.3: the
@@ -303,6 +306,7 @@ impl PageEdits {
             changes: 0,
             identities: None,
             instances: None,
+            text: None,
         }
     }
 
@@ -375,6 +379,7 @@ impl PageEdits {
             slot_instances: self.instances.as_deref().map(|inst| instances::runs_of(inst.slice())).unwrap_or_default(),
             next_instance_id: self.instances.as_deref().map_or(0, Instances::next_id),
             next_mark_id: self.marks.next_id(),
+            text_edits: text::to_records(self),
         }
     }
 
@@ -398,49 +403,13 @@ impl PageEdits {
         let mut marks = Marks::from_record(&record.marks, &record.hidden).ok_or(RecordError::Damaged("a highlight that can't be"))?;
         marks.count_past_raw(record.next_mark_id);
         let slots = slots_of(&record.pages);
-        let mut slot_instances =
+        let text = text::from_records(&record.text_edits);
+        let slot_instances =
             (!record.slot_instances.is_empty()).then(|| Box::new(Instances::from_ids(instances::ids_of(&record.slot_instances), record.next_instance_id)));
-        if let Some(inst) = slot_instances.as_deref_mut() {
-            for mark in marks.iter() {
-                if let Some(id) = mark.instance {
-                    inst.count_past(id);
-                }
-            }
-        }
         // A highlight the history can bring back keeps its number: a new one starts past every number named.
         for entry in undo.iter().chain(&redo) {
-            match &entry.step {
-                Step::Mark(step) => {
-                    marks.count_past(step);
-                    if let Some(inst) = slot_instances.as_deref_mut() {
-                        for mark in step.adds() {
-                            if let Some(id) = mark.instance {
-                                inst.count_past(id);
-                            }
-                        }
-                    }
-                }
-                Step::Restore { restored, .. } => {
-                    if let (Some(inst), Some(ids)) = (slot_instances.as_deref_mut(), restored.instances.as_deref()) {
-                        for id in ids {
-                            inst.count_past(*id);
-                        }
-                    }
-                }
-                Step::Multi(multi) => {
-                    if let multi::MultiStep::RestoreRuns { runs } = &**multi
-                        && let Some(inst) = slot_instances.as_deref_mut()
-                    {
-                        for (_, restored) in runs {
-                            if let Some(ids) = restored.instances.as_deref() {
-                                for id in ids {
-                                    inst.count_past(*id);
-                                }
-                            }
-                        }
-                    }
-                }
-                _ => {}
+            if let Step::Mark(step) = &entry.step {
+                marks.count_past(step);
             }
         }
         let mut edits = Self {
@@ -463,7 +432,9 @@ impl PageEdits {
             changes: 0,
             identities: None,
             instances: slot_instances,
+            text,
         };
+        instances::sync_after_load(&mut edits);
         edits.flags.differs = edits.differs_from_the_file();
         edits.flags.rewrites = edits.rewrites_the_file();
         marks::settle(&mut edits);
@@ -496,6 +467,7 @@ impl PageEdits {
                 hash.update(&stamp.inode.to_le_bytes());
             }
         }
+        text::hash_active(self, &mut hash);
         (u64::from(hash.finalize()) << 32) | u64::from(low) | 1
     }
 
@@ -610,6 +582,7 @@ impl PageEdits {
                 self.acting = (*by).into();
                 multi::insert_blank(self, *at, multi::BlankSize(*w, *h))
             }
+            JournalOp::Text(op) => text::apply_op(self, op).then_some(()).ok_or(EditError::OutOfRange),
             JournalOp::Undo => self.undo().then_some(()).ok_or(EditError::OutOfRange),
             JournalOp::Redo => self.redo().then_some(()).ok_or(EditError::OutOfRange),
             JournalOp::Saving(target) => {
@@ -696,10 +669,13 @@ impl PageEdits {
         !self.history.undo.is_empty() || !self.history.redo.is_empty() || (self.history.dropped && self.is_edited())
     }
 
-    /// Whether saving writes the file anew: each of the file's pages isn't there exactly once. `recto_core::save::writer_for`'s rule, worked out when the list changes rather than each time it's asked.
+    /// Whether saving writes the file anew: each of the file's pages isn't there exactly once, or any active page carries a staged text edit.
     fn rewrites_the_file(&self) -> bool {
         #[cfg(test)]
         tests::count_look();
+        if text::has_any_on_active_slots(self) {
+            return true;
+        }
         let mut seen = vec![false; self.file_pages];
         for slot in self.slots.iter().filter(|slot| slot.source == 0) {
             match seen.get_mut(slot.page as usize) {
@@ -719,11 +695,13 @@ impl PageEdits {
     fn differs_from_the_file(&self) -> bool {
         #[cfg(test)]
         tests::count_look();
-        // Every page in its own place, from its own file, with no turn.
-        self.slots
-            .iter()
-            .enumerate()
-            .any(|(position, slot)| slot.source != 0 || slot.quarter_turns != 0 || slot.page as usize != position)
+        // Every page in its own place, from its own file, with no turn and no staged text edits.
+        text::has_any_on_active_slots(self)
+            || self
+                .slots
+                .iter()
+                .enumerate()
+                .any(|(position, slot)| slot.source != 0 || slot.quarter_turns != 0 || slot.page as usize != position)
             || self.slots.len() != self.file_pages
     }
 
@@ -871,6 +849,7 @@ impl PageEdits {
             None => out.rolled_off += self.roll_off_source(0),
         }
         out.rolled_off += marks::saved(self, own_pages_at.map(|source| (source, holds.as_deref())), marks);
+        out.rolled_off += text::saved(self, own_pages_at.map(|source| (source, holds.as_deref())));
         self.file_pages = pages as usize;
         self.changes += 1;
         // The saved file is what the edits are about now: each page named goes to its place in it, to be read again there.
@@ -916,7 +895,7 @@ impl PageEdits {
     }
 
     /// What's waiting for the journal is in the whole list now, which is what goes next. The count steps on, to tell this from any writing under way.
-    fn history_starts_again(&mut self) {
+    pub(crate) fn history_starts_again(&mut self) {
         if let Some(outbox) = &mut self.journal {
             outbox.seq += 1;
             outbox.ops.clear();
@@ -966,6 +945,9 @@ impl PageEdits {
         };
         self.slots.iter().for_each(|slot| note(slot.source));
         self.marks.iter().for_each(|mark| note(mark.source));
+        if let Some(store) = self.text.as_deref() {
+            store.iter().for_each(|entry| note(entry.source));
+        }
         for entry in self.history.undo.iter().chain(&self.history.redo) {
             match &entry.step {
                 Step::Restore { restored, .. } => restored.slots.iter().for_each(|slot| note(slot.source)),
@@ -977,6 +959,7 @@ impl PageEdits {
                     }
                 }
                 Step::Mark(step) => step.adds().iter().for_each(|mark| note(mark.source)),
+                Step::Text(step) => note(step.source),
                 _ => {}
             }
         }
@@ -998,6 +981,9 @@ impl PageEdits {
         };
         self.slots.iter_mut().for_each(|slot| renumber(&mut slot.source));
         self.marks.sources_mut().for_each(renumber);
+        if let Some(store) = self.text.as_deref_mut() {
+            store.sources_mut().for_each(renumber);
+        }
         for entry in self.history.undo.iter_mut().chain(&mut self.history.redo) {
             match &mut entry.step {
                 Step::Restore { restored, .. } => restored.slots.iter_mut().for_each(|slot| renumber(&mut slot.source)),
@@ -1009,6 +995,7 @@ impl PageEdits {
                     }
                 }
                 Step::Mark(step) => step.adds_mut().iter_mut().for_each(|mark| renumber(&mut mark.source)),
+                Step::Text(step) => renumber(&mut step.source),
                 _ => {}
             }
         }
@@ -1160,6 +1147,11 @@ impl PageEdits {
         if legacy > 0 && self.instances.as_deref().is_some_and(|inst| !inst.can_alloc(legacy)) {
             return Err(EditError::TooManyPages);
         }
+        if let Step::Text(step) = &top.step
+            && !text::can_apply(self, step)
+        {
+            return Err(EditError::HistoryFull);
+        }
         let bytes = self.history.bytes - top.step.held_bytes() + top.step.inverse_held_bytes(&self.marks, self.instances.is_some());
         if self.pushes_owner(self.history.undo.len() - 1, bytes) {
             return Err(EditError::HistoryFull);
@@ -1174,6 +1166,11 @@ impl PageEdits {
         if legacy > 0 && self.instances.as_deref().is_some_and(|inst| !inst.can_alloc(legacy)) {
             return Err(EditError::TooManyPages);
         }
+        if let Step::Text(step) = &top.step
+            && !text::can_apply(self, step)
+        {
+            return Err(EditError::HistoryFull);
+        }
         let bytes = self.history.bytes - top.step.held_bytes() + top.step.inverse_held_bytes(&self.marks, self.instances.is_some());
         if self.pushes_owner(self.history.undo.len() + 1, bytes) {
             return Err(EditError::HistoryFull);
@@ -1186,6 +1183,11 @@ impl PageEdits {
         if let Some(top) = self.history.undo.last() {
             let legacy = top.step.legacy_restore_slots();
             if legacy > 0 && self.instances.as_deref().is_some_and(|inst| !inst.can_alloc(legacy)) {
+                return false;
+            }
+            if let Step::Text(step) = &top.step
+                && !text::can_apply(self, step)
+            {
                 return false;
             }
         }
@@ -1205,6 +1207,11 @@ impl PageEdits {
         if let Some(top) = self.history.redo.last() {
             let legacy = top.step.legacy_restore_slots();
             if legacy > 0 && self.instances.as_deref().is_some_and(|inst| !inst.can_alloc(legacy)) {
+                return false;
+            }
+            if let Step::Text(step) = &top.step
+                && !text::can_apply(self, step)
+            {
                 return false;
             }
         }
@@ -1253,6 +1260,7 @@ impl PageEdits {
                     }
                     multi::MultiStep::Rotate { .. } => false,
                 },
+                Step::Text(_) => true,
             };
         let reserved_legacy = instances::legacy_restore_slots(self);
         let step_alloc = step.legacy_restore_slots();
@@ -1308,6 +1316,11 @@ impl PageEdits {
                 }
                 multi::MultiStep::RestoreRuns { .. } | multi::MultiStep::Scatter { .. } => {}
             },
+            (Step::Text(step), _) => {
+                if let Some(op) = text::journal_op(self, step, by) {
+                    self.note(|| op);
+                }
+            }
         }
         let inverse = self.apply(step);
         self.history.bytes += inverse.held_bytes();
@@ -1315,8 +1328,16 @@ impl PageEdits {
             step: inverse,
             by: self.acting,
         });
+        let mut dropped_redo_restore = false;
         for dropped in self.history.redo.drain(..) {
+            dropped_redo_restore |= matches!(
+                &dropped.step,
+                Step::Restore { restored, .. } if restored.instances.is_some()
+            ) || matches!(&dropped.step, Step::Multi(multi) if multi.has_instanced_restore());
             self.history.bytes -= dropped.step.held_bytes();
+        }
+        if dropped_redo_restore {
+            instances::prune_unreachable_marks(self);
         }
         self.trim_history();
         self.settle();
@@ -1433,6 +1454,7 @@ impl PageEdits {
             }
             Step::Mark(step) => Step::Mark(Box::new(self.marks.apply(*step))),
             Step::Multi(step) => Step::Multi(Box::new(multi::apply(self, *step))),
+            Step::Text(step) => Step::Text(Box::new(text::apply(self, *step))),
         };
         identity::note(self, &inverse);
         inverse

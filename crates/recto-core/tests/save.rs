@@ -64,6 +64,7 @@ fn request<'a>(path: &'a Path, file_pages: u32, pages: &'a [PageRef], added: &'a
         added,
         highlights: &[],
         highlights_gone: &[],
+        text_edits: &[],
     }
 }
 
@@ -370,6 +371,7 @@ fn a_file_changed_meanwhile_isnt_saved_over() {
         added: &[],
         highlights: &[],
         highlights_gone: &[],
+        text_edits: &[],
     };
     assert_eq!(
         save::save(&stale, Target::Same, None, &mut save::NoHooks),
@@ -427,6 +429,7 @@ fn a_rewrite_that_keeps_size_and_time_isnt_saved_onto() {
         added: &[],
         highlights: &[],
         highlights_gone: &[],
+        text_edits: &[],
     };
     let copy = dir.0.join("copy.pdf");
     // In place: the same number, size and time, five pages.
@@ -947,6 +950,7 @@ fn no_stamp_is_no_save() {
         added: &[],
         highlights: &[],
         highlights_gone: &[],
+        text_edits: &[],
     };
     assert_eq!(save::save(&unstamped, Target::Same, None, &mut save::NoHooks), Err(SaveError::FileChanged));
 }
@@ -1699,6 +1703,7 @@ fn an_encrypted_file_is_refused_in_words_true_of_it() {
         added: &[],
         highlights: &[],
         highlights_gone: &[],
+        text_edits: &[],
     };
     let outcome = save::save(&request, Target::Same, None, &mut save::NoHooks).expect("permissions-only encrypted saves");
     assert_eq!(outcome.writer, Writer::Append);
@@ -1780,6 +1785,7 @@ fn encrypted_save_and_save_as_preserve_encryption_and_refuse_without_password() 
         added: &[],
         highlights: &[],
         highlights_gone: &[],
+        text_edits: &[],
     };
 
     // Without password: refused, bytes unchanged.
@@ -1823,6 +1829,7 @@ fn encrypted_save_and_save_as_preserve_encryption_and_refuse_without_password() 
         added: &[],
         highlights: &[],
         highlights_gone: &[],
+        text_edits: &[],
     };
     let outcome2 = save::save_with_password(&rewrite_req, Some(&pw), Target::NewFile(&copy_path), None, &mut save::NoHooks).expect("encrypted rewrite save-as");
     assert_eq!(outcome2.writer, Writer::Rewrite);

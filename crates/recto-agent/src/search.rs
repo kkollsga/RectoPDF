@@ -47,6 +47,8 @@ pub(crate) struct Plan {
     pub(crate) tab: u32,
     /// The passwords the person typed, for the person's own Find only: never set for an agent's search or find. See [`KeyLookup`].
     pub(crate) keys: Option<KeyLookup>,
+    /// SF6: Active pages on unencrypted tabs that have staged in-place text edits (zero allocation when empty).
+    staged_text: std::collections::HashMap<u32, crate::commands::text_edit::StagedPageText>,
 }
 
 /// **The person's passwords, for their own Find in a document they opened with one.** Looked up by file, on the thread that reads the pages, as a look can wait on a disk. A file with a password is read page by page through a worker opened with it, and never from or into a corpus: decrypted text is never written anywhere.
@@ -176,6 +178,7 @@ pub(crate) fn plan_of<L: recto_session::DocLoader>(
             added: false,
             blank: false,
         }];
+        let staged_text = crate::commands::text_edit::collect_staged_page_text(s, id, start, len);
         let list = match s.lists().get(id) {
             None => (start..start.saturating_add(len)).map(|page| (page, 0, page)).collect(),
             Some(edits) => {
@@ -200,6 +203,7 @@ pub(crate) fn plan_of<L: recto_session::DocLoader>(
             pages: list,
             tab: id.0,
             keys: None,
+            staged_text,
         })
     }
 }
@@ -621,12 +625,23 @@ impl Drop for Slot {
     }
 }
 
+/// The single active render worker held by [`Reader`]: either an open source file or a temporary single-page
+/// preview for staged text edits (keeps the 1-worker-at-a-time budget intact).
+enum OpenWorker {
+    File(u16, DocRenderer),
+    Staged {
+        position: u32,
+        _dir: recto_platform::fresh::FreshDir,
+        renderer: DocRenderer,
+    },
+}
+
 /// Reads pages by whichever way each file's can be read, the one way for every kind of search.
 pub(crate) struct Reader<'a> {
     plan: &'a Plan,
     indexing: Option<&'a dyn Indexing>,
     force_scan: bool,
-    current: Option<(u16, DocRenderer)>,
+    current: Option<OpenWorker>,
     corpus_open: Option<(u16, ReadyCorpus)>,
     routes: Vec<FileRoute>,
     not_ready: Vec<FileIndex>,
@@ -663,6 +678,13 @@ impl<'a> Reader<'a> {
             not_read_again: 0,
             deadline: settings.deadline,
             file_keys: vec![None; plan.files.len()],
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn current_renderer_mut(&mut self) -> &mut DocRenderer {
+        match self.current.as_mut().expect("open worker") {
+            OpenWorker::File(_, r) | OpenWorker::Staged { renderer: r, .. } => r,
         }
     }
 
@@ -720,6 +742,40 @@ impl<'a> Reader<'a> {
         }
         self.routes[usize::from(file)] = route;
         route
+    }
+
+    /// Like [`Self::read`], but when `position` has staged in-place text edits, reads a private single-page
+    /// preview PDF so `search` and `find` match `recto text` before Save (SF6). Zero overhead on unedited pages.
+    pub(crate) fn read_at<'s>(&mut self, position: u32, file: u16, page: u32, slot: &'s mut Slot) -> Result<Got<'s>, AgentError> {
+        let Some(staged) = self.plan.staged_text.get(&position) else {
+            return self.read(file, page, slot);
+        };
+        if self.changed.contains(&file) {
+            return Ok(Got::Failed("changed_file"));
+        }
+        let source = &self.plan.files[usize::from(file)];
+        if !source.is_current() {
+            self.changed.push(file);
+            return Ok(Got::Failed("changed_file"));
+        }
+        // Drop any previous worker before spawning the preview worker (1-worker budget).
+        self.current = None;
+        self.used_scan = true;
+        let Some((dir, renderer, normalized)) = crate::commands::text_edit::open_staged_search_preview(&source.path, page, staged) else {
+            return Ok(Got::Failed("staged_text_preview_failed"));
+        };
+        self.current = Some(OpenWorker::Staged { position, _dir: dir, renderer });
+        if normalized.text.is_empty() {
+            return Ok(Got::NoText);
+        }
+        let stored = slot.live.insert(normalized);
+        Ok(Got::Page(PageView {
+            text: &stored.text,
+            also_spelled: stored.also_spelled.iter().map(String::as_str).collect(),
+            has_tag_chars: stored.tag_chars_removed > 0,
+            stored: None,
+            corpus: None,
+        }))
     }
 
     /// One page's text. A file that won't be read at all is an error, of the whole search. One bad page isn't: it's `Failed`, so "not found" doesn't cover it.
@@ -901,8 +957,28 @@ impl<'a> Reader<'a> {
         }
     }
 
+    /// Hidden-text check that uses the materialized staged preview when `position` has staged text edits (SF6).
+    pub(crate) fn hidden_at(&mut self, position: u32, file: u16, page: u32, view: &PageView<'_>) -> HiddenOnPage {
+        if let Some(OpenWorker::Staged { position: pos, renderer, .. }) = &mut self.current
+            && *pos == position
+        {
+            if Instant::now() >= self.draw_until {
+                return HiddenOnPage {
+                    summary: json!({ "checked": false, "flagged": null }),
+                    spans: Vec::new(),
+                    partial: true,
+                };
+            }
+            return hidden_on_page(renderer, 0, view.text);
+        }
+        self.hidden(file, page, view)
+    }
+
     /// Counts a page past the limit, from a corpus, which is the only way that's cheap. `None` if it can't be, which ends the count.
-    fn count(&mut self, file: u16, page: u32, query: &Query, slot: &mut Slot, folded: &mut String, found: &mut Found) -> Option<()> {
+    fn count(&mut self, (position, file, page): (u32, u16, u32), query: &Query, slot: &mut Slot, folded: &mut String, found: &mut Found) -> Option<()> {
+        if self.plan.staged_text.contains_key(&position) {
+            return None;
+        }
         let FileRoute::Index(key) = self.route_of(file, true) else { return None };
         let source = &self.plan.files[usize::from(file)];
         let read = match corpus_for(&mut self.corpus_open, file, &source.path, key, self.indexing) {
@@ -998,17 +1074,18 @@ pub(crate) fn plan_for_test(paths: &[PathBuf], pages: &[(u16, u32)]) -> Plan {
             .collect(),
         tab: 1,
         keys: None,
+        staged_text: std::collections::HashMap::new(),
     }
 }
 
 /// Opens this page's worker if it isn't the one already open. One at a time, whichever file it's for: a document with a thousand added files must not mean a thousand processes. `None` if the file isn't what its page numbers were recorded from, or can't be found.
 fn worker_for<'a>(
-    current: &'a mut Option<(u16, DocRenderer)>,
+    current: &'a mut Option<OpenWorker>,
     file: u16,
     source: &PlanFile,
     key: Option<std::sync::Arc<recto_core::Password>>,
 ) -> Result<Option<&'a mut DocRenderer>, RenderFailure> {
-    if current.as_ref().is_none_or(|(open_file, _)| *open_file != file) {
+    if !matches!(current.as_ref(), Some(OpenWorker::File(open_file, _)) if *open_file == file) {
         // The old one goes first, so there's never more than one.
         *current = None;
         if !source.is_current() {
@@ -1020,9 +1097,11 @@ fn worker_for<'a>(
         if let Some(timeout) = START_TIMEOUT_FOR_TEST.with(std::cell::Cell::get) {
             policy.start_timeout = timeout;
         }
-        *current = Some((file, DocRenderer::new(&source.path, key, ServiceConfig::discover()?, policy)?));
+        *current = Some(OpenWorker::File(file, DocRenderer::new(&source.path, key, ServiceConfig::discover()?, policy)?));
     }
-    Ok(current.as_mut().map(|(_, renderer)| renderer))
+    Ok(current.as_mut().map(|open| match open {
+        OpenWorker::File(_, renderer) | OpenWorker::Staged { renderer, .. } => renderer,
+    }))
 }
 
 /// What a search's log entry says of how it went: the reason codes of pages that couldn't be read and how many weren't read for the Mac being busy. Fixed codes and a number, never document text or the query.
@@ -1073,13 +1152,13 @@ fn run(plan: &Plan, query: &Query, mode: &str, settings: &Settings<'_>) -> Resul
         }
         if counting_only {
             // Past the limit, only a corpus makes it cheap to go on, and only for the count.
-            if out_of_time || reader.count(file, page, query, &mut slot, &mut folded, &mut found).is_none() {
+            if out_of_time || reader.count((position, file, page), query, &mut slot, &mut folded, &mut found).is_none() {
                 found.total_cut_short = true;
                 break;
             }
             continue;
         }
-        match reader.read(file, page, &mut slot)? {
+        match reader.read_at(position, file, page, &mut slot)? {
             Got::Failed(why) => found.fail(position, why),
             Got::Busy => found.busy.push(position + 1),
             Got::NoText => found.no_text(position),
@@ -1103,7 +1182,15 @@ fn run(plan: &Plan, query: &Query, mode: &str, settings: &Settings<'_>) -> Resul
                     OnPage::Yes | OnPage::No => {}
                 }
                 let source = &plan.files[usize::from(file)];
-                found.take((position, page), &view, query, settings, source, || reader.hidden(file, page, &view), &mut refs);
+                found.take(
+                    (position, page),
+                    &view,
+                    query,
+                    settings,
+                    source,
+                    || reader.hidden_at(position, file, page, &view),
+                    &mut refs,
+                );
             }
         }
     }
@@ -1146,7 +1233,7 @@ fn run_ranked(plan: &Plan, terms: &Terms, settings: &Settings<'_>) -> Result<Val
             found.next_page = Some(position + 1);
             break;
         }
-        match reader.read(file, page, &mut slot)? {
+        match reader.read_at(position, file, page, &mut slot)? {
             Got::Failed(why) => found.fail(position, why),
             Got::Busy => found.busy.push(position + 1),
             Got::NoText => found.no_text(position),
@@ -1199,7 +1286,7 @@ fn run_ranked(plan: &Plan, terms: &Terms, settings: &Settings<'_>) -> Result<Val
             .map(|(term, _)| term.as_str())
             .collect();
         let term_counts: Vec<u32> = page_counts.iter().copied().filter(|count| *count > 0).collect();
-        let view = match reader.read(file, page, &mut slot)? {
+        let view = match reader.read_at(position, file, page, &mut slot)? {
             Got::Page(view) => view,
             // It read a moment ago, and doesn't now, so there's nothing to show of it.
             Got::Busy => {
@@ -1215,7 +1302,7 @@ fn run_ranked(plan: &Plan, terms: &Terms, settings: &Settings<'_>) -> Result<Val
                 continue;
             }
         };
-        let hidden = reader.hidden(file, page, &view);
+        let hidden = reader.hidden_at(position, file, page, &view);
         let place = first_term(view.text, &terms.terms);
         let mut hit = json!({ "page": position + 1, "score": (value * 10_000.0).round() / 10_000.0, "terms": matched_terms, "term_counts": term_counts, "page_has_tag_chars": view.has_tag_chars, "hidden_text": hidden.summary });
         match &place {
@@ -1774,6 +1861,7 @@ mod tests {
                 pages: (0..count).map(|page| (page, 0, page)).collect(),
                 tab: 1,
                 keys: None,
+                staged_text: std::collections::HashMap::new(),
             },
             indexing: crate::index::ReadOnlyCorpus::for_tests(root, 1),
         }
@@ -2196,6 +2284,7 @@ mod tests {
             keys: Some(std::sync::Arc::new(|_: &std::path::Path| {
                 Some(std::sync::Arc::new(recto_core::Password::new("typed").unwrap()))
             })),
+            staged_text: std::collections::HashMap::new(),
         };
         let far = far_future();
         let settings = Settings {

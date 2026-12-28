@@ -42,6 +42,7 @@ fn a_read_the_mac_was_too_busy_for_isnt_a_page_that_failed() {
         pages: (0..3).map(|page| (page, 0, page)).collect(),
         tab: 1,
         keys: None,
+        staged_text: std::collections::HashMap::new(),
     };
     let far = far_future();
     let settings = Settings {
@@ -57,22 +58,19 @@ fn a_read_the_mac_was_too_busy_for_isnt_a_page_that_failed() {
     let mut reader = Reader::new(&plan, &settings);
     let mut slot = Slot::default();
     assert!(matches!(reader.read(0, 0, &mut slot).unwrap(), Got::Page(_)), "a page reads on its own");
-    let pid = reader.current.as_mut().unwrap().1.worker_pid().expect("a worker with the file open");
+    let pid = reader.current_renderer_mut().worker_pid().expect("a worker with the file open");
     let stopped = Stopped(pid);
     assert!(stopped.signal("-STOP"));
-    let said = recto_render_service::under_page_deadline_for_test(
-        &mut reader,
-        |reader| &mut reader.current.as_mut().unwrap().1,
-        Duration::from_millis(250),
-        |reader| match reader.read(0, 1, &mut slot) {
-            Ok(Got::Busy) => "busy".to_string(),
-            Ok(Got::Failed(why)) => format!("failed: {why}"),
-            Ok(Got::Page(_)) => "page".to_string(),
-            Ok(_) => "something else".to_string(),
-            Err(error) => format!("error: {}", error.message),
-        },
-    );
-    assert_eq!(said, "busy", "{:?}", reader.current.as_mut().unwrap().1.stats());
+    let said = recto_render_service::under_page_deadline_for_test(&mut reader, Reader::current_renderer_mut, Duration::from_millis(250), |reader| match reader
+        .read(0, 1, &mut slot)
+    {
+        Ok(Got::Busy) => "busy".to_string(),
+        Ok(Got::Failed(why)) => format!("failed: {why}"),
+        Ok(Got::Page(_)) => "page".to_string(),
+        Ok(_) => "something else".to_string(),
+        Err(error) => format!("error: {}", error.message),
+    });
+    assert_eq!(said, "busy", "{:?}", reader.current_renderer_mut().stats());
     let again = reader.read(0, 1, &mut slot).map(|got| matches!(got, Got::Page(_)));
     assert!(matches!(again, Ok(true)), "read again on a fresh worker: {again:?}");
     drop(stopped);
@@ -90,21 +88,18 @@ fn a_page_the_index_marked_failed_stays_failed_when_the_worker_is_short_of_time(
     let mut reader = Reader::new(&fixture.plan, &settings);
     let mut slot = Slot::default();
     assert!(matches!(reader.read(0, 0, &mut slot).unwrap(), Got::Page(_)), "the first read starts a worker");
-    let pid = reader.current.as_mut().unwrap().1.worker_pid().expect("a worker with the file open");
+    let pid = reader.current_renderer_mut().worker_pid().expect("a worker with the file open");
     let stopped = Stopped(pid);
     assert!(stopped.signal("-STOP"));
-    let said = recto_render_service::under_page_deadline_for_test(
-        &mut reader,
-        |reader| &mut reader.current.as_mut().unwrap().1,
-        Duration::from_millis(250),
-        |reader| match reader.read(0, 1, &mut slot) {
-            Ok(Got::Busy) => "busy".to_string(),
-            Ok(Got::Failed(why)) => format!("failed: {why}"),
-            Ok(Got::Page(_)) => "page".to_string(),
-            Ok(_) => "something else".to_string(),
-            Err(error) => format!("error: {}", error.message),
-        },
-    );
+    let said = recto_render_service::under_page_deadline_for_test(&mut reader, Reader::current_renderer_mut, Duration::from_millis(250), |reader| match reader
+        .read(0, 1, &mut slot)
+    {
+        Ok(Got::Busy) => "busy".to_string(),
+        Ok(Got::Failed(why)) => format!("failed: {why}"),
+        Ok(Got::Page(_)) => "page".to_string(),
+        Ok(_) => "something else".to_string(),
+        Err(error) => format!("error: {}", error.message),
+    });
     drop(stopped);
     assert_eq!(said, "failed: read_deadline");
 }
@@ -130,6 +125,7 @@ fn a_renderer_that_wont_start_stops_the_file_and_fails_no_page() {
         pages: (0..4).map(|page| (page, 0, page)).collect(),
         tab: 1,
         keys: None,
+        staged_text: std::collections::HashMap::new(),
     };
     let far = far_future();
     let settings = Settings {
@@ -162,10 +158,10 @@ fn a_renderer_that_wont_start_stops_the_file_and_fails_no_page() {
         "two busy starts, then the one that ends the run stops the file without failing a page"
     );
     // Were the file asked again it would be busy again (a fresh run, once the failure is forgotten); it isn't asked, because the file is stopped for this search.
-    let spawns = reader.current.as_ref().unwrap().1.stats().spawns;
-    reader.current.as_mut().unwrap().1.forget_failures();
+    let spawns = reader.current_renderer_mut().stats().spawns;
+    reader.current_renderer_mut().forget_failures();
     assert!(matches!(reader.read(0, 3, &mut slot), Ok(Got::Nothing)), "no later page of the file is asked");
-    assert_eq!(reader.current.as_ref().unwrap().1.stats().spawns, spawns, "and no worker was started for it");
+    assert_eq!(reader.current_renderer_mut().stats().spawns, spawns, "and no worker was started for it");
     let coverage = Found::default().coverage(&plan, &reader);
     assert_eq!(coverage["failed_pages"], json!([]), "{coverage}");
     assert!(

@@ -380,15 +380,26 @@ impl Saver {
         } else {
             lists
         };
-        let (asleep, edited_tabs): (HashMap<String, EditsSummary>, usize) = inner
-            .host
-            .session
-            .with_session(|session| (session.dormant().asleep_by_journal(), session.lists().edited_tabs()));
+        let (asleep, edited_tabs, unpersisted_protected): (HashMap<String, EditsSummary>, usize, bool) = inner.host.session.with_session(|session| {
+            (
+                session.dormant().asleep_by_journal(),
+                session.lists().edited_tabs(),
+                session.journal_look().has_unpersisted_protected_text_edits(),
+            )
+        });
         if let Err(first) = self.store.verify_with_asleep(&record, &lists, &asleep) {
             // A line that didn't say enough is mended by the whole record. Anything else fails.
             self.store.next_write_whole();
             self.store.write_record(&record, &delta, force)?;
             self.store.verify_with_asleep(&record, &lists, &asleep).map_err(|_| first)?;
+        }
+        // Keep decrypted text of password-protected PDFs off disk, AND report unpersisted edits so Quit prompts
+        // the user instead of silently dropping in-memory protected text edits (Astra M3 Round 4 Blocking #1).
+        if unpersisted_protected {
+            return Err(StoreError {
+                code: "protected_edits_in_memory",
+                message: "A password-protected PDF has unsaved text edits kept only in memory; save it before quitting.".to_string(),
+            });
         }
         let verify_us = micros(verified);
         // The tab on screen's sleep file, for the next launch's first frame. Nothing depends on it, so it's no part of what's read back or forced to the drive, and it comes after the state: with sleep files queued for a slow disk, a quit's 5 s ran out waiting here, and it went without the state (slow mode, 2026-11-11). It waits for others being written for what's left of this flush's time, and past that is skipped and counted. If nothing's changed, nothing's written.

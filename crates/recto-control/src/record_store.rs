@@ -228,12 +228,14 @@ fn replace(path: &Path, bytes: &[u8], force: bool) -> std::io::Result<()> {
     }
 }
 
-/// What a journal's file reads as, if it's there.
-/// A journal's good bytes with its header saying the newer version, if it doesn't yet (`recto_session::edit::marks::journal_marked`).
 /// A journal's good bytes with its header upgraded to at least `min_version`, if it isn't yet.
-fn journal_upgraded_at(path: &Path, good: u64, min_version: u32) -> Option<Vec<u8>> {
-    let bytes = read_ours(path, MAX_JOURNAL_BYTES).ok()??;
-    recto_session::edit::instances::journal_with_version(bytes.get(..usize::try_from(good).ok()?)?, min_version)
+/// Fails closed (`Err(())`) if the existing journal cannot be read or parsed so newer ops are never appended
+/// under an older header (Astra M3 SF3).
+fn journal_upgraded_at(path: &Path, good: u64, min_version: u32) -> Result<Option<Vec<u8>>, ()> {
+    let bytes = read_ours(path, MAX_JOURNAL_BYTES).map_err(|_| ())?.ok_or(())?;
+    let end = usize::try_from(good).map_err(|_| ())?;
+    let prefix = bytes.get(..end).ok_or(())?;
+    record::upgrade_journal_header(prefix, min_version).map_err(|_| ())
 }
 
 fn read_journal(path: &Path) -> Result<Option<(ParsedJournal, u64)>, RecordError> {
@@ -242,7 +244,7 @@ fn read_journal(path: &Path) -> Result<Option<(ParsedJournal, u64)>, RecordError
     };
     let Some(bytes) = bytes else { return Ok(None) };
     let length = bytes.len() as u64;
-    record::parse_journal(&bytes, record::MULTI_EDIT_JOURNAL_VERSION).map(|parsed| Some((parsed, length)))
+    record::parse_journal(&bytes, record::TEXT_EDIT_JOURNAL_VERSION).map(|parsed| Some((parsed, length)))
 }
 
 /// Whether a journal was saved away: it says a save was about to put a file of this identity in place, and that's what's there. So its edits are in the PDF, and it's stale, whether or not the crash let it be removed.
@@ -1058,16 +1060,22 @@ fn write_journals_inner(store: &RecordStore, work: &JournalWork, force: bool, pr
         lines.extend_from_slice(&record::journal_lines(&append.ops));
         let path = folder.join(&name);
         let mut start = known.unwrap_or(0);
-        if let Some(upgraded) = known
-            .filter(|_| ops_version > CURRENT_VERSION)
-            .and_then(|good| journal_upgraded_at(&path, good, ops_version))
-        {
-            if replace(&path, &upgraded, force).is_err() {
-                failed = Some(io_failed("written to"));
-                continue;
+        if let Some(good) = known.filter(|_| ops_version > CURRENT_VERSION) {
+            match journal_upgraded_at(&path, good, ops_version) {
+                Ok(Some(upgraded)) => {
+                    if replace(&path, &upgraded, force).is_err() {
+                        failed = Some(io_failed("written to"));
+                        continue;
+                    }
+                    progress.wrote_bytes += upgraded.len() as u64;
+                    start = upgraded.len() as u64;
+                }
+                Ok(None) => {}
+                Err(()) => {
+                    failed = Some(io_failed("written to"));
+                    continue;
+                }
             }
-            progress.wrote_bytes += upgraded.len() as u64;
-            start = upgraded.len() as u64;
         }
         let result = (|| -> std::io::Result<()> {
             let mut file = local::open_private_for_writing(&path, false)?;

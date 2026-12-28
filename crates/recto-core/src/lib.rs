@@ -27,6 +27,7 @@ pub mod removal;
 pub mod save;
 mod save_error;
 mod signatures;
+pub mod text_edit;
 pub mod verdict;
 pub use effects::{PageEffects, page_effects, page_effects_bytes};
 

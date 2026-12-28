@@ -613,6 +613,8 @@ pub struct SaveSnapshot {
     pub needs_own_pages: bool,
     /// Highlights made as edits on the pages' positions in `slots`, and the file's taken out: what the save writes and takes out.
     pub marks: edit::marks::SaveMarks,
+    /// Staged logical text-block replacements grouped by output page position (0-based).
+    pub text_edits: Vec<(u32, Vec<recto_core::text_edit::TextReplacement>)>,
 }
 
 /// Files read ahead of waking their tabs, held at once. More than wakes can be under way together.

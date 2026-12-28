@@ -28,8 +28,8 @@ recto-reader = { path = "crates/recto-reader" }
 recto-indexer = { path = "crates/recto-indexer" }
 recto-testpdf = { path = "crates/recto-testpdf" }
 recto-update = { path = "crates/recto-update" }
-# The owner's fork, on lopdf 0.48 (synced with upstream 1f9e13d): its lazy IndexedReader, append writer, streaming rewrite, compartmentalized encrypted save, full-page-tree replacement, and inline append/rewrite output caps (`5098348`). `saslprep` keeps ISO 32000-2 Unicode AES-256 password normalization. Pinned to a revision so builds repeat.
-lopdf = { git = "https://github.com/kkollsga/lopdf.git", rev = "509834896369133a938a5b1f7ebadf2761c3d8e6", default-features = false, features = ["saslprep"] }
+# The owner's fork, on lopdf 0.48 (synced with upstream 1f9e13d): its lazy IndexedReader, append writer, streaming rewrite, compartmentalized encrypted save, full-page-tree replacement, inline append/rewrite output caps, and added-stream reference preservation (`5056987`). `saslprep` keeps ISO 32000-2 Unicode AES-256 password normalization. Pinned to a revision so builds repeat.
+lopdf = { git = "https://github.com/kkollsga/lopdf.git", rev = "5056987cb09ca111e3424fdfc8d4f9c8d61bf4ac", default-features = false, features = ["saslprep"] }
 serde = { version = "1", default-features = false, features = ["derive", "std"] }
 serde_json = { version = "1", default-features = false, features = ["std", "float_roundtrip"] }
 libc = { version = "0.2", default-features = false }
@@ -47,6 +47,11 @@ aes-gcm = { version = "0.11.1", default-features = false, features = ["aes", "ze
 hkdf = { version = "0.13", default-features = false }
 grep-regex = { version = "0.1", default-features = false }
 grep-matcher = { version = "0.1", default-features = false }
+# Text editing reflow, glyph metrics, and TrueType subsetting (M3): zero unsafe, no heavy skrifa/write-fonts.
+ttf-parser = { version = "0.25", default-features = false, features = ["std"] }
+subsetter = { version = "0.2", default-features = false }
+unicode-segmentation = { version = "1.13", default-features = false }
+unicode-bidi = { version = "0.3", default-features = false, features = ["hardcoded-data"] }
 
 [workspace.lints.rust]
 # Denied, not forbidden, so a memory test can install a counting allocator. Only recto-platform allows it in library code.

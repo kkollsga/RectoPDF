@@ -69,6 +69,7 @@ pub fn plan_in_memory_within(target: &[u8], added: &[u8], work_limit: u64) -> Re
         added: &added_file,
         highlights: &highlights,
         highlights_gone: &[],
+        text_edits: &[],
     };
     let sources = vec![Some((source, source_map))];
     let plan = Plan::make(
@@ -135,6 +136,7 @@ pub fn highlights_in_memory(target: &[u8]) -> Result<(usize, bool), SaveError> {
         added: &[],
         highlights: &highlights,
         highlights_gone,
+        text_edits: &[],
     };
     reader.check_appendable().map_err(from_append)?;
     let plan = Plan::make(&reader, &map, &request(&[]), &[], signature_facts(&reader), Writer::Append, MAX_COPY_WORK)?;
@@ -236,6 +238,7 @@ pub fn rewrite_in_memory(target: &[u8], added: &[u8], with_added: bool) -> Resul
         added: &added_file,
         highlights: &[],
         highlights_gone: &[],
+        text_edits: &[],
     };
     let sources = vec![Some((source, source_map))];
     let plan = Plan::make(&reader, &map, &request, &sources, signature_facts(&reader), Writer::Rewrite, MAX_COPY_WORK)?;
@@ -319,6 +322,7 @@ mod tests {
             added: &[],
             highlights: &highlights,
             highlights_gone: &[],
+            text_edits: &[],
         };
         let mut plan = Plan::make(&reader, &map, &request, &[], signature_facts(&reader), Writer::Append, MAX_COPY_WORK).unwrap();
         const CAP: u64 = 8 * 1024;
@@ -379,6 +383,7 @@ mod tests {
             added: &[],
             highlights: &[],
             highlights_gone: &gone,
+            text_edits: &[],
         };
         let make = |limit| Plan::make(&reader, &map, &request, &[], signature_facts(&reader), Writer::Rewrite, limit).map(|_| ());
         assert_eq!(make(9), Ok(()), "at the bound");

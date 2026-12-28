@@ -278,6 +278,7 @@ impl<L: DocLoader> Session<L> {
             self.let_go_of_list(id);
         }
         self.journals.drop_fresh(id);
+        self.journals.forget_tab_seq(id);
         self.lists.remove(id);
         self.lists.retire_tab(id);
         self.journal_desk().retire_sleep_file(id);

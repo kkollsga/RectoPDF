@@ -567,6 +567,7 @@ struct PackageSnapshot {
     added: Vec<AddedSource>,
     highlights: Vec<(u32, Vec<[f32; 4]>)>,
     gone: Vec<GoneHighlight>,
+    text_edits: Vec<(u32, Vec<recto_core::text_edit::TextReplacement>)>,
 }
 
 /// Captures the selected edited pages (including rotations, blank pages, unsaved highlights, and removed file
@@ -665,7 +666,7 @@ fn snapshot_selection<A: SessionAccess>(
                 selected_positions.push(pos);
             }
         }
-        let (own_file_pages, selected_slots, added, highlights, gone) = match s.lists().get(id) {
+        let (own_file_pages, selected_slots, added, highlights, gone, text_edits) = match s.lists().get(id) {
             None => {
                 let slots = selected_positions
                     .iter()
@@ -675,7 +676,7 @@ fn snapshot_selection<A: SessionAccess>(
                         quarter_turns: 0,
                     })
                     .collect();
-                (rec.page_count, slots, Vec::new(), Vec::new(), Vec::new())
+                (rec.page_count, slots, Vec::new(), Vec::new(), Vec::new(), Vec::new())
             }
             Some(edits) => {
                 let slots: Vec<PageSlot> = selected_positions.iter().filter_map(|&pos| edits.slots().get(pos as usize).copied()).collect();
@@ -719,7 +720,8 @@ fn snapshot_selection<A: SessionAccess>(
                         }
                     }
                 }
-                (edits.file_pages(), slots, edits.added_sources().to_vec(), highlights, gone)
+                let text_edits = recto_session::edit::text::for_selected_positions(edits, &selected_positions);
+                (edits.file_pages(), slots, edits.added_sources().to_vec(), highlights, gone, text_edits)
             }
         };
         Ok(PackageSnapshot {
@@ -731,6 +733,7 @@ fn snapshot_selection<A: SessionAccess>(
             added,
             highlights,
             gone,
+            text_edits,
         })
     })
 }
@@ -855,6 +858,14 @@ fn write_package(snapshot: &PackageSnapshot, out_path: &Path, max_output_bytes: 
         .map(|(position, rects)| NewHighlight { position: *position, rects })
         .collect();
     let gone = if base_source == 0 { snapshot.gone.as_slice() } else { &[] };
+    let text_edits: Vec<recto_core::text_edit::PageTextEdit<'_>> = snapshot
+        .text_edits
+        .iter()
+        .map(|(position, replacements)| recto_core::text_edit::PageTextEdit {
+            position: *position,
+            replacements,
+        })
+        .collect();
     let request = SaveRequest {
         path: &base_path,
         stamp: base_stamp,
@@ -863,6 +874,7 @@ fn write_package(snapshot: &PackageSnapshot, out_path: &Path, max_output_bytes: 
         added: &added_files,
         highlights: &new_highlights,
         highlights_gone: gone,
+        text_edits: &text_edits,
     };
     let mut hooks = PackageHooks { max_output_bytes };
     // Never unlink `out_path` on writer error: `lopdf` removes its own temporary file on failure, and `Target::NewFile`

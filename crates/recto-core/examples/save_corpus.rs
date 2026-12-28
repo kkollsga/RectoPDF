@@ -88,6 +88,7 @@ fn save_one(copy: &Path, other: &Path) -> Result<String, String> {
         added: &added,
         highlights: &[],
         highlights_gone: &[],
+        text_edits: &[],
     };
     let started = Instant::now();
     let outcome = recto_core::save::save(&request, Target::Same, None, &mut recto_core::save::NoHooks).map_err(|error| error.code().to_string())?;

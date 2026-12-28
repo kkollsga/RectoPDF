@@ -76,6 +76,7 @@ impl JournalDesk<'_> {
             let Some(tab) = self.tabs.tab(id) else { continue };
             let Some(stamp) = tab.file.stamp else { continue };
             let journal = self.name_for(id);
+            self.journals.note_seq(id, waiting.seq);
             let mut header = edit::identity::sidecar::Header::new(&journal, stamp, tab.page_count);
             header.followed_untold = self.lists.get(id).is_some_and(edit::identity::followed_untold);
             out.push(PagesAppend {
@@ -91,13 +92,22 @@ impl JournalDesk<'_> {
     pub(crate) fn append_for(&mut self, id: TabId) -> Option<JournalAppend> {
         let name = self.name_for(id);
         let (tab, path, edits) = (self.tabs.tab(id)?, self.tabs.named_path(id)?, self.lists.get(id)?);
+        let redact_text = self.tabs.withheld_from_agents(id) && edit::text::has_any_or_history(edits);
         let (through, ops) = edits.journal_waiting()?;
         let mut header = JournalHeader::new(id.0, &path, tab.file.stamp, tab.page_count, 0);
-        header.version = header.version.max(edit::instances::journal_version_for_edits(edits));
+        header.version = header.version.max(if redact_text {
+            edit::instances::journal_version_for_edits_redacted(edits)
+        } else {
+            edit::instances::journal_version_for_edits(edits)
+        });
         header.saving = edits.saving().map(Into::into);
-        // A journal starting again has all of it in its first line, whatever's come since.
-        if let Some(replaces) = self.journals.fresh_of(id) {
+        // A journal starting again (or any protected tab with text history, which never emits raw text/undo ops)
+        // writes a complete safe checkpoint instead of incremental operations.
+        if redact_text || self.journals.fresh_of(id).is_some() {
+            let replaces = self.journals.fresh_of(id).cloned().flatten();
             header.keeping = edits.keeping().map(edit::AddedSource::to_record);
+            let base = if redact_text { edit::text::redacted_record(edits) } else { edits.to_record() };
+            self.journals.note_seq(id, through);
             return Some(JournalAppend {
                 tab: id,
                 name,
@@ -105,16 +115,18 @@ impl JournalDesk<'_> {
                 through,
                 ops: Vec::new(),
                 closing: false,
-                base: Some(edits.to_record()),
-                replaces: replaces.clone(),
+                base: Some(base),
+                replaces,
             });
         }
+        let ops = ops.to_vec();
+        self.journals.note_seq(id, through);
         Some(JournalAppend {
             tab: id,
             name,
             header,
             through,
-            ops: ops.to_vec(),
+            ops,
             closing: false,
             base: None,
             replaces: None,
@@ -124,6 +136,10 @@ impl JournalDesk<'_> {
     /// What came of [`Self::work`]: what's in the file can go from here.
     pub fn outcome(&mut self, outcome: JournalOutcome) {
         for (id, through, name) in outcome.written {
+            if self.journals.is_stale_outcome(id, through) {
+                self.journals.written_departing(id, through);
+                continue;
+            }
             self.journals.written(id, through);
             if let Some(edits) = self.lists.get_mut(id) {
                 edits.journal_written(through);
@@ -134,6 +150,9 @@ impl JournalDesk<'_> {
             self.journals.retire_name(name.into_boxed_str());
         }
         for (id, waiting, done) in outcome.pages {
+            if self.journals.is_stale_outcome(id, waiting.seq) {
+                continue;
+            }
             if let Some(edits) = self.lists.get_mut(id) {
                 edit::identity::sidecar_written(edits, &waiting, done);
             }
@@ -146,10 +165,18 @@ impl JournalDesk<'_> {
         let mut out = Vec::with_capacity(ids.len());
         for id in ids {
             let name = self.name_for(id);
-            let (Some(tab), Some(path), Some(list)) = (self.tabs.tab(id), self.tabs.named_path(id), self.lists.edits_record(id)) else {
+            let (Some(tab), Some(path), Some(edits)) = (self.tabs.tab(id), self.tabs.named_path(id), self.lists.get(id)) else {
                 continue;
             };
-            out.push((name, JournalHeader::new(id.0, &path, tab.file.stamp, tab.page_count, 0), list));
+            let redact_text = self.tabs.withheld_from_agents(id) && edit::text::has_any_or_history(edits);
+            let mut header = JournalHeader::new(id.0, &path, tab.file.stamp, tab.page_count, 0);
+            header.version = header.version.max(if redact_text {
+                edit::instances::journal_version_for_edits_redacted(edits)
+            } else {
+                edit::instances::journal_version_for_edits(edits)
+            });
+            let list = if redact_text { edit::text::redacted_record(edits) } else { edits.to_record() };
+            out.push((name, header, list));
         }
         out
     }
@@ -184,6 +211,9 @@ impl JournalLook<'_> {
     /// A list as a whole for a journal's new checkpoint, with its header. Only if nothing's still waiting to go in the file, which the checkpoint would pass.
     pub fn checkpoint_if_caught_up(&self, id: TabId) -> Option<(JournalHeader, record::EditsRecord)> {
         let edits = self.lists.get(id)?;
+        if self.tabs.withheld_from_agents(id) && edit::text::has_any_or_history(edits) {
+            return None;
+        }
         let (seq, waiting) = edits.journal_waiting()?;
         // Nor while what's been read of its pages waits for the sidecar, which a list gone to disk would lose.
         if !waiting.is_empty() || self.journals.is_fresh(id) || self.sidecar_waits(id, edits) {
@@ -197,12 +227,29 @@ impl JournalLook<'_> {
         Some((header, edits.to_record()))
     }
 
-    /// Every list in full by its journal's name, for reading back.
+    /// Every list in full by its journal's name, for reading back (redacting protected text edits so flush
+    /// verifies non-text state on disk while [`Self::has_unpersisted_protected_text_edits`] reports live text edits).
     pub fn lists_by_journal(&self) -> HashMap<String, record::EditsRecord> {
         self.journals
             .names()
-            .filter_map(|(id, name)| Some((name.to_string(), self.lists.get(*id)?.to_record())))
+            .filter_map(|(id, name)| {
+                let edits = self.lists.get(*id)?;
+                let rec = if self.tabs.withheld_from_agents(*id) && edit::text::has_any_or_history(edits) {
+                    edit::text::redacted_record(edits)
+                } else {
+                    edits.to_record()
+                };
+                Some((name.to_string(), rec))
+            })
             .collect()
+    }
+
+    /// Whether any password-protected tab holds live staged text edits kept strictly in memory (never written to
+    /// plaintext journals on disk), so flush and quit report unpersisted edits and prompt.
+    pub fn has_unpersisted_protected_text_edits(&self) -> bool {
+        self.lists
+            .iter()
+            .any(|(id, edits)| self.tabs.withheld_from_agents(*id) && edit::text::has_any(edits))
     }
 
     /// Whether there's anything for [`JournalDesk::work`], which is asked often and costs a look per edited tab.

@@ -41,13 +41,14 @@ impl<L: DocLoader + Clone> Records for OwnRecord<'_, L> {
     /// No sleep files here, so whoever asks, it's the same.
     fn save(&self, _actor: recto_agent::Actor) -> Result<Saved, AgentError> {
         let started = std::time::Instant::now();
-        let (record, checkpoints, lists, edited, retired) = self.with(|session| {
+        let (record, checkpoints, lists, edited, retired, unpersisted_protected) = self.with(|session| {
             // What's been discarded goes, or it would come back at the next restore.
             let retired = session.journal_desk().work().retired;
             let checkpoints = session.journal_desk().checkpoints();
             let lists = session.journal_look().lists_by_journal();
             let edited = session.lists().edited_tabs();
-            (session.to_record(), checkpoints, lists, edited, retired)
+            let unpersisted_protected = session.journal_look().has_unpersisted_protected_text_edits();
+            (session.to_record(), checkpoints, lists, edited, retired, unpersisted_protected)
         });
         for name in &retired {
             self.store.remove_journal(name);
@@ -77,6 +78,13 @@ impl<L: DocLoader + Clone> Records for OwnRecord<'_, L> {
             .write_record(&record, &recto_session::record::PlaceDelta::default(), true)
             .map_err(store_error)?;
         self.store.verify(&record, &lists).map_err(store_error)?;
+        if unpersisted_protected {
+            return Err(AgentError::new(
+                Code::PROTECTED,
+                "A password-protected PDF has unsaved text edits kept only in memory; save that PDF before ending the session.",
+                exit::PROTECTED,
+            ));
+        }
         let (record_bytes, journal_bytes) = self.store.sizes();
         Ok(Saved {
             tabs: record.tabs.len(),

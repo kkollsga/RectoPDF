@@ -737,6 +737,7 @@ fn in_place_plain_and_encrypted_save_succeed_when_all_original_pages_are_deleted
         added: &added,
         highlights: &[],
         highlights_gone: &[],
+        text_edits: &[],
     };
     struct AllowRewrite;
     impl recto_core::save::SaveHooks for AllowRewrite {
@@ -809,6 +810,7 @@ fn in_place_plain_and_encrypted_save_succeed_when_all_original_pages_are_deleted
         added: &enc_added,
         highlights: &[],
         highlights_gone: &[],
+        text_edits: &[],
     };
     let pw = recto_core::Password::new("secret").unwrap();
     let enc_out = recto_core::save::save_with_password(&enc_req, Some(&pw), recto_core::save::Target::Same, None, &mut AllowRewrite).unwrap();
@@ -1005,6 +1007,7 @@ fn small_output_limit_stops_streamed_append_and_rewrite_packages() {
         added: &added,
         highlights: &[],
         highlights_gone: &[],
+        text_edits: &[],
     };
     struct TinyCap;
     impl recto_core::save::SaveHooks for TinyCap {
@@ -1040,6 +1043,7 @@ fn small_output_limit_stops_streamed_append_and_rewrite_packages() {
         added: &[],
         highlights: &highlights,
         highlights_gone: &[],
+        text_edits: &[],
     };
     struct TightObjCap(u64);
     impl recto_core::save::SaveHooks for TightObjCap {

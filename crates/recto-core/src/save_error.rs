@@ -53,6 +53,8 @@ pub enum SaveError {
     CheckFailed { detail: &'static str },
     /// Reading or writing failed.
     Failed,
+    /// A staged text replacement could not be applied safely during Save (overflow, block changed, etc.).
+    TextEdit(String),
     /// The step around the writing failed: noting the save, or carrying the file's attributes.
     PrepareFailed,
 }
@@ -84,6 +86,7 @@ impl SaveError {
             Self::TooLarge => "too_large",
             Self::CheckFailed { .. } => "check_failed",
             Self::Failed => "write_failed",
+            Self::TextEdit(_) => "text_edit_failed",
             Self::PrepareFailed => "prepare_failed",
         }
     }
@@ -120,6 +123,7 @@ impl SaveError {
             Self::TooLarge => "These edits add more than one save can copy at once. Nothing was written.".into(),
             Self::CheckFailed { .. } => "The file as written didn't read back right, so it wasn't put in place. Nothing was changed.".into(),
             Self::Failed => "Writing the file failed, so nothing was changed.".into(),
+            Self::TextEdit(reason) => format!("A text edit couldn't be saved safely: {reason} Nothing was changed."),
             Self::PrepareFailed => "The save couldn't get ready to put the file in place, so nothing was changed.".into(),
         }
     }

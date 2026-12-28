@@ -2070,5 +2070,37 @@ null
     refused {"error":{"candidates":[],"code":"bad_command","exit":1,"message":"That isn't a command RectoPDF knows.","next":"`recto help` lists every command."},"ok":false,"v":1}
 {"cmd":"page_duplicate"}
     refused {"error":{"candidates":[],"code":"bad_command","exit":1,"message":"That isn't a command RectoPDF knows.","next":"`recto help` lists every command."},"ok":false,"v":1}
+{"cmd":"text_edit_blocks","page":1}
+    ok text_edit_blocks TextEditBlocks { tab: "active", page: 1 }
+{"cmd":"text_edit_blocks","tab":"#2","page":3}
+    ok text_edit_blocks TextEditBlocks { tab: "#2", page: 3 }
+{"cmd":"text_edit_blocks","page":1,"extra":1}
+    refused {"error":{"candidates":[],"code":"bad_command","exit":1,"message":"That isn't a command RectoPDF knows.","next":"`recto help` lists every command."},"ok":false,"v":1}
+{"cmd":"text_edit_blocks"}
+    refused {"error":{"candidates":[],"code":"bad_command","exit":1,"message":"That isn't a command RectoPDF knows.","next":"`recto help` lists every command."},"ok":false,"v":1}
+{"cmd":"text_edit_preview","block":"blk-0123456789abcdef","page":1,"text":"Hello"}
+    ok text_edit_preview TextEditPreview { tab: "active", block: "blk-0123456789abcdef", page: 1, text: "Hello", chars: None }
+{"cmd":"text_edit_preview","tab":"#2","block":"blk-0123456789abcdef","page":2,"text":"Hi","chars":"0-3"}
+    ok text_edit_preview TextEditPreview { tab: "#2", block: "blk-0123456789abcdef", page: 2, text: "Hi", chars: Some("0-3") }
+{"cmd":"text_edit_preview","block":"blk-0123456789abcdef","page":1,"text":"Hello","extra":1}
+    refused {"error":{"candidates":[],"code":"bad_command","exit":1,"message":"That isn't a command RectoPDF knows.","next":"`recto help` lists every command."},"ok":false,"v":1}
+{"cmd":"text_edit_preview","page":1}
+    refused {"error":{"candidates":[],"code":"bad_command","exit":1,"message":"That isn't a command RectoPDF knows.","next":"`recto help` lists every command."},"ok":false,"v":1}
+{"cmd":"text_edit_replace","block":"blk-0123456789abcdef","page":1,"text":"Updated"}
+    ok text_edit_replace TextEditReplace { tab: "active", block: "blk-0123456789abcdef", page: 1, text: "Updated", chars: None }
+{"cmd":"text_edit_replace","tab":"#2","block":"blk-0123456789abcdef","page":2,"text":"New","chars":"0-4"}
+    ok text_edit_replace TextEditReplace { tab: "#2", block: "blk-0123456789abcdef", page: 2, text: "New", chars: Some("0-4") }
+{"cmd":"text_edit_replace","block":"blk-0123456789abcdef","page":1,"text":"Updated","extra":1}
+    refused {"error":{"candidates":[],"code":"bad_command","exit":1,"message":"That isn't a command RectoPDF knows.","next":"`recto help` lists every command."},"ok":false,"v":1}
+{"cmd":"text_edit_replace","page":1}
+    refused {"error":{"candidates":[],"code":"bad_command","exit":1,"message":"That isn't a command RectoPDF knows.","next":"`recto help` lists every command."},"ok":false,"v":1}
+{"cmd":"text_edit_delete","block":"blk-0123456789abcdef","page":1}
+    ok text_edit_delete TextEditDelete { tab: "active", block: "blk-0123456789abcdef", page: 1 }
+{"cmd":"text_edit_delete","tab":"#2","block":"blk-0123456789abcdef","page":2}
+    ok text_edit_delete TextEditDelete { tab: "#2", block: "blk-0123456789abcdef", page: 2 }
+{"cmd":"text_edit_delete","block":"blk-0123456789abcdef","page":1,"extra":1}
+    refused {"error":{"candidates":[],"code":"bad_command","exit":1,"message":"That isn't a command RectoPDF knows.","next":"`recto help` lists every command."},"ok":false,"v":1}
+{"cmd":"text_edit_delete","page":1}
+    refused {"error":{"candidates":[],"code":"bad_command","exit":1,"message":"That isn't a command RectoPDF knows.","next":"`recto help` lists every command."},"ok":false,"v":1}
 <65561 bytes>
     refused {"error":{"candidates":[],"code":"bad_command","exit":1,"message":"That command is too long.","next":"`recto help` lists every command."},"ok":false,"v":1}

@@ -74,6 +74,10 @@ Change pages, then save:
   edit tool            Selects the active tool inside Edit Mode: `pages` (sidebar page organization) or `text` (in-place text editing).
   highlight            Highlights what `recto select` takes for the same arguments, as Mark Up > Highlight does: an unsaved edit like a turn, written into the PDF as a standard highlight on Save.
   highlight remove     Takes highlights away, as one step: those made as edits, by number, under a point, or wherever a pick touches one (with none, every one on the page being read), and the file's own under the point or the pick, which the next save takes out of the file (a rewrite, at Full).
+  text-edit blocks     Lists verified text blocks on a page (including running headers and footers), with deterministic IDs, geometry, editability, and staged edits.
+  text-edit preview    Previews natural reflow for replacing a text block (or `--chars START-END` span) and reports whether it fits without overflow.
+  text-edit replace    Stages an undoable in-place text replacement for a verified block (or `--chars START-END` span) with natural reflow; refuses if the replacement overflows.
+  text-edit delete     Stages an undoable deletion of a verified text block (removes its text operators cleanly on save without white-box masking).
 
 Wait instead of polling:
   wait tab-open        Blocks until a tab matching the selector is open.

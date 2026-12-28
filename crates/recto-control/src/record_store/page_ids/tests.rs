@@ -134,6 +134,7 @@ fn an_append_goes_only_onto_this_lists_own_sidecar() {
         unwritten: 1,
         document: false,
         rest: true,
+        seq: 0,
     };
     // Another process (a launch) appends where this one's file ends.
     drop(store);

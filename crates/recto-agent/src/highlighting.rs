@@ -755,6 +755,12 @@ mod tests {
     const RENDERERS: &[(&str, usize, usize, &str)] = &[
         ("recto-agent/src/agreement.rs", 1, 0, "the agreement gate's look at the file's text"),
         (
+            "recto-agent/src/commands/text_edit.rs",
+            1,
+            0,
+            "staged text extraction for `recto text` / search preview after unsaved text edits, never draws a tab",
+        ),
+        (
             "recto-agent/src/extract.rs",
             5,
             3,
@@ -773,7 +779,12 @@ mod tests {
         ("recto-agent/src/render/snapshot.rs", 1, 0, "whether the file allows copying"),
         ("recto-agent/src/render/svg.rs", 1, 1, "`recto export svg`"),
         ("recto-agent/src/search.rs", 1, 0, "the text searched"),
-        ("recto-agent/src/selecting.rs", 1, 0, "the characters a pick takes"),
+        (
+            "recto-agent/src/selecting.rs",
+            2,
+            0,
+            "the characters a pick takes (original file and staged text-edit preview), never draws a tab",
+        ),
         ("recto-app/src/core/proof_draw.rs", 1, 0, "a new version's own test page, no tab's"),
         (
             "recto-control/src/generating/ink.rs",

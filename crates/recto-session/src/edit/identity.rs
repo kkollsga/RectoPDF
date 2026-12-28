@@ -267,6 +267,7 @@ pub(super) fn note(edits: &mut PageEdits, step: &Step) {
                 }
             }
         },
+        Step::Text(_) => {}
     }
     name_with_neighbours(edits, pages);
 }
@@ -526,6 +527,7 @@ pub fn sidecar_waiting(edits: &PageEdits) -> Option<sidecar::Waiting> {
         unwritten: ids.unwritten.len(),
         document: ids.document_unwritten,
         rest,
+        seq: edits.journal_seq(),
     })
 }
 

@@ -838,6 +838,7 @@ fn step_label(step: &Step, edits: &PageEdits, is_undo: bool) -> &'static str {
                 }
             }
         },
+        Step::Text(step) => super::text::action_label(step, is_undo),
     }
 }
 

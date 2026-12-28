@@ -80,6 +80,8 @@ pub struct SaveRequest<'a> {
     pub highlights: &'a [NewHighlight<'a>],
     /// Highlights already in the file to take out (review of R4.3, S2), which makes the save a rewrite.
     pub highlights_gone: &'a [GoneHighlight],
+    /// Verified text block replacements by output page position (M3), which forces a copy-on-write rewrite.
+    pub text_edits: &'a [crate::text_edit::PageTextEdit<'a>],
 }
 
 /// Where a save goes.
@@ -131,9 +133,8 @@ pub fn open_for_save(path: &Path) -> Result<IndexedReader, SaveError> {
 }
 
 /// [`open_for_save`] with an optional password for saving encrypted PDFs while preserving their encryption.
-pub fn open_for_save_with_password(path: &Path, password: Option<&[u8]>) -> Result<IndexedReader, SaveError> {
-    // Through the file wall, as every read of a document by its path is: a page added from a file with no name, or from `/dev`, can't be read.
-    let file = recto_platform::document_file::open(path).map_err(|_| SaveError::Unreadable)?;
+/// Opens an already-verified file descriptor through the bounded save reader (`SAVE_OBJECT_BYTES`), eliminating pathname TOCTOU races.
+pub fn open_file_for_save_with_password(file: std::fs::File, password: Option<&[u8]>) -> Result<IndexedReader, SaveError> {
     let source = FileSource::from_file(file).map_err(|_| SaveError::Unreadable)?;
     let options = IndexedReaderOptions {
         object_bytes: SAVE_OBJECT_BYTES,
@@ -141,6 +142,12 @@ pub fn open_for_save_with_password(path: &Path, password: Option<&[u8]>) -> Resu
         ..IndexedReaderOptions::default()
     };
     IndexedReader::open_with_options(source, options).map_err(refused_on_open)
+}
+
+pub fn open_for_save_with_password(path: &Path, password: Option<&[u8]>) -> Result<IndexedReader, SaveError> {
+    // Through the file wall, as every read of a document by its path is: a page added from a file with no name, or from `/dev`, can't be read.
+    let file = recto_platform::document_file::open(path).map_err(|_| SaveError::Unreadable)?;
+    open_file_for_save_with_password(file, password)
 }
 
 mod annotate;
@@ -153,6 +160,7 @@ mod copying;
 mod sinks;
 mod streams;
 mod temps;
+mod text_overlay;
 pub use crate::signatures::{SignatureFacts, persons_signature, signature_facts, signature_facts_of, signature_facts_of_with_password};
 pub use backups::{backup_name, backup_of, keep_backup, prune_backups};
 use catalog::{catalog_additions, update_catalog};
@@ -160,6 +168,7 @@ use copying::*;
 use sinks::{AppendSink, RewriteSink, Sink, held_size};
 use streams::{EncodedRead, LazyStream};
 pub use temps::{writer_temp_prefix, writer_temp_shape};
+use text_overlay::{apply_text_overlay, merge_imported_overlay, merge_own_overlay};
 
 pub(crate) fn catalog(reader: &IndexedReader) -> Option<Dictionary> {
     match reader.trailer_entry_owned(b"Root").ok()?? {
@@ -203,6 +212,7 @@ fn removed_signatures(summary: &lopdf::RewriteSummary) -> (usize, bool) {
 fn changes_pages(request: &SaveRequest<'_>) -> bool {
     !request.highlights.is_empty()
         || !request.highlights_gone.is_empty()
+        || !request.text_edits.is_empty()
         || request
             .pages
             .iter()
@@ -210,10 +220,10 @@ fn changes_pages(request: &SaveRequest<'_>) -> bool {
             .any(|(at, page)| page.source != 0 || page.page as usize != at || page.quarter_turns != 0)
 }
 
-/// Which writer a request needs: [`writer_for`] its pages, and a rewrite to take a highlight out of the file, so it's gone from it rather than left in
-/// an earlier revision.
+/// Which writer a request needs: [`writer_for`] its pages, and a rewrite to take a highlight out of the file or
+/// replace text operators, so old text bytes are genuinely removed rather than left in an earlier revision.
 pub fn writer_for_request(request: &SaveRequest<'_>) -> Writer {
-    if request.highlights_gone.is_empty() {
+    if request.highlights_gone.is_empty() && request.text_edits.is_empty() {
         writer_for(request.file_pages, request.pages)
     } else {
         Writer::Rewrite
@@ -767,6 +777,8 @@ struct Plan {
     fields_left_out: bool,
     /// Highlights to put on pages.
     highlights: annotate::Highlights,
+    /// Verified text block replacements keyed by output page position (0-based).
+    text_edits: HashMap<usize, Vec<crate::text_edit::TextReplacement>>,
 }
 
 /// What's copied from one added PDF.
@@ -1142,6 +1154,18 @@ impl Plan {
         let sizes: u64 = reader.source_len() + sources.iter().flatten().map(|(source, _)| source.source_len()).sum::<u64>();
         // A rewrite's policy takes usage rights off, with whatever shows of them; an append takes them out of the new revision's catalog.
         let drop_usage_rights = writer == Writer::Append && facts.usage_rights && !facts.certified;
+        let mut text_edits: HashMap<usize, Vec<crate::text_edit::TextReplacement>> = HashMap::new();
+        for page_edit in request.text_edits {
+            let pos = page_edit.position as usize;
+            if pos >= request.pages.len() {
+                return Err(SaveError::EditsDontMatch {
+                    file_pages: request.file_pages,
+                });
+            }
+            if !page_edit.replacements.is_empty() {
+                text_edits.entry(pos).or_default().extend(page_edit.replacements.iter().cloned());
+            }
+        }
         Ok(Self {
             new_tree: tree,
             pages,
@@ -1151,6 +1175,7 @@ impl Plan {
             append_cap: sizes.saturating_mul(2).saturating_add(64 * 1024 * 1024),
             fields_left_out,
             highlights: annotate::Highlights::of(request, (reader, map), request.file_pages, &mut work)?,
+            text_edits,
         })
     }
 
@@ -1183,37 +1208,50 @@ impl Plan {
                 let entry = map.get(page.page as usize).ok_or(SaveError::Damaged)?;
                 let id = entry.id();
                 let turned = *degrees != own_rotation(reader, entry);
+                let out_pos = ids.len();
+                let page_text = self.text_edits.get(&out_pos);
                 let Some(tree) = self.new_tree else {
-                    if turned || self.highlights.on(ids.len()) {
-                        let mut dict = page_dict(reader, id)?;
+                    if turned || self.highlights.on(out_pos) || page_text.is_some() {
+                        let orig_dict = page_dict(reader, id)?;
+                        let mut dict = orig_dict.clone();
                         dict.set("Rotate", Object::Integer(*degrees));
+                        if let Some(replacements) = page_text {
+                            let overlay = apply_text_overlay(reader, page.page as usize, replacements, writer)?;
+                            merge_own_overlay(reader, &orig_dict, &mut dict, overlay)?;
+                        }
                         self.highlights
-                            .dress((ids.len(), page.quarter_turns), frame_of(reader, entry), reader, &mut dict, (writer, cap))?;
+                            .dress((out_pos, page.quarter_turns), frame_of(reader, entry), reader, &mut dict, (writer, cap))?;
                         writer.put(id, Object::Dictionary(dict))?;
                     }
                     ids.push(id);
                     continue;
                 };
-                let mut dict = page_dict(reader, id)?;
+                let orig_dict = page_dict(reader, id)?;
+                let mut dict = orig_dict.clone();
+                let text_overlay = page_text.map(|r| apply_text_overlay(reader, page.page as usize, r, writer)).transpose()?;
+                let owns_resources = text_overlay.as_ref().is_some_and(|o| o.fallback_font.is_some());
                 let inherited = entry.inherited();
                 for (key, owner) in [
                     (&b"Resources"[..], inherited.resources()),
                     (b"MediaBox", inherited.media_box()),
                     (b"CropBox", inherited.crop_box()),
                 ] {
-                    if !dict.has(key)
+                    if !(key == b"Resources" && owns_resources)
+                        && !dict.has(key)
                         && let Some(owner) = owner.filter(|owner| *owner != id)
                         && let Some(value) = inherited_value(reader, Some(owner), id, key)
                     {
-                        let value = share(writer, &mut shared, (0, owner, key), value)?;
-                        dict.set(key, value);
+                        dict.set(key, share(writer, &mut shared, (0, owner, key), value)?);
                     }
                 }
                 dict.set("Parent", Object::Reference(tree));
                 dict.set("Rotate", Object::Integer(*degrees));
+                if let Some(overlay) = text_overlay {
+                    merge_own_overlay(reader, &orig_dict, &mut dict, overlay)?;
+                }
                 // A page the tree lists twice is one object in the file, and can't take one new version for each place: the second is a copy of it.
                 self.highlights
-                    .dress((ids.len(), page.quarter_turns), frame_of(reader, entry), reader, &mut dict, (writer, cap))?;
+                    .dress((out_pos, page.quarter_turns), frame_of(reader, entry), reader, &mut dict, (writer, cap))?;
                 if used_own.insert(id) {
                     writer.put(id, Object::Dictionary(dict))?;
                     ids.push(id);
@@ -1221,6 +1259,7 @@ impl Plan {
                     ids.push(writer.add(Object::Dictionary(dict))?);
                 }
             } else {
+                let out_pos = ids.len();
                 let at = usize::from(page.source) - 1;
                 let (Some((source, source_map)), Some(copy)) = (sources.get(at).and_then(Option::as_ref), self.copies.get(at).and_then(Option::as_ref)) else {
                     return Err(SaveError::Damaged);
@@ -1228,8 +1267,9 @@ impl Plan {
                 let entry = source_map.get(page.page as usize).ok_or(SaveError::Damaged)?;
                 let numbers = &renumbered[at];
                 let new_id = *numbers.get(&entry.id().0).ok_or(SaveError::Damaged)?;
-                let mut dict = copied_page(source, entry)?;
-                if self.highlights.on(ids.len()) {
+                let src_dict = copied_page(source, entry)?;
+                let mut dict = src_dict.clone();
+                if self.highlights.on(out_pos) {
                     annotate::inline_annots(source, &mut dict);
                 }
                 dict = match remap(&Object::Dictionary(dict), copy, numbers) {
@@ -1240,25 +1280,21 @@ impl Plan {
                 if let Ok(Object::Array(items)) = dict.get_mut(b"Annots") {
                     items.retain(|item| !matches!(item, Object::Null));
                 }
-                let inherited = entry.inherited();
-                for (key, owner) in [
-                    (&b"Resources"[..], inherited.resources()),
-                    (b"MediaBox", inherited.media_box()),
-                    (b"CropBox", inherited.crop_box()),
-                ] {
-                    if let Some(owner) = owner.filter(|owner| *owner != entry.id())
-                        && let Some(value) = dict.get(key).ok().cloned()
-                    {
-                        let value = share(writer, &mut shared, (at + 1, owner, key), value)?;
-                        dict.set(key, value);
-                    }
-                }
+                let text_overlay = match self.text_edits.get(&out_pos) {
+                    Some(replacements) => Some(apply_text_overlay(source, page.page as usize, replacements, writer)?),
+                    None => None,
+                };
+                let owns_resources = text_overlay.as_ref().is_some_and(|o| o.fallback_font.is_some());
+                share_inherited_page_values(writer, &mut shared, at + 1, entry, &mut dict, owns_resources)?;
                 if let Some(tree) = self.new_tree {
                     dict.set("Parent", Object::Reference(tree));
                 }
                 dict.set("Rotate", Object::Integer(*degrees));
+                if let Some(overlay) = text_overlay {
+                    merge_imported_overlay(source, &src_dict, copy, numbers, &mut dict, overlay)?;
+                }
                 self.highlights
-                    .dress((ids.len(), page.quarter_turns), frame_of(source, entry), source, &mut dict, (writer, cap))?;
+                    .dress((out_pos, page.quarter_turns), frame_of(source, entry), source, &mut dict, (writer, cap))?;
                 if used_copy[at].insert(entry.id().0) {
                     writer.put(new_id, Object::Dictionary(dict))?;
                     ids.push(new_id);
@@ -1305,6 +1341,33 @@ fn share<'c>(
     let written = Object::Reference(writer.add(value)?);
     shared.insert(key, written.clone());
     Ok(written)
+}
+
+fn share_inherited_page_values<'c>(
+    writer: &mut impl Sink<'c>,
+    shared: &mut HashMap<(usize, ObjectId, &'static [u8]), Object>,
+    source_idx: usize,
+    entry: &PageMapEntry,
+    dict: &mut Dictionary,
+    skip_resources: bool,
+) -> Result<(), SaveError> {
+    let inherited = entry.inherited();
+    for (key, owner) in [
+        (&b"Resources"[..], inherited.resources()),
+        (b"MediaBox", inherited.media_box()),
+        (b"CropBox", inherited.crop_box()),
+    ] {
+        if skip_resources && key == b"Resources" {
+            continue;
+        }
+        if let Some(owner) = owner.filter(|owner| *owner != entry.id())
+            && let Some(value) = dict.get(key).ok().cloned()
+        {
+            let value = share(writer, shared, (source_idx, owner, key), value)?;
+            dict.set(key, value);
+        }
+    }
+    Ok(())
 }
 
 fn page_dict(reader: &IndexedReader, id: ObjectId) -> Result<Dictionary, SaveError> {

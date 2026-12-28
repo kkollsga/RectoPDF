@@ -362,7 +362,15 @@ impl Cmd for Text {
             if let Some(found) = &found {
                 locating::agree(found, &source)?;
             }
-            let read = render::text(&source.path, source.page + 1).map_err(|error| unreadable_if_added_needs_password(error, &source, page));
+            // SF6: If this unencrypted page has staged in-place text edits, materialize a private single-page
+            // preview PDF so ordinary `recto text` agrees with staged edits through PDFium before Save.
+            let staged_preview = super::text_edit::materialize_staged_text_preview(access, id, position, &source)?;
+            let (read_path, read_page) = match &staged_preview {
+                Some((_dir, preview_path)) => (preview_path.as_path(), 1u32),
+                None => (source.path.as_path(), source.page + 1),
+            };
+            let read = render::text(read_path, read_page).map_err(|error| unreadable_if_added_needs_password(error, &source, page));
+            drop(staged_preview);
             let drew = read.as_ref().is_ok_and(|data| data["hidden_text"]["checked"] == true);
             // The draw happened, so the host is told, even if `attach` below refuses the answer for a file that changed since: the page was drawn.
             if drew || read.is_err() {

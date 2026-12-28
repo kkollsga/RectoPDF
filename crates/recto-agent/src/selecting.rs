@@ -122,20 +122,33 @@ impl<A: SessionAccess> Pages<'_, A> {
         if let Some(found) = is_found {
             crate::locating::agree(found, &source)?;
         }
-        match self.docs.iter().position(|(path, _)| *path == source.path) {
-            Some(at) => {
-                let found = self.docs.remove(at);
-                self.docs.push(found);
+        // SF6: If this unencrypted page has staged in-place text edits, read the private single-page preview PDF
+        // (kept outside `self.docs` so its temp directory drops immediately after extraction) so character offsets
+        // and selections match `recto text` before Save.
+        let page_result = if let Some((_dir, preview_path)) = crate::commands::text_edit::materialize_staged_text_preview(self.access, id, position, &source)? {
+            // Respect `MAX_WORKERS` strictly before spawning the temporary preview worker.
+            while self.docs.len() >= MAX_WORKERS {
+                self.docs.remove(0);
             }
-            None => {
-                if self.docs.len() >= MAX_WORKERS {
-                    self.docs.remove(0);
+            let mut doc = open_for_text(&preview_path)?;
+            doc.page_characters(0, true, hidden_check)
+        } else {
+            match self.docs.iter().position(|(path, _)| *path == source.path) {
+                Some(at) => {
+                    let found = self.docs.remove(at);
+                    self.docs.push(found);
                 }
-                self.docs.push((source.path.clone(), open_for_text(&source.path)?));
+                None => {
+                    if self.docs.len() >= MAX_WORKERS {
+                        self.docs.remove(0);
+                    }
+                    self.docs.push((source.path.clone(), open_for_text(&source.path)?));
+                }
             }
-        }
-        let Some((_, doc)) = self.docs.last_mut() else { return Ok(None) };
-        let page = match (doc.page_characters(source.page, true, hidden_check), is_found) {
+            let Some((_, doc)) = self.docs.last_mut() else { return Ok(None) };
+            doc.page_characters(source.page, true, hidden_check)
+        };
+        let page = match (page_result, is_found) {
             (Ok(page), _) => page,
             // A page nobody can read hasn't had its text changed: the refusal is the read's own, as `text --ref` has it, and the page isn't one that failed.
             (Err(error), Some(found)) if found.characters().is_some() => return Err(error.into()),

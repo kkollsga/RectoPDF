@@ -319,6 +319,38 @@ fn a_tab_whose_version_goes_unknown_isnt_held_by_its_sidecar() {
     assert!(s.journal_look().checkpoint_if_caught_up(id).is_some(), "the tab may go to disk");
 }
 
+/// Failure caught (Edit Mode M3 Round 8 SF3): a stale sidecar write acknowledgement captured before `discard_edits`
+/// drains pending page identities from a newly recreated edit list on the same tab.
+#[test]
+fn a_stale_sidecar_outcome_after_discard_does_not_drain_the_new_lists_identities() {
+    let (_dir, _path, mut s, id) = open_ten();
+    s.journals_mut().set_journaling(true);
+    s.edit_pages(id, |e| e.rotate(8, 1, 1)).unwrap();
+    let found1 = identify::read(&identify::work(&s).remove(0)).unwrap();
+    assert!(identify::identified(&mut s, &found1));
+    let stale_work = s.journal_desk().work();
+    assert_eq!(stale_work.pages.len(), 1);
+    let stale_waiting = stale_work.pages[0].waiting.clone();
+
+    // Discard and create a fresh edit list with its own pending page identity.
+    s.discard_edits(id);
+    s.edit_pages(id, |e| e.rotate(8, 1, 1)).unwrap();
+    let found2 = identify::read(&identify::work(&s).remove(0)).unwrap();
+    assert!(identify::identified(&mut s, &found2));
+    assert_eq!(s.journal_desk().work().pages.len(), 1);
+
+    // Deliver the pre-discard sidecar acknowledgement: it MUST be ignored so the new list's identity still waits!
+    s.journal_desk().outcome(JournalOutcome {
+        pages: vec![(id, stale_waiting, crate::edit::identity::sidecar::Done::Written)],
+        ..JournalOutcome::default()
+    });
+    assert_eq!(
+        s.journal_desk().work().pages.len(),
+        1,
+        "stale pre-discard sidecar outcome must not drain the new list's pending page identities"
+    );
+}
+
 /// A loader that says a file has two pages more than its page tree has, as a file whose renderer and structure reader count differently can.
 struct TwoMore;
 

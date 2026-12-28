@@ -50,7 +50,7 @@ recto-testpdf = { path = "../recto-testpdf" }
 # The sample example prints a file's own contents beside the generated ones.
 recto-core = { path = "../recto-core" }
 
-# distillPDF pins lopdf `4707b4f`; RectoPDF's crates are on `5098348`. One lopdf here, as `tests/lockfile.rs` holds: distillPDF's is
+# distillPDF pins lopdf `4707b4f`; RectoPDF's crates are on `5056987`. One lopdf here, as `tests/lockfile.rs` holds: distillPDF's is
 # taken to the app's commit. The URL names `www.github.com`, which GitHub sends on to the same repository, because Cargo won't patch a source to itself.
 [patch."https://github.com/kkollsga/lopdf.git"]
-lopdf = { git = "https://www.github.com/kkollsga/lopdf.git", rev = "509834896369133a938a5b1f7ebadf2761c3d8e6" }
+lopdf = { git = "https://www.github.com/kkollsga/lopdf.git", rev = "5056987cb09ca111e3424fdfc8d4f9c8d61bf4ac" }

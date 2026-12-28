@@ -234,6 +234,7 @@ fn tab_to_save<L: recto_session::DocLoader>(s: &recto_session::Session<L>, tab: 
 /// A target being replaced that changed is neither.
 fn as_said(error: SaveError, request: &SaveRequest<'_>, to: &SaveTo) -> SaveError {
     let whole_file = request.added.is_empty()
+        && request.text_edits.is_empty()
         && usize::try_from(request.file_pages).is_ok_and(|pages| pages == request.pages.len())
         && request
             .pages
@@ -382,6 +383,14 @@ pub fn save<A: SessionAccess>(access: &A, actor: Actor, tab: &TabRef, to: &SaveT
         }
     };
     let (pages, added, highlights) = request_parts(&snapshot, &resolved_added);
+    let text_edits: Vec<recto_core::text_edit::PageTextEdit<'_>> = snapshot
+        .text_edits
+        .iter()
+        .map(|(position, replacements)| recto_core::text_edit::PageTextEdit {
+            position: *position,
+            replacements,
+        })
+        .collect();
     let request = SaveRequest {
         path: &snapshot.path,
         stamp: snapshot.stamp,
@@ -390,6 +399,7 @@ pub fn save<A: SessionAccess>(access: &A, actor: Actor, tab: &TabRef, to: &SaveT
         added: &added,
         highlights: &highlights,
         highlights_gone: &snapshot.marks.gone,
+        text_edits: &text_edits,
     };
     if let Err(refused) = refuse_for_whom(access, actor, id, &request) {
         drop(ending);
@@ -515,13 +525,19 @@ fn note_landed(support: &dyn SaveSupport, original: &Path, saved_as: Option<&Pat
 /// **What this actor may not save,** once what the save would write is known: the owner's steps about the file's highlights on a page it leaves out,
 /// which can't be carried past it, and a rewrite, each below Full. (Below Control nothing saves at all: the table refuses it.)
 fn refuse_for_whom<A: SessionAccess>(access: &A, actor: Actor, id: TabId, request: &SaveRequest<'_>) -> Result<(), AgentError> {
-    access.with(|s| actor.refuse_owner_edits_at_stake(s, crate::actor::Stake::SaveDropsSteps(id)))?;
+    access.with(|s| {
+        actor.refuse_owner_edits_at_stake(s, crate::actor::Stake::SaveDropsSteps(id))?;
+        actor.refuse_owner_edits_at_stake(s, crate::actor::Stake::SaveDropsTextSteps(id))
+    })?;
     if recto_core::save::writer_for_request(request) == Writer::Rewrite {
-        actor.refuse_rewrite(if request.highlights_gone.is_empty() {
-            Rewrite::RemovesPages
-        } else {
+        let reason = if !request.highlights_gone.is_empty() {
             Rewrite::TakesOutHighlight
-        })?;
+        } else if !request.text_edits.is_empty() {
+            Rewrite::EditsText
+        } else {
+            Rewrite::RemovesPages
+        };
+        actor.refuse_rewrite(reason)?;
     }
     Ok(())
 }
@@ -766,6 +782,7 @@ mod tests {
                 added: &[],
                 highlights: &[],
                 highlights_gone: &[],
+                text_edits: &[],
             }
         }
         let (whole, turned) = (&whole[..], &turned[..]);

@@ -463,6 +463,26 @@ pub(crate) fn every_command() -> Vec<Command> {
         Command::from(crate::commands::edit_pages::EditTool {
             tool: recto_session::EditTool::Pages,
         }),
+        Command::from(crate::commands::text_edit::TextEditBlocks { tab: tab(), page: 1 }),
+        Command::from(crate::commands::text_edit::TextEditPreview {
+            tab: tab(),
+            block: "blk-0123456789abcdef".into(),
+            page: 1,
+            text: "Hello".into(),
+            chars: None,
+        }),
+        Command::from(crate::commands::text_edit::TextEditReplace {
+            tab: tab(),
+            block: "blk-0123456789abcdef".into(),
+            page: 1,
+            text: "Hello".into(),
+            chars: None,
+        }),
+        Command::from(crate::commands::text_edit::TextEditDelete {
+            tab: tab(),
+            block: "blk-0123456789abcdef".into(),
+            page: 1,
+        }),
         Command::from(crate::commands::contents::ContentsFold { entry: 0, tab: tab() }),
         Command::from(crate::commands::contents::ContentsShow {
             which: commands::contents::Which::Generated,

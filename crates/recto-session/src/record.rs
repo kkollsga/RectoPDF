@@ -64,6 +64,9 @@ pub const INSTANCED_JOURNAL_VERSION: u32 = 3;
 /// A journal carrying Edit Mode M1 features (disjoint multi-range steps/ops, synthetic blank pages, or managed copied/duplicated sources) says this
 /// version, so M0 (v3) and earlier builds leave it untouched as `RecordError::Newer(4)` instead of treating unknown ops as torn tails.
 pub const MULTI_EDIT_JOURNAL_VERSION: u32 = 4;
+/// A journal carrying Edit Mode M3 logical text edits (`text_edits`, `StepRecord::Text`, `JournalOp::Text`) says
+/// this version, so M1/M2 (v4) and earlier builds leave it untouched as `RecordError::Newer(5)`.
+pub const TEXT_EDIT_JOURNAL_VERSION: u32 = 5;
 
 /// A window's or screen's place on the desktop, in the system's own points.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -840,6 +843,8 @@ pub enum StepRecord {
     Mark(crate::edit::marks::MarkStepRecord),
     /// Atomic disjoint multi-range page step (Edit Mode M1).
     Multi(crate::edit::multi::MultiStepRecord),
+    /// Logical in-place text replacement/deletion step (Edit Mode M3).
+    Text(crate::edit::text::TextStepRecord),
 }
 
 /// Runs one list may have: one per slot.
@@ -916,6 +921,13 @@ pub struct EditsRecord {
     /// High-water mark of the highlight ID allocator, so compaction never reuses a highlight number after removal/save.
     #[serde(default, skip_serializing_if = "is_zero_u32")]
     pub next_mark_id: u32,
+    /// Staged logical in-place text replacements keyed by page instance (Edit Mode M3, v5 journals).
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "capped::<_, _, { crate::edit::text::MAX_TEXT_EDITS }>"
+    )]
+    pub text_edits: Vec<crate::edit::text::TextEditRecord>,
 }
 
 fn is_zero_u32(v: &u32) -> bool {
@@ -953,6 +965,9 @@ pub enum JournalOp {
     /// Blank page inserted at `at` with exact centipoint dimensions `(w, h)` (Edit Mode M1).
     #[serde(rename = "b")]
     Blank(u32, u32, u32, AuthorName),
+    /// Logical in-place text replacement/deletion (Edit Mode M3, v5 journals).
+    #[serde(rename = "t")]
+    Text(crate::edit::text::TextOp),
 }
 
 /// A journal's first line.
@@ -1049,6 +1064,36 @@ pub fn journal_header(bytes: &[u8]) -> Option<JournalHeader> {
     serde_json::from_slice::<JournalHeader>(json)
         .ok()
         .filter(|header| header.format == JOURNAL_KIND && header.version > 0 && header.tab != 0 && header.path.fits())
+}
+
+/// Returns `prefix` with its header version upgraded to at least `min_version`, or `Ok(None)` if already
+/// `>= min_version` (and within supported versions). Fails closed (`Err`) if the prefix exceeds bounds,
+/// the header is missing/corrupt/invalid, or its version is newer than this build supports (SF3).
+pub fn upgrade_journal_header(prefix: &[u8], min_version: u32) -> Result<Option<Vec<u8>>, RecordError> {
+    if prefix.len() > MAX_JOURNAL_BYTES || min_version == 0 || min_version > TEXT_EDIT_JOURNAL_VERSION {
+        return Err(RecordError::Damaged("too large"));
+    }
+    let (json, used) = read_line(prefix).ok_or(RecordError::Damaged("no header"))?;
+    let mut header: JournalHeader = serde_json::from_slice(json).map_err(|_| RecordError::Damaged("bad header"))?;
+    if header.format != JOURNAL_KIND || header.version == 0 {
+        return Err(RecordError::Damaged("another kind of file"));
+    }
+    if header.version > TEXT_EDIT_JOURNAL_VERSION {
+        return Err(RecordError::Newer(header.version));
+    }
+    if !header.path.fits() || header.tab == 0 || header.file_pages as usize > MAX_PAGES || header.base_seq > u64::MAX / 2 {
+        return Err(RecordError::Damaged("a header that breaks a rule"));
+    }
+    if header.version >= min_version {
+        return Ok(None);
+    }
+    header.version = min_version;
+    let mut out = journal_line(&serde_json::to_vec(&header).map_err(|_| RecordError::Damaged("bad header"))?);
+    out.extend_from_slice(&prefix[used..]);
+    if out.len() > MAX_JOURNAL_BYTES {
+        return Err(RecordError::Damaged("too large"));
+    }
+    Ok(Some(out))
 }
 
 pub(crate) fn read_line(bytes: &[u8]) -> Option<(&[u8], usize)> {
@@ -1449,47 +1494,7 @@ pub fn look_at_file(path: &Path, saved: Option<FileStamp>) -> FileStatus {
 }
 
 /// Words for what happened to the record as a whole, shown until the reader has moved on. A record keeps only the code.
-pub mod notices {
-    pub const DAMAGED: &str = "record_damaged";
-    pub const NEWER: &str = "record_newer";
-    pub const NEWER_KEPT: &str = "record_newer_kept";
-    pub const OTHER_INSTANCE: &str = "other_instance";
-    pub const UNREADABLE: &str = "record_unreadable";
-    pub const OLDER_RECORD: &str = "record_older";
-    /// An unfinished removal (`recto_control::removal_store::gate::Withheld::code`, which these two are).
-    pub const REMOVAL_PENDING: &str = "removal_pending";
-    pub const REMOVAL_UNREADABLE: &str = "removal_unreadable";
-
-    /// The words for a code. `None` for one this build doesn't know, which is all a forged one can come to.
-    pub fn words(code: &str) -> Option<&'static str> {
-        Some(match code {
-            DAMAGED => {
-                "Your last session's state couldn't be read. Any unsaved edits that could be found have been brought back, and the damaged state has been kept in the state folder. None of your PDFs were touched."
-            }
-            NEWER => "Your last session was saved by a newer version of RectoPDF, so it's been left as it is, ready for that version. RectoPDF started empty.",
-            NEWER_KEPT => {
-                "Your last session was saved by a newer version of RectoPDF, so it's been left as it is. This is your session from before that update."
-            }
-            OTHER_INSTANCE => "Another RectoPDF is keeping your session's state, so what you do in this window won't be remembered.",
-            OLDER_RECORD => {
-                "The latest save of your session's state couldn't be read, so this is the one before it, and the last moments before you closed may be missing. Any unsaved edits are still here, as those are kept apart."
-            }
-            UNREADABLE => {
-                "Your last session's state couldn't be read just now, so it's been left as it is, and what you do in this window won't be remembered. Quit and open RectoPDF again to try again."
-            }
-            REMOVAL_PENDING => {
-                "RectoPDF stopped part way through removing data from a document. So that nothing it was removing comes back, your last session has been left exactly as it is and wasn't reopened, and what you do in this window won't be remembered."
-            }
-            REMOVAL_UNREADABLE => {
-                "RectoPDF found an unfinished removal it can't read (it may be damaged, from a newer RectoPDF, or on a disk it can't write to). So that nothing it was removing comes back, your last session has been left exactly as it is and wasn't reopened, and what you do in this window won't be remembered."
-            }
-            _ => return None,
-        })
-    }
-
-    /// When writing it out has failed. Never kept, so it needs no code.
-    pub const SAVE_FAILED: &str = "RectoPDF couldn't save its state, so what's changed since the last save would be lost if it closed now.";
-}
+pub mod notices;
 
 #[cfg(test)]
 mod tests {
@@ -1847,6 +1852,7 @@ mod tests {
             slot_instances: Vec::new(),
             next_instance_id: 0,
             next_mark_id: 0,
+            text_edits: Vec::new(),
         };
         assert!(validate_edits(&good).is_ok());
         let by = AuthorName::Owner;

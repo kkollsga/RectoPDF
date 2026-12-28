@@ -243,6 +243,7 @@ codes! {
     NO_PAGES_LEFT = "no_pages_left", Next::ByExit;
     NO_RECORD = "no_record", Next::ByExit;
     NO_STATE = "no_state", Next::ByExit;
+    NO_SUCH_BLOCK = "no_such_block", Next::Says("`recto text-edit blocks <page>` lists editable text blocks and their IDs.");
     NO_SUCH_CLIPBOARD = "no_such_clipboard", Next::Says("Run `recto page copy <pages>` first to get a token.");
     NO_SUCH_ENTRY = "no_such_entry", Next::ByExit;
     NO_SUCH_HIGHLIGHT = "no_such_highlight", Next::Says("`recto highlights` lists this tab's unsaved highlights and their numbers.");
@@ -318,6 +319,7 @@ codes! {
     PLACE_WITHHELD = "place_withheld", Next::Says("Its place is given again once the user has gone to a page in that tab themselves, by its number or the contents. Nothing an agent does gives it back.");
     PREPARE_FAILED = "prepare_failed", Next::ByExit;
     PROTECTED = "protected", Next::Says("Tell the user. Only they can allow an agent to read a protected document, and this version can't ask them, so work on another file.");
+    PROTECTED_EDITS_IN_MEMORY = "protected_edits_in_memory", Next::Says("Save the protected document in the app before quitting; its edited text is kept in memory only and never written to plaintext journals.");
     QA_FAILED = "qa_failed", Next::ByExit;
     QA_NEEDS_APP = "qa_needs_app", Next::ByExit;
     QA_REFUSED = "qa_refused", Next::ByExit;
@@ -369,6 +371,9 @@ codes! {
     STRUCTURE_UNCONFIRMED = "structure_unconfirmed", Next::Says("Ask again later; if it keeps happening, tell the user RectoPDF couldn't confirm its heading reader was walled off on this Mac.");
     STRUCTURE_WALLS_FAILED = "structure_walls_failed", Next::Says("Tell the user RectoPDF's heading reader can't close itself off on this version of macOS, so it won't read PDFs here, and give them this code and their macOS version to report. Nothing needs reinstalling.");
     TARGET_EXISTS = "target_exists", Next::ByExit;
+    TEXT_BLOCK_NOT_EDITABLE = "text_block_not_editable", Next::Says("Choose a different block, or inspect why with `recto text-edit blocks <page>`.");
+    TEXT_EDIT_FAILED = "text_edit_failed", Next::ByExit;
+    TEXT_EDIT_OVERFLOW = "text_edit_overflow", Next::Says("Shorten the replacement text until it fits within the block.");
     TIMED_OUT = "timed_out", Next::ByExit;
     TOO_COMPLEX = "too_complex", Next::ByExit;
     TOO_FEW_PANES = "too_few_panes", Next::ByExit;

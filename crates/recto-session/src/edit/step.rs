@@ -4,6 +4,7 @@ use super::PageSlot;
 use super::instances::{self, PageInstanceId, RestoredSlots};
 use super::marks::{MarkStep, Marks};
 use super::multi;
+use super::text;
 use crate::record::{SlotRun, StepRecord};
 
 /// A step and how to reverse it. Each direction of undo and redo produces the other.
@@ -31,6 +32,8 @@ pub(super) enum Step {
     Mark(Box<MarkStep>),
     /// Atomic disjoint multi-range page step (see [`super::multi`]).
     Multi(Box<multi::MultiStep>),
+    /// Logical in-place text replacement/deletion step (see [`super::text`]).
+    Text(Box<text::TextStep>),
 }
 
 impl Step {
@@ -54,6 +57,7 @@ impl Step {
             },
             Self::Mark(step) => StepRecord::Mark(step.to_record()),
             Self::Multi(step) => StepRecord::Multi(step.to_record()),
+            Self::Text(step) => StepRecord::Text(step.to_record()),
         }
     }
 
@@ -80,6 +84,7 @@ impl Step {
             },
             StepRecord::Mark(step) => Self::Mark(Box::new(MarkStep::from_record(step))),
             StepRecord::Multi(step) => Self::Multi(Box::new(multi::MultiStep::from_record(step))),
+            StepRecord::Text(step) => Self::Text(Box::new(text::TextStep::from_record(step))),
         }
     }
 
@@ -90,6 +95,7 @@ impl Step {
             // A highlight on a page of the tab's own file needs nothing kept: a save moves it onto the page's new number (`marks::saved`).
             Self::Mark(step) => source != 0 && step.adds().iter().any(|mark| mark.source == source),
             Self::Multi(step) => step.uses_source(source),
+            Self::Text(step) => step.uses_source(source),
             _ => false,
         }
     }
@@ -103,6 +109,7 @@ impl Step {
             }
             Self::Mark(step) => step.inverse_held_bytes(marks),
             Self::Multi(step) => step.inverse_held_bytes(has_instances),
+            Self::Text(step) => step.held_bytes(),
             _ => 0,
         }
     }
@@ -113,6 +120,7 @@ impl Step {
             Self::Restore { restored, .. } => restored.held_bytes(),
             Self::Mark(step) => step.held_bytes(),
             Self::Multi(step) => step.held_bytes(),
+            Self::Text(step) => step.held_bytes(),
             _ => 0,
         }
     }

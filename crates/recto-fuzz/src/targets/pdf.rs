@@ -22,14 +22,21 @@ const BUDGET: Budget = Budget {
     memory: 512 * 1024 * 1024,
 };
 
-/// Mutated real files. Catches: a panic, a hang or a bomb in opening, the page tree, the outline, name trees, or the field tree, on anything a damaged or hostile file can hold.
+/// Mutated real files. Catches: a panic, a hang or a bomb in opening, the page tree, the outline, name trees, the field tree, or text-edit content-stream inspection/rewrite, on anything a damaged or hostile file can hold.
 pub fn check_bytes(data: &[u8]) {
     read(data);
+    within("text-edit inspection and rewrite on raw bytes", BUDGET, || {
+        recto_core::text_edit::fuzz_inspect_and_rewrite_bytes(data);
+    });
 }
 
 /// Files built from the fuzz bytes, always with a true cross-reference table, so structure is what's hostile rather than the framing. Catches: loops, depth, width and dangling references in the walks, which random bytes in a real file rarely make.
 pub fn check_tree(data: &[u8]) {
-    read(&build_tree(data));
+    let tree = build_tree(data);
+    read(&tree);
+    within("text-edit inspection and rewrite on structured tree", BUDGET, || {
+        recto_core::text_edit::fuzz_inspect_and_rewrite_bytes(&tree);
+    });
 }
 
 /// Save's planner, copier and remapper on a hostile file, as the file pages are added from and as the file saved: they refuse or write a file that reads back with

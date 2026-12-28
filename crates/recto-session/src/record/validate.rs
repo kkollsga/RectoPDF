@@ -58,6 +58,11 @@ fn steps_fit(steps: &[EntryRecord], mut length: u64, file_pages: u32, added: &[A
                     return Err(bad("a step out of range"));
                 }
             }
+            StepRecord::Text(step) => {
+                if !crate::edit::text::step_record_fits(step, file_pages, added) {
+                    return Err(bad("a text edit out of range"));
+                }
+            }
         }
     }
     Ok(())
@@ -89,7 +94,8 @@ fn validate_instances(edits: &EditsRecord, length: u64) -> Result<(), RecordErro
         StepRecord::Multi(crate::edit::multi::MultiStepRecord::RestoreRuns { runs }) => runs.iter().any(|r| !r.instances.is_empty()),
         _ => false,
     });
-    if !has_slots && (edits.next_instance_id > 0 || any_mark_has_instance || any_restore_has_instance) {
+    let any_text = !edits.text_edits.is_empty() || edits.undo.iter().chain(&edits.redo).any(|e| matches!(&e.step, StepRecord::Text(_)));
+    if !has_slots && (edits.next_instance_id > 0 || any_mark_has_instance || any_restore_has_instance || any_text) {
         return Err(bad("partial slot instances"));
     }
     if !has_slots {
@@ -146,12 +152,38 @@ fn validate_instances(edits: &EditsRecord, length: u64) -> Result<(), RecordErro
         check_mark(mark, &mut max_id)?;
     }
     for entry in edits.undo.iter().chain(&edits.redo) {
-        if let StepRecord::Mark(step) = &entry.step {
-            for mark in step.adds() {
-                check_mark(mark, &mut max_id)?;
+        match &entry.step {
+            StepRecord::Mark(step) => {
+                for mark in step.adds() {
+                    check_mark(mark, &mut max_id)?;
+                }
             }
+            StepRecord::Text(step) => {
+                let raw = step.instance.get();
+                if raw > MAX_INSTANCE_ID {
+                    return Err(bad("a text edit instance out of range"));
+                }
+                max_id = max_id.max(raw);
+                match index.origin_of(raw) {
+                    Some(origin) if origin == (step.source, step.page) => {}
+                    _ => return Err(bad("a text edit instance disagrees with its page")),
+                }
+            }
+            _ => {}
         }
     }
+    for rec in &edits.text_edits {
+        let raw = rec.instance.get();
+        if raw > MAX_INSTANCE_ID {
+            return Err(bad("a text edit instance out of range"));
+        }
+        max_id = max_id.max(raw);
+        match index.origin_of(raw) {
+            Some(origin) if origin == (rec.source, rec.page) => {}
+            _ => return Err(bad("a text edit instance disagrees with its page")),
+        }
+    }
+    validate_text_history(edits)?;
 
     let min_next = max_id.saturating_add(1);
     if edits.next_instance_id != 0 && edits.next_instance_id < min_next {
@@ -160,6 +192,71 @@ fn validate_instances(edits: &EditsRecord, length: u64) -> Result<(), RecordErro
     let effective_next = u64::from(edits.next_instance_id.max(min_next));
     if effective_next.saturating_add(legacy_restore_slots) > u64::from(MAX_INSTANCE_ID) + 1 {
         return Err(bad("instance allocator exhausted by history"));
+    }
+    Ok(())
+}
+
+/// Validates that every `StepRecord::Text` transition in `undo` and `redo` is consistent with live `text_edits`
+/// (SF2): walking each stack in execution order (newest first) must find `current == step.before`, `before != after`,
+/// consistent `original_hash` per `(instance, block_id)`, and live count/bytes within bounds.
+fn validate_text_history(edits: &EditsRecord) -> Result<(), RecordError> {
+    let bad = RecordError::Damaged;
+    let has_text_steps = edits.undo.iter().chain(&edits.redo).any(|e| matches!(e.step, StepRecord::Text(_)));
+    if !has_text_steps {
+        return Ok(());
+    }
+    let mut base_live: std::collections::HashMap<(instances::PageInstanceId, &str), &str> = std::collections::HashMap::with_capacity(edits.text_edits.len());
+    let mut hashes: std::collections::HashMap<(instances::PageInstanceId, &str), &str> = std::collections::HashMap::with_capacity(edits.text_edits.len());
+    let mut base_bytes = 0usize;
+    for rec in &edits.text_edits {
+        let key = (rec.instance, rec.block_id.as_str());
+        if let Some(&prev_hash) = hashes.get(&key)
+            && prev_hash != rec.original_hash.as_str()
+        {
+            return Err(bad("text edit anchor hash disagrees"));
+        }
+        hashes.insert(key, rec.original_hash.as_str());
+        base_live.insert(key, rec.new_text.as_str());
+        base_bytes = base_bytes.saturating_add(rec.new_text.len());
+    }
+    for stack in [&edits.undo, &edits.redo] {
+        let mut live = base_live.clone();
+        let mut bytes = base_bytes;
+        for entry in stack.iter().rev() {
+            let StepRecord::Text(step) = &entry.step else {
+                continue;
+            };
+            if step.before == step.after {
+                return Err(bad("no-op text edit step in history"));
+            }
+            let key = (step.instance, step.block_id.as_str());
+            if let Some(&prev_hash) = hashes.get(&key) {
+                if prev_hash != step.original_hash.as_str() {
+                    return Err(bad("text edit history anchor hash disagrees"));
+                }
+            } else {
+                hashes.insert(key, step.original_hash.as_str());
+            }
+            let current = live.get(&key).copied();
+            if current != step.before.as_deref() {
+                return Err(bad("text edit history disagrees with live state"));
+            }
+            if let Some(old) = current {
+                bytes = bytes.saturating_sub(old.len());
+            }
+            match step.after.as_deref() {
+                Some(next) => {
+                    live.insert(key, next);
+                    bytes = bytes.saturating_add(next.len());
+                    if live.len() > crate::edit::text::MAX_TEXT_EDITS || bytes > crate::edit::text::MAX_TOTAL_TEXT_EDIT_BYTES {
+                        return Err(bad("text edit history exceeds cap"));
+                    }
+                }
+                None => {
+                    live.remove(&key);
+                }
+            }
+        }
     }
     Ok(())
 }
@@ -203,11 +300,17 @@ pub fn validate_edits(edits: &EditsRecord) -> Result<(), RecordError> {
                 held_slots = held_slots.saturating_add(slots);
                 held_bytes = held_bytes.saturating_add(bytes);
             }
+            StepRecord::Text(step) => {
+                held_bytes = held_bytes.saturating_add(crate::edit::text::step_record_held_bytes(step));
+            }
             _ => {}
         }
     }
     if held_slots > MAX_EXPANDED_SLOTS || held_bytes > MAX_EXPANDED_HISTORY_BYTES {
         return Err(bad("too much history"));
+    }
+    if !crate::edit::text::records_fit(&edits.text_edits, edits.file_pages, &edits.added) {
+        return Err(bad("a text edit out of range"));
     }
     if !MarkRecord::all_fit(&edits.marks, edits.file_pages, &edits.added) {
         return Err(bad("a highlight out of range"));

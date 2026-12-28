@@ -38,6 +38,7 @@ pub mod session;
 pub mod sync;
 pub mod tabs;
 pub mod text;
+pub mod text_edit;
 pub mod updates;
 pub mod view;
 pub mod words;
@@ -443,6 +444,10 @@ family! {
         Highlight(highlight::Highlight),
         #[line(highlight::line::HighlightRemove)]
         HighlightRemove(highlight::HighlightRemove),
+        TextEditBlocks(text_edit::TextEditBlocks),
+        TextEditPreview(text_edit::TextEditPreview),
+        TextEditReplace(text_edit::TextEditReplace),
+        TextEditDelete(text_edit::TextEditDelete),
     }
 }
 
