@@ -375,7 +375,7 @@ impl QaBridge {
         }
     }
 
-    pub fn run(&self, command: &Qa) -> Result<Value, AgentError> {
+    pub fn run(&self, actor: recto_agent::Actor, command: &Qa) -> Result<Value, AgentError> {
         match command {
             Qa::QaRead(QaRead { verb, out, timeout_ms }) => match verb.as_str() {
                 "state" => self.state(),
@@ -384,7 +384,7 @@ impl QaBridge {
                 "copied" => self.ask("copied", ""),
                 _ => Err(bad("That isn't a QA command.")),
             },
-            Qa::QaDrive(QaDrive { verb, value, timeout_ms, tab }) => self.drive_on_the_shown_tab(verb, value, *timeout_ms, tab.as_ref()),
+            Qa::QaDrive(QaDrive { verb, value, timeout_ms, tab }) => self.drive_on_the_shown_tab(actor, verb, value, *timeout_ms, tab.as_ref()),
         }
     }
 
@@ -410,14 +410,21 @@ impl QaBridge {
     /// **The verbs that act on whatever tab the window shows** ([`recto_agent::commands::qa::ON_THE_SHOWN_TAB`]) say which tab that was, as
     /// `acted_on_tab`, and with `--tab` are refused, with nothing done, if the window shows another (owner, 2026-11-13: "Shouldnt it be clear which tab the
     /// action is sent to?"). Any other verb is refused `--tab`, as it isn't about the tab shown.
-    fn drive_on_the_shown_tab(&self, verb: &str, value: &str, timeout_ms: Option<u64>, expected: Option<&recto_agent::TabRef>) -> Result<Value, AgentError> {
+    fn drive_on_the_shown_tab(
+        &self,
+        actor: recto_agent::Actor,
+        verb: &str,
+        value: &str,
+        timeout_ms: Option<u64>,
+        expected: Option<&recto_agent::TabRef>,
+    ) -> Result<Value, AgentError> {
         if !recto_agent::commands::qa::ON_THE_SHOWN_TAB.contains(&verb) {
             if expected.is_some() {
                 return Err(bad(
-                    "`--tab` is only for `qa menu`, `qa button`, `qa key-action` and `qa print-to-pdf`, which act on the tab the window shows.",
+                    "`--tab` is only for window-tab QA verbs (`qa menu`, `qa button`, `qa key-action`, `qa print-to-pdf`, `qa thumb-*`), which act on the tab the window shows.",
                 ));
             }
-            return self.drive(verb, value, timeout_ms);
+            return self.drive(actor, verb, value, timeout_ms);
         }
         let inner = self.inner().ok_or_else(|| bad("The app is going away."))?;
         let shown = lock(&inner.published).reader.shown_tab;
@@ -425,7 +432,7 @@ impl QaBridge {
             .map(|expected| inner.host.session.with_session(|session| recto_agent::select_tab(session, expected)))
             .transpose()?;
         let acted_on = on_the_shown_tab(shown, meant.map(|id| id.0))?;
-        let mut answer = self.drive(verb, value, timeout_ms)?;
+        let mut answer = self.drive(actor, verb, value, timeout_ms)?;
         answer["acted_on_tab"] = acted_on;
         Ok(answer)
     }
@@ -452,12 +459,12 @@ impl QaBridge {
         Ok(())
     }
 
-    fn drive(&self, verb: &str, value: &str, timeout_ms: Option<u64>) -> Result<Value, AgentError> {
+    fn drive(&self, actor: recto_agent::Actor, verb: &str, value: &str, timeout_ms: Option<u64>) -> Result<Value, AgentError> {
         // The table says what a client may drive: a verb with a `qa_drive` row. Nothing else gets further, here or at the host.
         if verbs::row_of(verb).is_none_or(|row| row.tag != QaDrive::TAG) {
             return Err(bad("That isn't a QA command."));
         }
-        refused_in_a_release(recto_platform::RELEASE_BUILD, verb)?;
+        refused_in_a_release(recto_platform::RELEASE_BUILD, verb, value)?;
         let number = |low: f64, high: f64| -> Result<f64, AgentError> {
             value
                 .parse::<f64>()
@@ -533,7 +540,11 @@ impl QaBridge {
                 return self.ask("state", "");
             }
             "click_row" | "contents_context_menu" => {
-                check_drive_value(verb, value)?;
+                if verb == "contents_context_menu" {
+                    self.check_page_editor_drive(actor, verb, value)?;
+                } else {
+                    check_drive_value(verb, value)?;
+                }
                 if let Some(row) = value.strip_prefix("fold:").and_then(|row| row.parse().ok()) {
                     let inner = self.inner().ok_or_else(|| bad("The app is going away."))?;
                     let published = lock(&inner.published);
@@ -543,21 +554,18 @@ impl QaBridge {
                     }
                 }
             }
-            "appearance" | "window" | "hover" | "compare_click" | "pane_focus" | "pane_scroll" | "pane_context_menu" | "resize" | "contents_scroll"
-            | "contents_pointer" | "corner_pointer" | "reduce_motion" | "reveal" | "scroller_style" | "menu" | "panel" | "button" | "zoom_type"
-            | "page_type" | "find_type" | "find_key" | "find_click" | "swipe" | "context_menu" | "key_action" | "full_screen" | "minimise" | "hide_app"
-            | "focus" | "frontmost" | "sheet" | "sheet_answer" | "sidebar_width" | "accessibility" => check_drive_value(verb, value)?,
-            "palette_type" | "palette_key" => {
-                check_drive_value(verb, value)?;
-                if !self.inner().is_some_and(|inner| inner.tools.palette().is_open()) {
-                    return Err(bad("The palette isn't open. `recto qa menu palette.open` opens it."));
-                }
+            "appearance" | "window" | "hover" | "compare_click" | "pane_focus" | "pane_scroll" | "resize" | "contents_scroll" | "contents_pointer"
+            | "corner_pointer" | "reduce_motion" | "reveal" | "scroller_style" | "button" | "zoom_type" | "page_type" | "find_type" | "find_key"
+            | "find_click" | "swipe" | "full_screen" | "minimise" | "hide_app" | "focus" | "frontmost" | "sheet" | "sheet_answer" | "sidebar_width"
+            | "accessibility" | "sidebar_tab" | "thumb_click" => check_drive_value(verb, value)?,
+            "menu" | "panel" | "key_action" | "context_menu" | "pane_context_menu" | "thumb_drag" | "thumb_key" | "thumb_context" | "thumb_drop_pdf" => {
+                self.check_page_editor_drive(actor, verb, value)?
             }
+            "palette_type" | "palette_key" => return self.drive_palette(actor, verb, value),
             // A test's password, for a test's own file: the sheet showing must be asking about a file in the quiet run's state folder or a temp folder, so this can't type into a sheet for one of the person's own (review O6).
             "password" => {
                 check_drive_value(verb, value)?;
-                let inner = self.inner().ok_or_else(|| bad("The app is going away."))?;
-                password_sheet_is_a_tests(&inner)?;
+                password_sheet_is_a_tests(&*self.inner().ok_or_else(|| bad("The app is going away."))?)?;
             }
             "entry_points" | "services" => return self.ask(verb, value),
             // A paste of one type from another app, as the system asks for it: a promised type is made now, and what's on the clipboard comes back as `qa copied` says it.
@@ -596,6 +604,58 @@ impl QaBridge {
         }
         let delivered = delivery::capture(verb, self.ask(verb, value)?);
         // A click goes to the session thread and comes back as a model. The answer is what's true once that's happened, so nobody has to sleep and hope.
+        self.core.flush(ANSWER_AFTER_CLICK);
+        Ok(delivery::report(delivered, self.ask("state", "")?))
+    }
+
+    fn check_page_editor_drive(&self, actor: recto_agent::Actor, verb: &str, value: &str) -> Result<(), AgentError> {
+        check_drive_value(verb, value)?;
+        if let Some(item) = qa_mutation_item(verb, value)
+            && !is_page_editor_mutation(item)
+        {
+            return Ok(());
+        }
+        if !actor.may(recto_agent::Access::At(recto_agent::Level::Full)) {
+            return Err(AgentError::new(
+                Code::PERMISSION_DENIED,
+                "This QA action mutates pages as the person and requires Full access.",
+                exit::PERMISSION,
+            ));
+        }
+        let inner = self.inner().ok_or_else(|| bad("The app is going away."))?;
+        if verb == "thumb_drop_pdf" {
+            let (_, path) = value.split_once(':').ok_or_else(|| bad("Expected `GAP:PATH`."))?;
+            if let Some(folders) = inner.host.session.confinement() {
+                recto_agent::quiet_files::check_paths(&folders, &[Path::new(path).to_path_buf()])?;
+            }
+            as_person::check_tests_files(&inner, &[Path::new(path)])
+        } else {
+            as_person::check_tests_files(&inner, &[])
+        }
+    }
+
+    /// Authorizes palette QA input and binds `palette_key return` to the exact authorized row ID (`return:<id>`)
+    /// so Swift refuses execution if its cached selection diverged concurrently (Astra M2 Round 3 #2).
+    fn drive_palette(&self, actor: recto_agent::Actor, verb: &str, value: &str) -> Result<Value, AgentError> {
+        check_drive_value(verb, value)?;
+        let inner = self.inner().ok_or_else(|| bad("The app is going away."))?;
+        if !inner.tools.palette().is_open() {
+            return Err(bad("The palette isn't open. `recto qa menu palette.open` opens it."));
+        }
+        let mut forwarded = value.to_owned();
+        if verb == "palette_key" && value == "return" {
+            let view = super::palette::view(&inner);
+            let Some(row) = view.selected.and_then(|i| view.rows.get(i as usize)) else {
+                // Never forward bare `"return"` when Rust has no eligible selected row (Astra M2 Round 4 #1).
+                return self.ask("state", "");
+            };
+            if is_page_editor_mutation(&row.id) {
+                refused_in_a_release(recto_platform::RELEASE_BUILD, "menu", &row.id)?;
+                self.check_page_editor_drive(actor, "menu", &row.id)?;
+            }
+            forwarded = format!("return:{}", row.id);
+        }
+        let delivered = delivery::capture(verb, self.ask(verb, &forwarded)?);
         self.core.flush(ANSWER_AFTER_CLICK);
         Ok(delivery::report(delivered, self.ask("state", "")?))
     }
@@ -827,10 +887,31 @@ pub(crate) fn password_sheet_is_a_tests(inner: &Inner) -> Result<(), AgentError>
     as_person::check_tests_files(inner, &[path.as_path()])
 }
 
-/// **What acts as the person, or replaces a tab's file, is a test's alone, never a release's** (decided in R2.4's review, D1): `qa as-person`, its
-/// `owner-edit` alias, `qa save-as` and `qa save-from` (2026-11-13) are refused in a release build, as a test's update clock is, by the build's own flag. `app/release-zip.sh` checks it on the signed app.
-fn refused_in_a_release(release: bool, verb: &str) -> Result<(), AgentError> {
-    if release && matches!(verb, "as_person" | "owner_edit" | "save_as" | "save_from") {
+/// Whether a menu/panel/palette/key-action ID performs a person-only page edit, history, or clipboard action
+/// (requires Full + test files + non-release — Astra M2 Round 4 #2).
+fn is_page_editor_mutation(id: &str) -> bool {
+    id.starts_with("pages.")
+        || matches!(
+            id,
+            "edit.copy" | "edit.paste" | "edit.undo" | "edit.redo" | "edit.clear_history" | "rotate.left" | "rotate.right" | "undo" | "redo" | "paste" | "copy"
+        )
+}
+
+/// Extracts the action item ID from menu/panel/context-menu/key-action QA verbs (Astra M2 Round 5 #1).
+fn qa_mutation_item<'a>(verb: &str, value: &'a str) -> Option<&'a str> {
+    match verb {
+        "menu" | "panel" | "key_action" | "context_menu" => Some(value),
+        "pane_context_menu" | "contents_context_menu" => value.split_once(':').map(|(_, item)| item),
+        _ => None,
+    }
+}
+
+/// **What acts as the person, or replaces a tab's file, is a test's alone, never a release's** (decided in R2.4's review, D1): derived from
+/// `QaKind::Person` (so every new person-acting QA verb is covered automatically) plus `save_as`/`save_from` and mutating page/history UI actions.
+fn refused_in_a_release(release: bool, verb: &str, value: &str) -> Result<(), AgentError> {
+    let is_person = verbs::find(verb).is_some_and(|v| v.kind == verbs::QaKind::Person);
+    let is_mutating_page_ui = qa_mutation_item(verb, value).is_some_and(is_page_editor_mutation);
+    if release && (is_person || is_mutating_page_ui || matches!(verb, "as_person" | "owner_edit" | "save_as" | "save_from")) {
         return Err(AgentError::new(
             Code::QA_REFUSED,
             "A release build doesn't act as the person for a test: this QA verb is only in a development build.",
@@ -881,12 +962,15 @@ mod tests {
     }
 
     fn drive(bridge: &QaBridge, verb: &str, value: &str) -> Result<Value, AgentError> {
-        bridge.run(&Qa::QaDrive(QaDrive {
-            verb: verb.to_owned(),
-            value: value.to_owned(),
-            timeout_ms: None,
-            tab: None,
-        }))
+        bridge.run(
+            recto_agent::Actor::Agent(recto_agent::Level::Full),
+            &Qa::QaDrive(QaDrive {
+                verb: verb.to_owned(),
+                value: value.to_owned(),
+                timeout_ms: None,
+                tab: None,
+            }),
+        )
     }
 
     /// Failure (finding 1 of the contents fixes): `recto qa click-row fold:N` on a row that isn't a section, past the contents, or on a tab row exits 0 and
@@ -947,12 +1031,15 @@ mod tests {
         let shown = crate::lock(&app.core().published).reader.shown_tab;
         let other = if shown == 1 { 2 } else { 1 };
         let with_tab = |verb: &str, value: &str, tab: &str| {
-            qa.run(&Qa::QaDrive(QaDrive {
-                verb: verb.to_owned(),
-                value: value.to_owned(),
-                timeout_ms: None,
-                tab: Some(recto_agent::TabRef::from(tab)),
-            }))
+            qa.run(
+                recto_agent::Actor::Agent(recto_agent::Level::Full),
+                &Qa::QaDrive(QaDrive {
+                    verb: verb.to_owned(),
+                    value: value.to_owned(),
+                    timeout_ms: None,
+                    tab: Some(recto_agent::TabRef::from(tab)),
+                }),
+            )
         };
         let before = app.session_json()["sidebar"].clone();
         let refused = with_tab("menu", "view.sidebar", &format!("#{other}")).expect_err("the window shows another tab");
@@ -991,16 +1078,105 @@ mod tests {
         let _ = std::fs::remove_file(&outside);
     }
 
-    /// Failure (review of R2.4, D1): a release build acts as the person for whoever starts it with `--qa`. `as_person`, `owner_edit` and `save_as` are refused
-    /// there, and nothing else is.
+    /// Failure (review of R2.4, D1; Astra M2 Round 2 #2): a release build acts as the person for whoever starts it with `--qa`. Every `QaKind::Person`
+    /// verb, `save_as`/`save_from`, and mutating page-editor menu/panel actions are refused in release builds.
     #[test]
     fn a_release_doesnt_act_as_the_person() {
-        for verb in ["as_person", "owner_edit", "save_as", "save_from"] {
-            assert_eq!(refused_in_a_release(true, verb).unwrap_err().code, "qa_refused", "{verb}");
-            assert!(refused_in_a_release(false, verb).is_ok(), "{verb} in a development build");
+        for (verb, val) in [
+            ("as_person", ""),
+            ("owner_edit", ""),
+            ("save_as", ""),
+            ("save_from", ""),
+            ("thumb_drag", "1"),
+            ("thumb_key", "delete"),
+            ("thumb_context", "0:thumb.delete"),
+            ("thumb_drop_pdf", "0:/tmp/a.pdf"),
+            ("menu", "pages.blank"),
+            ("menu", "edit.copy"),
+            ("menu", "edit.paste"),
+            ("menu", "edit.undo"),
+            ("menu", "edit.redo"),
+            ("menu", "edit.clear_history"),
+            ("menu", "rotate.left"),
+            ("menu", "rotate.right"),
+            ("panel", "pages.delete"),
+            ("panel", "rotate.right"),
+            ("key_action", "undo"),
+            ("key_action", "redo"),
+            ("context_menu", "edit.copy"),
+            ("pane_context_menu", "0:edit.copy"),
+        ] {
+            assert_eq!(refused_in_a_release(true, verb, val).unwrap_err().code, "qa_refused", "{verb} {val}");
+            assert!(refused_in_a_release(false, verb, val).is_ok(), "{verb} {val} in a development build");
         }
-        assert!(refused_in_a_release(true, "state").is_ok());
-        assert!(refused_in_a_release(true, "zoom").is_ok());
+        assert!(refused_in_a_release(true, "state", "").is_ok());
+        assert!(refused_in_a_release(true, "zoom", "1").is_ok());
+        assert!(refused_in_a_release(true, "menu", "view.zoom_in").is_ok());
+        assert!(refused_in_a_release(true, "panel", "paper.warm").is_ok());
+    }
+
+    /// Failure (Astra M2 Round 2 #2): an agent at Control can mutate pages as the person via `qa menu`,
+    /// `qa panel`, or `qa palette-key return` even though the direct `qa thumb-*` verbs require Full.
+    #[test]
+    fn control_level_qa_cannot_bypass_full_via_menu_panel_or_palette() {
+        let app = HeadlessApp::start();
+        let file = app.disk().pdf("a.pdf", 2);
+        app.open(&file);
+        app.act(crate::core::controls::UiAction::Menu { id: "edit_mode.enter".into() });
+        app.settle();
+        let qa = bridge(&app);
+        let control = recto_agent::Actor::Agent(recto_agent::Level::Control);
+        for (verb, value) in [
+            ("menu", "pages.blank"),
+            ("menu", "pages.duplicate"),
+            ("menu", "pages.delete"),
+            ("menu", "edit.copy"),
+            ("menu", "edit.paste"),
+            ("menu", "edit.undo"),
+            ("menu", "edit.redo"),
+            ("menu", "edit.clear_history"),
+            ("menu", "rotate.left"),
+            ("menu", "rotate.right"),
+            ("panel", "pages.blank"),
+            ("panel", "pages.delete"),
+            ("panel", "rotate.left"),
+            ("panel", "rotate.right"),
+            ("key_action", "undo"),
+            ("key_action", "redo"),
+            ("context_menu", "edit.copy"),
+            ("pane_context_menu", "0:edit.copy"),
+        ] {
+            let err = qa
+                .run(
+                    control,
+                    &Qa::QaDrive(QaDrive {
+                        verb: verb.to_owned(),
+                        value: value.to_owned(),
+                        timeout_ms: None,
+                        tab: None,
+                    }),
+                )
+                .expect_err("Control must be refused mutating page QA");
+            assert_eq!(err.exit, exit::PERMISSION, "{verb} {value}: {err:?}");
+        }
+        // Palette Return on mutating page items (blank & rotate) must also refuse at Control.
+        app.act(crate::core::controls::UiAction::Menu { id: "palette.open".into() });
+        app.settle();
+        for query in ["insert blank page", "rotate this page right"] {
+            app.core().tools.palette().typed(query);
+            let err = qa
+                .run(
+                    control,
+                    &Qa::QaDrive(QaDrive {
+                        verb: "palette_key".to_owned(),
+                        value: "return".to_owned(),
+                        timeout_ms: None,
+                        tab: None,
+                    }),
+                )
+                .expect_err("Control must be refused palette Return on mutating page action");
+            assert_eq!(err.exit, exit::PERMISSION, "palette return '{query}': {err:?}");
+        }
     }
 
     /// Failure: a release build takes a test's hook from its environment: `RECTO_QA_POLICY_NUDGE_MS` turned a release's quiet run `accessory` every

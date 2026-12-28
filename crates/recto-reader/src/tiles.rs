@@ -23,7 +23,7 @@ pub(crate) mod image_pick;
 mod jobs;
 mod marks;
 mod place;
-mod plan;
+pub(crate) mod plan;
 mod pointer;
 mod refresh;
 pub(crate) mod relook;
@@ -553,6 +553,7 @@ impl Reader {
         }
         self.docs.views.clear();
         self.docs.hot = None;
+        self.cancel_if_unwanted();
         self.work.wanted_files = Arc::new(Vec::new());
         self.set_note(None);
         self.pointer.selecting.reset();

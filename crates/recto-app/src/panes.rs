@@ -346,6 +346,9 @@ impl EngineEvents for PaneEvents {
     fn copy_ready(&self) {
         self.events.copy_ready();
     }
+    fn thumbnails_ready(&self) {
+        self.events.thumbnails_ready();
+    }
     fn file_replaced(&self, tab: u32) {
         self.events.file_replaced(tab);
     }

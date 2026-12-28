@@ -13,11 +13,11 @@ use std::time::{Duration, Instant};
 mod image_pick;
 mod keys;
 mod links;
-mod look;
+pub(crate) mod look;
 mod points;
 mod qa_holds;
 mod removal;
-mod run;
+pub(crate) mod run;
 mod selection;
 mod waking;
 mod workers;
@@ -61,6 +61,8 @@ pub trait EngineEvents: Send + Sync {
     /// **An image picked with a click** ([`crate::image_pick`]): a click is to be looked for, as its page's text and the worker's boxes say an image may be
     /// there, or one being looked for has gone. The app's look for it starts or stops ([`Selection::image_looking`]).
     fn image_wanted(&self) {}
+    /// A sidebar thumbnail finished rendering into the shared [`crate::thumbnails::Thumbnails`] LRU cache.
+    fn thumbnails_ready(&self) {}
 }
 
 /// How the engine runs.
@@ -71,6 +73,8 @@ pub struct EngineConfig {
     pub policy: Option<Policy>,
     /// Passwords the person has typed for protected files, shared by every page view, for their workers to open those files with.
     pub keys: Option<Arc<Keyring>>,
+    /// Shared app-wide bounded sidebar thumbnail cache & queue rendered at low priority when main tiles are idle.
+    pub thumbnails: Option<Arc<crate::thumbnails::Thumbnails>>,
 }
 
 struct Shared {
@@ -111,6 +115,8 @@ struct Applied {
     place: AtomicU64,
     /// The zoom: [`Engine::zoom`] and [`Engine::zoom_soon`].
     zoom: AtomicU64,
+    /// Monotonic revision bumped whenever hidden highlights change so sidebar thumbnail cache keys stay valid.
+    hidden_version: AtomicU64,
 }
 
 /// Whether an ask ticked `when` is newer than every one of its kind applied (`applied`), and if so makes it the newest. Only with the view's lock held.
@@ -211,7 +217,7 @@ impl Engine {
     }
 
     /// Starts the thread the first time there's a document, and wakes it. `unpark` costs one atomic when it's already running.
-    fn unpark_thread(&self) {
+    pub(crate) fn unpark_thread(&self) {
         if self.shared.stopping.load(Ordering::SeqCst) {
             return;
         }
@@ -352,6 +358,9 @@ impl Engine {
 
     /// The system wants memory back, so what's off screen goes, and workers with nothing to do.
     pub fn memory_pressure(&self, critical: bool) {
+        if let Some(thumbs) = &self.shared.config.thumbnails {
+            thumbs.clear();
+        }
         lock(&self.shared.reader).memory_pressure(critical);
         self.shared.workers.ask_idle_to_go();
         self.unpark_thread();
@@ -395,6 +404,9 @@ impl Engine {
     }
 
     pub fn deactivate(&self) {
+        if let Some(thumbs) = &self.shared.config.thumbnails {
+            thumbs.clear();
+        }
         let mut reader = lock(&self.shared.reader);
         lock(&self.shared.pending).follow = None;
         reader.deactivate();
@@ -510,6 +522,9 @@ impl Engine {
     }
 
     pub fn window_closed(&self) {
+        if let Some(thumbs) = &self.shared.config.thumbnails {
+            thumbs.clear();
+        }
         let mut reader = lock(&self.shared.reader);
         reader.window_closed();
         self.after(reader);

@@ -406,6 +406,7 @@ fn wakes() {
                     service: None,
                     policy: Some(Policy::default()),
                     keys: None,
+                    thumbnails: None,
                 },
                 std::sync::Arc::new(Quiet),
             );

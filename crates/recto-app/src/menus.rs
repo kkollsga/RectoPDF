@@ -91,6 +91,20 @@ pub enum Action {
     FindStep(bool),
     /// Edit mode's Done: back to reading.
     LeaveEditMode,
+    /// Enter Edit Mode (`⋯` menu).
+    EnterEditMode,
+    /// Toggle Edit Mode (`⌘E`, Pages menu).
+    ToggleEditMode,
+    /// Paste copied pages (`⌘V`, `paste:` system selector).
+    Paste,
+    /// Insert a median-size blank page after the active page.
+    PageBlank,
+    /// Duplicate selected pages.
+    PageDuplicate,
+    /// Delete selected pages.
+    PageDelete,
+    /// Move selected pages up (`-1`) or down (`1`).
+    PageMoveStep(i32),
     /// Back in the tab being read's trail, or forward: ⌘[ and ⌘].
     Step(bool),
 }
@@ -221,6 +235,18 @@ pub enum Enable {
     Redo,
     Back,
     Forward,
+    /// Page editing operations requiring an editable open document (including reading-mode Rotate All / Enter Edit Mode).
+    EditPages,
+    /// Page mutations that are only enabled while Edit Mode is active (`SPEC.md:87`).
+    EditModePages,
+    /// Deleting selected page(s) in Edit Mode when at least one page remains.
+    PageDelete,
+    /// Moving selected page(s) up/down in Edit Mode.
+    PageMoveUp,
+    /// Moving selected page(s) down in Edit Mode.
+    PageMoveDown,
+    /// Pasting copied page(s) in Edit Mode when the person has a copied page package.
+    Paste,
 }
 
 /// Each menu item's rule, by its id. **No default** (review C8): an id that isn't listed can't be chosen, and a test holds every id the menus list to having one, so a new item that needs a document can't be enabled without one by being forgotten. The panel's items say their own `enabled`.
@@ -254,8 +280,14 @@ pub fn enable_rule(id: &str) -> Option<Enable> {
         "recent.clear" => Enable::ClearRecent,
         "edit.undo" => Enable::Undo,
         "edit.redo" => Enable::Redo,
+        "edit.paste" => Enable::Paste,
         "go.back" => Enable::Back,
         "go.forward" => Enable::Forward,
+        "edit_mode.enter" | "edit_mode.toggle" | "rotate.left" | "rotate.right" => Enable::EditPages,
+        "pages.blank" | "pages.duplicate" => Enable::EditModePages,
+        "pages.delete" => Enable::PageDelete,
+        "pages.move_up" => Enable::PageMoveUp,
+        "pages.move_down" => Enable::PageMoveDown,
         // A file in Open Recent, by a key `action` takes.
         recent if recent.starts_with("recent.") && action(recent).is_some() => Enable::Always,
         markup if crate::core::highlight::is_menu_id(markup) => Enable::Selection,
@@ -278,7 +310,13 @@ pub fn enabled_by_reading(rule: Enable, has_document: bool, has_selection: bool)
         | Enable::Undo
         | Enable::Redo
         | Enable::Back
-        | Enable::Forward => None,
+        | Enable::Forward
+        | Enable::EditPages
+        | Enable::EditModePages
+        | Enable::PageDelete
+        | Enable::PageMoveUp
+        | Enable::PageMoveDown
+        | Enable::Paste => None,
     }
 }
 
@@ -358,10 +396,30 @@ pub fn menu_bar_with(view: ViewSettings, shown: Option<Spread>, update_title: &s
                 .into_iter()
                 .chain([line()])
                 .chain(edit_entries())
+                .chain([MenuEntry {
+                    system_action: "paste:".into(),
+                    ..entry("edit.paste", "Paste", "v")
+                }])
                 .chain([line()])
                 .chain(find_entries())
                 .chain([line(), entry("edit.clear_history", "Clear Edit History", "")])
                 .collect(),
+        },
+        MenuModel {
+            title: "Pages".into(),
+            entries: vec![
+                entry("edit_mode.toggle", "Edit PDF", "e"),
+                line(),
+                entry("pages.blank", "Insert Blank Page", "N"),
+                entry("pages.duplicate", "Duplicate Pages", "d"),
+                entry("pages.delete", "Delete Pages", ""),
+                line(),
+                entry("pages.move_up", "Move Up", ""),
+                entry("pages.move_down", "Move Down", ""),
+                line(),
+                entry("rotate.left", "Rotate Left", ""),
+                entry("rotate.right", "Rotate Right", ""),
+            ],
         },
         MenuModel {
             title: "View".into(),
@@ -458,7 +516,7 @@ pub struct PanelModel {
 }
 
 /// The panel: tools. Owner, 2026-11-07: "The sidebar menu is more for tools, like edit mode etc." Paper is in View > Paper, by the owner's default of 2026-11-08. So Rotate is here: every page together outside edit mode, and the page being read in it. **In edit mode the panel is open on its tools** (SPEC §4: "The panel changes to the edit tools when you enter … and Done returns to reading"), with Done first, whatever the panel button last did: the mode's state is what's drawn.
-pub fn panel(open: bool, edit_mode: bool, can_rotate: bool) -> PanelModel {
+pub fn panel(open: bool, edit_mode: bool, can_rotate: bool, can_delete: bool) -> PanelModel {
     let item = |id: &str, title: &str, selected: bool| PanelItem {
         id: id.into(),
         title: title.into(),
@@ -475,6 +533,22 @@ pub fn panel(open: bool, edit_mode: bool, can_rotate: bool) -> PanelModel {
         sections.push(PanelSection {
             title: "Editing".into(),
             items: vec![item("edit_mode.done", "Done", false)],
+        });
+        sections.push(PanelSection {
+            title: "Pages".into(),
+            items: vec![
+                rotate("pages.blank", "Blank Page"),
+                rotate("pages.duplicate", "Duplicate"),
+                PanelItem {
+                    enabled: can_delete,
+                    ..item("pages.delete", "Delete", false)
+                },
+            ],
+        });
+    } else if open {
+        sections.push(PanelSection {
+            title: "Editing".into(),
+            items: vec![rotate("edit_mode.enter", "Edit PDF")],
         });
     }
     if open {
@@ -521,6 +595,7 @@ pub fn action(id: &str) -> Option<Action> {
         "rotate.right" => Action::Rotate(1),
         "edit.undo" => Action::Undo,
         "edit.redo" => Action::Redo,
+        "edit.paste" => Action::Paste,
         "layout.two_up" => Action::SetSpread(Spread::TwoUp),
         "layout.two_up_cover" => Action::SetSpread(Spread::TwoUpCover),
         "view.agent_icon" => Action::ToggleAgentIcon,
@@ -544,6 +619,13 @@ pub fn action(id: &str) -> Option<Action> {
         "compare.synced" => Action::SetSynced(true),
         "palette.open" => Action::PaletteOpen,
         "edit_mode.done" => Action::LeaveEditMode,
+        "edit_mode.enter" => Action::EnterEditMode,
+        "edit_mode.toggle" => Action::ToggleEditMode,
+        "pages.blank" => Action::PageBlank,
+        "pages.duplicate" => Action::PageDuplicate,
+        "pages.delete" => Action::PageDelete,
+        "pages.move_up" => Action::PageMoveStep(-1),
+        "pages.move_down" => Action::PageMoveStep(1),
         "find.open" => Action::FindOpen,
         "find.next" => Action::FindStep(true),
         "find.previous" => Action::FindStep(false),
@@ -627,11 +709,17 @@ mod tests {
     /// Failure: edit mode is on and the panel doesn't show it, or shows no way back to reading (SPEC §4: "Done returns to reading"); or Find's keys aren't the Mac's.
     #[test]
     fn edit_mode_opens_the_panel_on_its_tools_and_find_has_the_macs_keys() {
-        let editing = panel(false, true, true);
+        let editing = panel(false, true, true, true);
         assert!(editing.open, "open in edit mode, whatever the button last did");
         assert_eq!(editing.sections[0].items[0].id, "edit_mode.done");
         assert_eq!(action("edit_mode.done"), Some(Action::LeaveEditMode));
-        assert!(!panel(false, false, true).open);
+        assert!(!panel(false, false, true, true).open);
+        // Single-page / Select-All docs disable panel Delete even when can_rotate is true (Astra M2 Round 3).
+        let no_del = panel(false, true, true, false);
+        assert!(
+            !no_del.sections[1].items.iter().find(|i| i.id == "pages.delete").unwrap().enabled,
+            "panel Delete must reflect can_delete"
+        );
         let edit = menu_bar(ViewSettings::default(), None, "Check for Updates…")
             .into_iter()
             .find(|menu| menu.title == "Edit")
@@ -662,7 +750,7 @@ mod tests {
                 }
             }
         }
-        for section in panel(true, false, true).sections {
+        for section in panel(true, false, true, true).sections {
             for item in section.items {
                 assert!(action(&item.id).is_some(), "{}", item.id);
             }
@@ -735,8 +823,8 @@ mod tests {
             },
             "view.agent_icon"
         ));
-        assert!(panel(false, false, true).sections.is_empty(), "only the button at rest");
-        let open = panel(true, false, true);
+        assert!(panel(false, false, true, true).sections.is_empty(), "only the button at rest");
+        let open = panel(true, false, true, true);
         assert!(
             open.sections
                 .iter()
@@ -812,7 +900,7 @@ mod tests {
     #[test]
     fn the_panel_rotates_and_the_edit_menu_undoes() {
         let rotate = |edit_mode| {
-            panel(true, edit_mode, true)
+            panel(true, edit_mode, true, true)
                 .sections
                 .into_iter()
                 .find(|section| section.items.iter().any(|item| item.id == "rotate.right"))
@@ -824,7 +912,7 @@ mod tests {
             (action("rotate.left"), action("rotate.right")),
             (Some(Action::Rotate(-1)), Some(Action::Rotate(1)))
         );
-        let greyed = panel(true, false, false)
+        let greyed = panel(true, false, false, false)
             .sections
             .into_iter()
             .flat_map(|section| section.items)

@@ -98,9 +98,18 @@ impl Selection<'_> {
         if pages.is_empty() {
             return;
         }
+        self.engine.shared.applied.hidden_version.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if let Some(thumbs) = self.engine.shared.config.thumbnails.as_ref() {
+            thumbs.clear();
+        }
         let mut reader = lock(&self.engine.shared.reader);
         crate::tiles::redraw_own_pages(&mut reader, tab, &pages);
         self.engine.after(reader);
+    }
+
+    /// Monotonic revision of hidden-highlight changes on this engine, included in sidebar thumbnail cache keys.
+    pub fn hidden_version(&self) -> u64 {
+        self.engine.shared.applied.hidden_version.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// How many tabs this page view holds a set of hidden highlights for, for tests and QA.

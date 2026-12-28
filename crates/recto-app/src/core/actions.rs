@@ -47,6 +47,9 @@ impl Inner {
         match rule {
             Enable::Always => true,
             Enable::Document | Enable::Selection => {
+                if rule == Enable::Selection && id == "edit.copy" && self.tools.page_editor().is_focused() {
+                    return self.tools.page_editor().view().caps.can_copy;
+                }
                 let reading = self.panes.reading_engine(&self.engine);
                 menus::enabled_by_reading(rule, reading.points().has_document(), reading.selection().has_any()).unwrap_or(false)
             }
@@ -61,6 +64,12 @@ impl Inner {
             Enable::Redo => reader(|reader| reader.can_redo),
             Enable::Back => reader(|reader| reader.can_go_back),
             Enable::Forward => reader(|reader| reader.can_go_forward),
+            Enable::EditPages => reader(|reader| reader.can_rotate),
+            Enable::EditModePages => reader(|reader| reader.edit_mode && reader.can_rotate),
+            Enable::PageDelete => self.tools.page_editor().view().caps.can_delete,
+            Enable::PageMoveUp => self.tools.page_editor().view().caps.can_move_up,
+            Enable::PageMoveDown => self.tools.page_editor().view().caps.can_move_down,
+            Enable::Paste => self.tools.page_editor().view().caps.can_paste,
         }
     }
 

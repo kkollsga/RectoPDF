@@ -296,7 +296,7 @@ impl PageClipboard {
         Ok(dir)
     }
 
-    fn allocate_in<A: SessionAccess>(&self, access: &A, dir: &Path) -> Result<PathBuf, AgentError> {
+    fn allocate_in<A: SessionAccess>(&self, access: &A, dir: &Path, prefix: &str) -> Result<PathBuf, AgentError> {
         // Resolve ONLY the parent directory — never follow a pre-existing symlink at the target filename!
         let real_dir = dir.canonicalize().map_err(|_| {
             AgentError::new(
@@ -310,7 +310,7 @@ impl PageClipboard {
             guard.next_seq = guard.next_seq.saturating_add(1);
             let seq = guard.next_seq;
             drop(guard);
-            let path = real_dir.join(format!("managed-{:016x}-{seq}.{PACKAGE_EXT}", self.salt));
+            let path = real_dir.join(format!("{prefix}-{:016x}-{seq}.{PACKAGE_EXT}", self.salt));
             if let Some(folders) = access.confinement()
                 && !folders.admits_resolved(&path)
             {
@@ -331,7 +331,7 @@ impl PageClipboard {
     /// checking quiet-run confinement BEFORE writing any file.
     pub fn next_copy_path<A: SessionAccess>(&self, access: &A) -> Result<PathBuf, AgentError> {
         let dir = self.ensure_ephemeral_dir()?;
-        self.allocate_in(access, dir)
+        self.allocate_in(access, dir, "managed")
     }
 
     /// Allocates a unique resolved path in durable storage (if durable) or ephemeral `FreshDir` for `page duplicate`,
@@ -342,7 +342,7 @@ impl PageClipboard {
         } else {
             self.ensure_ephemeral_dir()?
         };
-        let path = self.allocate_in(access, dir)?;
+        let path = self.allocate_in(access, dir, "managed-dup")?;
         let guard = self.guard_in_flight(&path);
         Ok((path, guard))
     }
@@ -447,7 +447,7 @@ impl PageClipboard {
             drop(durable_pin);
         }
         let dir = self.ensure_durable_dir()?;
-        let dst = self.allocate_in(access, dir)?;
+        let dst = self.allocate_in(access, dir, "managed")?;
         // Pin `dst` in `in_flight` BEFORE publishing on disk so a concurrent `session restore` never prunes it!
         let dst_pin = self.guard_in_flight(&dst);
         let bytes = recto_platform::local::read_private_file(&pkg.path, MAX_CLIPBOARD_PACKAGE_BYTES)

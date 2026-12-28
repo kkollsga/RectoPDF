@@ -784,8 +784,8 @@ mod tests {
         (
             "recto-reader/src/engine/run.rs",
             1,
-            1,
-            "the page view's tiles: `job_on` hands over the tab's set",
+            2,
+            "the page view's tiles (`job_on`) and sidebar thumbnails (`render_thumbnail_at_rest`), both handing over the tab's set",
         ),
     ];
 

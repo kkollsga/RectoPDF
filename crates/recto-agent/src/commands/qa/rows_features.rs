@@ -564,6 +564,165 @@ pub(crate) const ROWS: &[Spec] = &[
         examples: &["recto qa memory-pressure warning"],
         ..BASE
     },
+    Spec {
+        name: "qa sidebar-tab",
+        tag: "qa_drive",
+        group: GROUP_QA,
+        access: Access::At(Level::Control),
+        summary: "Switches the sidebar's active-tab sub-view between `contents` and `pages` (thumbnails), by what clicking the pill switch calls.",
+        args: &[Arg {
+            key: "value",
+            flag: None,
+            kind: Kind::Choice(&["contents", "pages"]),
+            required: true,
+            help: "`contents` or `pages`.",
+        }],
+        fixed: &[("verb", "sidebar_tab")],
+        data: "`qa state`'s `app`, with `page_editor`.",
+        examples: &["recto qa sidebar-tab pages"],
+        client_wait_s: 35,
+        ..BASE
+    },
+    Spec {
+        name: "qa thumb-click",
+        tag: "qa_drive",
+        group: GROUP_QA,
+        access: Access::At(Level::Control),
+        summary: "Clicks a sidebar page thumbnail (0-based), optionally with `:shift` or `:cmd`, by what clicking the thumbnail strip calls.",
+        args: &[
+            Arg {
+                key: "value",
+                flag: None,
+                kind: Kind::Text,
+                required: true,
+                help: "`PAGE`, `PAGE:shift`, or `PAGE:cmd` (0-based).",
+            },
+            Arg {
+                key: "tab",
+                flag: Some("--tab"),
+                kind: Kind::Tab,
+                required: false,
+                help: "The tab you mean it for. Refused if the window shows another.",
+            },
+        ],
+        fixed: &[("verb", "thumb_click")],
+        data: "`qa state`'s `app`, with `page_editor` and `acted_on_tab`.",
+        examples: &["recto qa thumb-click 1:shift"],
+        client_wait_s: 35,
+        ..BASE
+    },
+    Spec {
+        name: "qa thumb-drag",
+        tag: "qa_drive",
+        group: GROUP_QA,
+        access: Access::At(Level::Full),
+        summary: "Drops the selected sidebar thumbnails at 0-based gap `GAP` (0 = before page 1, N = after page N), as the person on a test's own files.",
+        args: &[
+            Arg {
+                key: "value",
+                flag: None,
+                kind: Kind::Text,
+                required: true,
+                help: "0-based gap index.",
+            },
+            Arg {
+                key: "tab",
+                flag: Some("--tab"),
+                kind: Kind::Tab,
+                required: false,
+                help: "The tab you mean it for. Refused if the window shows another.",
+            },
+        ],
+        fixed: &[("verb", "thumb_drag")],
+        data: "`qa state`'s `app`, with `page_editor` and `acted_on_tab`.",
+        examples: &["recto qa thumb-drag 0"],
+        client_wait_s: 35,
+        ..BASE
+    },
+    Spec {
+        name: "qa thumb-drop-pdf",
+        tag: "qa_drive",
+        group: GROUP_QA,
+        access: Access::At(Level::Full),
+        summary: "Drops an external PDF file onto sidebar thumbnail gap `GAP:PATH` (0-based gap), as the person on a test's own files.",
+        args: &[
+            Arg {
+                key: "value",
+                flag: None,
+                kind: Kind::Text,
+                required: true,
+                help: "`GAP:PATH`, such as `1:/tmp/add.pdf`.",
+            },
+            Arg {
+                key: "tab",
+                flag: Some("--tab"),
+                kind: Kind::Tab,
+                required: false,
+                help: "The tab you mean it for. Refused if the window shows another.",
+            },
+        ],
+        fixed: &[("verb", "thumb_drop_pdf")],
+        data: "`qa state`'s `app`, with `page_editor` and `acted_on_tab`.",
+        examples: &["recto qa thumb-drop-pdf 1:/tmp/add.pdf"],
+        client_wait_s: 35,
+        ..BASE
+    },
+    Spec {
+        name: "qa thumb-key",
+        tag: "qa_drive",
+        group: GROUP_QA,
+        access: Access::At(Level::Full),
+        summary: "Presses a key (`up`, `down`, `up:shift`, `down:shift`, `delete`, `escape`) with thumbnail focus, as the person on a test's own files.",
+        args: &[
+            Arg {
+                key: "value",
+                flag: None,
+                kind: Kind::Text,
+                required: true,
+                help: "Key name, optionally `:shift`.",
+            },
+            Arg {
+                key: "tab",
+                flag: Some("--tab"),
+                kind: Kind::Tab,
+                required: false,
+                help: "The tab you mean it for. Refused if the window shows another.",
+            },
+        ],
+        fixed: &[("verb", "thumb_key")],
+        data: "`qa state`'s `app`, with `page_editor` and `acted_on_tab`.",
+        examples: &["recto qa thumb-key down:shift"],
+        client_wait_s: 35,
+        ..BASE
+    },
+    Spec {
+        name: "qa thumb-context",
+        tag: "qa_drive",
+        group: GROUP_QA,
+        access: Access::At(Level::Full),
+        summary: "Chooses a thumbnail right-click context-menu item (`PAGE:ITEM`), as the person on a test's own files.",
+        args: &[
+            Arg {
+                key: "value",
+                flag: None,
+                kind: Kind::Text,
+                required: true,
+                help: "`PAGE:ITEM`, 0-based page, such as `0:thumb.duplicate`.",
+            },
+            Arg {
+                key: "tab",
+                flag: Some("--tab"),
+                kind: Kind::Tab,
+                required: false,
+                help: "The tab you mean it for. Refused if the window shows another.",
+            },
+        ],
+        fixed: &[("verb", "thumb_context")],
+        data: "`qa state`'s `app`, with `page_editor` and `acted_on_tab`.",
+        examples: &["recto qa thumb-context 0:thumb.duplicate"],
+        client_wait_s: 35,
+        ..BASE
+    },
 ];
 
 /// These rows' verbs in the table ([`super::verbs`]): what kind each is, and the host's area that answers it.
@@ -604,4 +763,10 @@ pub(super) const VERBS: &[QaVerb] = &[
     verb("sleep_write_gap", Condition, None),
     verb("live_budget", Condition, None),
     verb("memory_pressure", Condition, None),
+    verb("sidebar_tab", HostInput, Some(Sidebar)),
+    verb("thumb_click", HostInput, Some(Sidebar)),
+    verb("thumb_drag", Person, Some(Sidebar)),
+    verb("thumb_drop_pdf", Person, Some(Sidebar)),
+    verb("thumb_key", Person, Some(Sidebar)),
+    verb("thumb_context", Person, Some(Sidebar)),
 ];

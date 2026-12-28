@@ -236,3 +236,195 @@ fn a_save_counts_the_tabs_with_unsaved_changes_wherever_their_lists_are() {
     let saved = app.agent(Level::Full, r#"{"cmd":"session_save"}"#).expect("saved");
     assert_eq!(saved["edited_tabs"], 1, "{saved}");
 }
+
+/// Failure (Edit Mode M2): sidebar thumbnail copy fails in reading mode or after the source closes; mutating
+/// page commands run outside Edit Mode; paste, blank, duplicate, drag reorder, PDF drop, delete, moved-page
+/// selection, dynamic undo/redo titles, or `map_version` invalidation fail through the person's window route;
+/// comparison-view edits mutate the unfocused pane; or an agent at Control can invoke mutating `qa thumb-*` verbs.
+#[test]
+fn sidebar_page_editor_workflow_and_comparison_focus_work_in_process() {
+    let disk = crate::testkit::headless::Disk::new();
+    let (src, dst, extra) = (disk.pdf("src.pdf", 3), disk.pdf("dst.pdf", 2), disk.pdf("extra.pdf", 2));
+    let app = disk.start();
+    app.open(&src);
+    app.settle();
+    let ed = || app.core().tools.page_editor().view();
+
+    // 1. PowerPoint-style copy works in reading mode (Edit Mode OFF) when thumbnails are focused,
+    // while mutating page actions are refused outside Edit Mode (Astra M2 B7).
+    assert!(!ed().edit_mode);
+    app.act(UiAction::SidebarTab { pages: true });
+    app.act(UiAction::ThumbFocus { focused: true });
+    app.act(UiAction::ThumbClick {
+        page: 0,
+        shift: false,
+        cmd: false,
+    });
+    app.settle();
+    assert!(ed().focused && ed().caps.can_copy);
+    assert!(!ed().caps.can_paste && !ed().caps.can_delete && !ed().caps.can_move_up && !ed().caps.can_move_down);
+    for id in ["pages.blank", "pages.duplicate", "pages.delete", "pages.move_up", "pages.move_down"] {
+        assert!(!app.core().menu_item_enabled(id.to_string()), "{id} must be disabled outside Edit Mode");
+        app.act(menu(id));
+    }
+    app.settle();
+    assert_eq!(ed().page_count, 3, "mutating page actions must not fire outside Edit Mode");
+
+    app.act(menu("edit.copy"));
+    app.wait_until("page clipboard offer queued", || app.core().tools.page_editor().has_person_clipboard());
+    let offer = app.core().tools.page_editor().take_clipboard_offer().expect("NSPasteboard PDF offer");
+    assert!(offer.pdf_bytes.starts_with(b"%PDF-"), "offered bytes must be a standalone PDF");
+    // Even with a page on the clipboard, Paste is still blocked outside Edit Mode.
+    assert!(!app.core().menu_item_enabled("edit.paste".to_string()));
+    app.act(menu("edit.paste"));
+    app.settle();
+    assert_eq!(ed().page_count, 3);
+
+    // Control-level agents must be refused mutating `qa thumb-*` verbs at the command-table access gate (Astra M2 B6).
+    for args in [
+        &["qa", "thumb-drag", "1"][..],
+        &["qa", "thumb-key", "delete"][..],
+        &["qa", "thumb-context", "0:thumb.delete"][..],
+        &["qa", "thumb-drop-pdf", "0:/tmp/a.pdf"][..],
+    ] {
+        let err = app.recto(Level::Control, args).expect_err("Control must not run mutating page QA");
+        assert_eq!(err.exit, recto_agent::exit::PERMISSION, "expected PERMISSION refusal for {args:?}, got {err:?}");
+    }
+
+    // 2. Close source tab, open destination, enter Edit Mode via `edit_mode.enter`, paste copied page.
+    app.act(menu("file.close"));
+    app.open(&dst);
+    app.settle();
+    let v0 = ed().map_version;
+    app.act(menu("edit_mode.enter"));
+    app.settle();
+    assert!(ed().edit_mode && ed().pages_tab);
+    assert!(app.core().menu_item_enabled("edit.paste".to_string()));
+    app.act(menu("edit.paste"));
+    app.wait_until("pasted into dst", || ed().page_count == 3);
+    app.settle();
+    assert!(ed().map_version > v0, "map_version must bump on paste so host clears index-keyed CGImages");
+    assert_eq!(ed().labels.undo_title, "Undo Paste Page");
+    assert_eq!(ed().active_page, 1, "pasted page after page 1 must become active selection (Astra M2 B9)");
+
+    // 3. Insert blank page, duplicate (distinct Undo Duplicate title — SF7), drag-move (selection follows moved page — B9),
+    // drop external PDF onto gap, delete, and verify dynamic Undo/Redo.
+    let v1 = ed().map_version;
+    app.act(menu("pages.blank"));
+    app.wait_until("blank inserted", || ed().page_count == 4);
+    app.settle();
+    assert!(ed().map_version > v1);
+    assert_eq!(ed().labels.undo_title, "Undo Insert Blank Page");
+    assert_eq!(ed().active_page, 2, "inserted blank page must become active selection");
+
+    app.act(menu("pages.duplicate"));
+    app.wait_until("page duplicated", || ed().page_count == 5);
+    app.settle();
+    assert_eq!(ed().labels.undo_title, "Undo Duplicate Page");
+    assert_eq!(ed().active_page, 3, "duplicated copy must become active selection");
+
+    app.act(UiAction::ThumbClick {
+        page: 0,
+        shift: false,
+        cmd: false,
+    });
+    let snap = ed();
+    // Stale map_version drag is ignored (B8).
+    app.act(UiAction::ThumbDragMove {
+        tab: Some(snap.tab_id),
+        map_version: Some(snap.map_version + 99),
+        gap: 5,
+    });
+    app.settle();
+    assert_eq!(ed().active_page, 0, "stale drag must not move page");
+    // Valid drag moves page 0 to index 4 and updates active_page to 4 (B9).
+    app.act(UiAction::ThumbDragMove {
+        tab: Some(snap.tab_id),
+        map_version: Some(snap.map_version),
+        gap: 5,
+    });
+    app.wait_until("drag moved page 0 to end", || ed().active_page == 4);
+
+    app.act(UiAction::ThumbDropPdf {
+        path: extra.display().to_string(),
+        gap: 2,
+    });
+    app.wait_until("dropped PDF inserted", || ed().page_count == 7);
+    app.settle();
+    assert_eq!(ed().active_page, 2, "dropped PDF pages must become active selection");
+
+    // Right-clicking Delete on an unselected page (page 4 while reading page 0) selects the next surviving page (B9).
+    app.act(UiAction::ThumbClick {
+        page: 0,
+        shift: false,
+        cmd: false,
+    });
+    app.act(UiAction::ThumbContext {
+        page: 4,
+        id: "thumb.delete".into(),
+    });
+    app.wait_until("unselected page deleted", || ed().page_count == 6);
+    app.settle();
+    assert_eq!(ed().active_page, 4, "deleting unselected page 4 must select surviving page at index 4");
+    assert_eq!(ed().labels.undo_title, "Undo Delete Page");
+    app.act(menu("edit.undo"));
+    app.wait_until("undo restored page", || ed().page_count == 7);
+    assert_eq!(ed().labels.redo_title, "Redo Delete Page");
+
+    // Ordered lane arbitration for WAITS=true `submit_when_run` edits (Blank + Duplicate + Undo — Astra M2 Round 2 #4):
+    // queued back-to-back without settling in between, they must execute in strict FIFO order.
+    app.act(menu("pages.blank"));
+    app.act(menu("pages.duplicate"));
+    app.act(menu("edit.undo"));
+    app.wait_until("ordered blank + duplicate + undo settled", || {
+        ed().page_count == 8 && ed().labels.undo_title == "Undo Insert Blank Page" && ed().labels.redo_title == "Redo Duplicate Page"
+    });
+
+    // 4. Comparison view: edits act ONLY on the focused reading pane, tested in BOTH directions.
+    assert_comparison_focus_both_panes(&app);
+}
+
+fn assert_comparison_focus_both_panes(app: &HeadlessApp) {
+    let ed = || app.core().tools.page_editor().view();
+    let other = app.disk().pdf("other.pdf", 2);
+    app.open(&other);
+    app.settle();
+    let rows = app.tabs();
+    app.act(UiAction::Row {
+        row: rows[0].clone(),
+        adding: true,
+    });
+    app.settle();
+    let pane_counts = || {
+        app.core()
+            .host
+            .session
+            .with_session(|s| s.panes().into_iter().map(|id| (id.0, s.pages().count(id))).collect::<Vec<_>>())
+    };
+    let panes = pane_counts();
+    assert_eq!(panes.len(), 2, "comparison view must have two open panes: {panes:?}");
+
+    for target_idx in [0usize, 1usize] {
+        let target_tab = panes[target_idx].0;
+        let other_tab = panes[1 - target_idx].0;
+        app.act(UiAction::PaneRead { tab: target_tab });
+        app.settle();
+        if !ed().edit_mode {
+            app.act(menu("edit_mode.enter"));
+            app.settle();
+        }
+        assert_eq!(ed().tab_id, target_tab, "page editor must follow focused comparison pane");
+        let before = pane_counts();
+        let before_target = before.iter().find(|&&(id, _)| id == target_tab).unwrap().1;
+        let before_other = before.iter().find(|&&(id, _)| id == other_tab).unwrap().1;
+        app.act(menu("pages.blank"));
+        app.wait_until("blank added to focused pane only", || ed().page_count == before_target + 1);
+        let after = pane_counts();
+        assert_eq!(after.iter().find(|&&(id, _)| id == target_tab).unwrap().1, before_target + 1);
+        assert_eq!(
+            after.iter().find(|&&(id, _)| id == other_tab).unwrap().1,
+            before_other,
+            "unfocused pane {other_tab} must not change when editing focused pane {target_tab}"
+        );
+    }
+}

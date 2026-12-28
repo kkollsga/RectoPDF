@@ -98,11 +98,17 @@ pub fn trail_rows_hidden<L: DocLoader>(session: &Session<L>, actor: Actor) -> Ve
     let Some(id) = session.tabs().active().filter(|id| !session.tabs().withheld_from_agents(*id)) else {
         return Vec::new();
     };
-    [(true, "go.back"), (false, "go.forward")]
+    let mut hidden: Vec<&'static str> = [(true, "go.back"), (false, "go.forward")]
         .into_iter()
         .filter(|(back, _)| refuses(session, actor, FromPlace::Trail { back: *back }, id))
         .map(|(_, menu)| menu)
-        .collect()
+        .collect();
+    // Hide boundary-dependent page move rows while the tab's place is withheld so palette availability
+    // cannot leak whether the selected page is first, middle, or last (Astra M2 Round 2 #3).
+    if refuses(session, actor, FromPlace::Place, id) {
+        hidden.extend(["pages.move_up", "pages.move_down"]);
+    }
+    hidden
 }
 
 /// The state record's sizes and counts, which an answer gives as the host says them.
@@ -295,6 +301,11 @@ mod tests {
             "core/editing.rs",
             "rotate_pages_now",
             "the page Rotate turns: an agent's is refused first by the gate's rule (`place::refuses`, D-6)",
+        ),
+        (
+            "core/editing.rs",
+            "blank_after_now",
+            "the page Insert Blank inserts after: an agent's is refused first by the gate's rule (`place::refuses`, D-6)",
         ),
         ("core/highlight.rs", "pick_of", "the pages of the person's selection, not where the tab is"),
         ("core/copy_link.rs", "row", "the page of the person's selection, not where the tab is"),

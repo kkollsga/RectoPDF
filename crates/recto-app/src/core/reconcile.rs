@@ -326,6 +326,7 @@ pub fn reconcile(inner: &Inner, synced: &mut Synced, events: &mut Vec<Event>) {
     } else {
         Vec::new()
     };
+    let editor_changed = sync_page_editor(&inner.tools, &inner.host.session, &mut facts, paper, &reading_engine, events);
     let model = crate::reader_view(
         &facts,
         crate::Surfaces {
@@ -344,7 +345,6 @@ pub fn reconcile(inner: &Inner, synced: &mut Synced, events: &mut Vec<Event>) {
             print_ready: inner.tools.printing().has_ready(),
         },
     );
-    // The sheets that ask something are the bridge's, and ride beside the model. These three assignments go when the saving, linking and passwords modules move to recto-app.
     let mut reader = ReaderView::from(model);
     reader.sheet = super::sheets::showing(&inner.tools);
     reader.link_prompt = lock(&inner.tools.prompts().link).clone();
@@ -358,7 +358,6 @@ pub fn reconcile(inner: &Inner, synced: &mut Synced, events: &mut Vec<Event>) {
     } = facts.sidebar;
     let mut published = lock(&inner.published);
     published.pane_tocs = pane_tocs;
-    // Open Recent is built again only when its list has moved, or the tabs have, which say which of its files are open: not at every reconcile.
     published.recent_key = Some(facts.recent_key);
     let recent_changed = facts.recent.is_some_and(|recent| {
         let changed = *published.recent != recent;
@@ -367,7 +366,8 @@ pub fn reconcile(inner: &Inner, synced: &mut Synced, events: &mut Vec<Event>) {
         }
         changed
     });
-    let changed = recent_changed
+    let changed = editor_changed
+        || recent_changed
         || *published.sidebar != sidebar
         || published.reader != reader
         || published.rail_filled != rail_filled
@@ -398,6 +398,25 @@ pub fn reconcile(inner: &Inner, synced: &mut Synced, events: &mut Vec<Event>) {
     }
     #[cfg(any(test, feature = "testkit"))]
     inner.serving.place_seams.look_ended();
+}
+
+fn sync_page_editor(
+    tools: &super::tools::Tools,
+    session: &SessionHost,
+    facts: &mut crate::model::Facts,
+    paper: PaperKind,
+    reading_engine: &Engine,
+    events: &mut Vec<Event>,
+) -> bool {
+    // Retire cached/pending thumbnails against the app-wide live set across ALL panes so one comparison pane
+    // can never evict another live pane's thumbnails (Astra M2 Round 3 #5).
+    let mut live_tabs: Vec<u32> = Vec::with_capacity(facts.panes.len() * 4);
+    for pane in &facts.panes {
+        live_tabs.push(pane.id.0);
+        live_tabs.extend_from_slice(&pane.warm);
+    }
+    tools.page_editor().retain_live_tabs(&live_tabs);
+    crate::page_editor::sync_from_reconcile(tools.page_editor(), facts, paper, reading_engine.selection().hidden_version(), session, events)
 }
 
 /// **What the window's Save is for the tab being read, decided by Rust.** A signed file's (SPEC decision 27): an edit a Save over it would break the signature

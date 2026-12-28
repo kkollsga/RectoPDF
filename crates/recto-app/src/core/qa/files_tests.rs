@@ -26,6 +26,7 @@ const FILE_IN_A_VALUE: &[(&str, &str, &str)] = &[
     ("qa compare-budget", "files", "{}"),
     ("qa print-to-pdf", "value", "{}"),
     ("qa print-to-pdf", "value", "{}|1|1"),
+    ("qa thumb-drop-pdf", "value", "0:{}"),
 ];
 
 /// Words in the outside file and nowhere else: one in an answer means the file was read.
@@ -250,7 +251,7 @@ fn no_qa_value_reaches_a_file_outside_the_run() {
                     let what = format!("{} {key}={}", spec.name, form.replace("{}", target));
                     let refused = match (&command, kind) {
                         (_, Kind::Path) => app.core().host.run(Actor::Agent(Level::Full), &command, &mut Vec::new()),
-                        (Command::Qa(asked), _) => answering_bridge(&app).run(asked),
+                        (Command::Qa(asked), _) => answering_bridge(&app).run(Actor::Agent(Level::Full), asked),
                         _ => panic!("{} isn't a QA command", spec.name),
                     }
                     .expect_err(&what);
@@ -270,8 +271,8 @@ fn no_qa_value_reaches_a_file_outside_the_run() {
                     panic!("{} isn't a QA command", spec.name)
                 };
                 let bridge = answering_bridge(&app);
-                let there = bridge.run(&asked);
-                let missing = while_gone(&file, &aside, &what, || bridge.run(&asked));
+                let there = bridge.run(Actor::Agent(Level::Full), &asked);
+                let missing = while_gone(&file, &aside, &what, || bridge.run(Actor::Agent(Level::Full), &asked));
                 assert_eq!(said(&there), said(&missing), "{what}: answers differently with the outside file there and gone");
                 assert!(!said(&there).contains(MARKER), "{what}: read the outside file");
                 assert_eq!(looks(&file), before, "{what}: touched, moved or read the outside file");
@@ -345,7 +346,13 @@ fn the_values_holding_files_are_real_text_arguments() {
 /// test's-files rule in its own words ([`as_person::check_tests_files`]); `as_person` (its `save-as --out`) holds it before the command is sent and
 /// `print_to_pdf` holds the quiet run's folders and the export rules in `check_print_target`. The pictures (`shot*`) are made by the host and held by
 /// the table's wall on their `Path`, which the walk above runs for each.
-const WRITES: &[(&str, bool)] = &[("save_as", true), ("save_from", true), ("as_person", false), ("print_to_pdf", false)];
+const WRITES: &[(&str, bool)] = &[
+    ("save_as", true),
+    ("save_from", true),
+    ("as_person", false),
+    ("print_to_pdf", false),
+    ("thumb_drop_pdf", false),
+];
 const PICTURES: &[&str] = &["shot", "shot_settings", "shot_menus", "shot_menu"];
 
 /// Failure (the weak-test review, `qa save-from`): a QA verb that writes, or moves a file over a tab's, doesn't check that the file is a test's own, as
@@ -362,17 +369,21 @@ fn every_qa_verb_that_writes_refuses_a_path_outside_the_tests_files() {
     app.open(&app.disk().pdf("own.pdf", 2));
     let bridge = answering_bridge(&app);
     let send = |verb: &str, value: &str| {
-        bridge.run(&Qa::QaDrive(QaDrive {
-            verb: verb.to_owned(),
-            value: value.to_owned(),
-            timeout_ms: None,
-            tab: None,
-        }))
+        bridge.run(
+            Actor::Agent(Level::Full),
+            &Qa::QaDrive(QaDrive {
+                verb: verb.to_owned(),
+                value: value.to_owned(),
+                timeout_ms: None,
+                tab: None,
+            }),
+        )
     };
     for (verb, says_the_rule) in WRITES {
         for target in [&file, &absent] {
             let value = match *verb {
                 "as_person" => format!("save-as --out {}", target.display()),
+                "thumb_drop_pdf" => format!("0:{}", target.display()),
                 _ => target.to_string_lossy().into_owned(),
             };
             let refused = send(verb, &value).expect_err(&format!("{verb} {value}"));

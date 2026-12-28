@@ -641,6 +641,7 @@ impl Cmd for PageDuplicate {
             events.push(edits_changed(s, id));
             let mut data = edit_state_json(s, actor, id);
             data["duplicated_pages"] = json!(page_count);
+            data["inserted_at"] = json!(at_one_based);
             data["did"] = json!(format!(
                 "Duplicated {} at page {at_one_based}.",
                 if page_count == 1 {

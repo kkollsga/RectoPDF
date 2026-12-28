@@ -731,6 +731,123 @@ pub(crate) fn deleted_before_index(edits: &PageEdits, old_index: u32, from_redo:
     }
 }
 
+/// Dynamic Mac-idiomatic Undo and Redo menu titles for `edits`' top history steps (Edit Mode M2).
+#[must_use]
+pub fn undo_redo_labels(edits: &PageEdits) -> (&'static str, &'static str) {
+    let undo = edits.history.undo.last().map_or("Undo", |entry| step_label(&entry.step, edits, true));
+    let redo = edits.history.redo.last().map_or("Redo", |entry| step_label(&entry.step, edits, false));
+    (undo, redo)
+}
+
+fn step_label(step: &Step, edits: &PageEdits, is_undo: bool) -> &'static str {
+    match step {
+        Step::Rotate { len, .. } => match (is_undo, *len == 1) {
+            (true, true) => "Undo Rotate Page",
+            (true, false) => "Undo Rotate Pages",
+            (false, true) => "Redo Rotate Page",
+            (false, false) => "Redo Rotate Pages",
+        },
+        Step::Move { len, .. } => match (is_undo, *len == 1) {
+            (true, true) => "Undo Move Page",
+            (true, false) => "Undo Move Pages",
+            (false, true) => "Redo Move Page",
+            (false, false) => "Redo Move Pages",
+        },
+        // In the undo stack, `Remove` undoes an insertion (blank/paste/insert); in redo, it redoes a deletion.
+        Step::Remove { start, len } => {
+            if is_undo {
+                let first_slot = edits.slots.get(*start as usize);
+                let added = first_slot
+                    .and_then(|slot| slot.source.checked_sub(1))
+                    .and_then(|idx| edits.added.get(usize::from(idx)));
+                if added.is_some_and(|src| src.blank.is_some()) {
+                    if *len == 1 { "Undo Insert Blank Page" } else { "Undo Insert Blank Pages" }
+                } else if added.is_some_and(|src| src.managed && is_dup_source(src)) {
+                    if *len == 1 { "Undo Duplicate Page" } else { "Undo Duplicate Pages" }
+                } else if added.is_some_and(|src| src.managed) {
+                    if *len == 1 { "Undo Paste Page" } else { "Undo Paste Pages" }
+                } else if *len == 1 {
+                    "Undo Insert Page"
+                } else {
+                    "Undo Insert Pages"
+                }
+            } else if *len == 1 {
+                "Redo Delete Page"
+            } else {
+                "Redo Delete Pages"
+            }
+        }
+        // In the undo stack, `Restore` undoes a deletion; in redo, it redoes an insertion.
+        Step::Restore { restored, .. } => {
+            let single = restored.slots.len() == 1;
+            if is_undo {
+                if single { "Undo Delete Page" } else { "Undo Delete Pages" }
+            } else {
+                let added = restored
+                    .slots
+                    .first()
+                    .and_then(|slot| slot.source.checked_sub(1))
+                    .and_then(|idx| edits.added.get(usize::from(idx)));
+                if added.is_some_and(|src| src.blank.is_some()) {
+                    if single { "Redo Insert Blank Page" } else { "Redo Insert Blank Pages" }
+                } else if added.is_some_and(|src| src.managed && is_dup_source(src)) {
+                    if single { "Redo Duplicate Page" } else { "Redo Duplicate Pages" }
+                } else if added.is_some_and(|src| src.managed) {
+                    if single { "Redo Paste Page" } else { "Redo Paste Pages" }
+                } else if single {
+                    "Redo Insert Page"
+                } else {
+                    "Redo Insert Pages"
+                }
+            }
+        }
+        Step::Mark(_) => {
+            if is_undo {
+                "Undo Highlight"
+            } else {
+                "Redo Highlight"
+            }
+        }
+        Step::Multi(multi) => match &**multi {
+            MultiStep::Rotate { .. } => {
+                if is_undo {
+                    "Undo Rotate Pages"
+                } else {
+                    "Redo Rotate Pages"
+                }
+            }
+            MultiStep::Delete { .. } => {
+                if is_undo {
+                    "Undo Insert Pages"
+                } else {
+                    "Redo Delete Pages"
+                }
+            }
+            MultiStep::RestoreRuns { .. } => {
+                if is_undo {
+                    "Undo Delete Pages"
+                } else {
+                    "Redo Insert Pages"
+                }
+            }
+            MultiStep::Move { .. } | MultiStep::Scatter { .. } => {
+                if is_undo {
+                    "Undo Move Pages"
+                } else {
+                    "Redo Move Pages"
+                }
+            }
+        },
+    }
+}
+
+fn is_dup_source(src: &super::AddedSource) -> bool {
+    src.path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.starts_with("managed-dup-"))
+}
+
 /// Exact heap byte accounting for a serialized [`MultiStepRecord`], matching `MultiStep::held_bytes()` byte-for-byte
 /// so live history and checkpoint validation agree across both restore and non-restore multi-range steps.
 pub(crate) fn step_record_held_bytes(step: &MultiStepRecord) -> (u64, u64) {

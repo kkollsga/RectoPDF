@@ -181,6 +181,13 @@ fn run(shared: &Shared) {
         forget_finished_openings(&mut openings, &wanted);
         publish_workers(shared, &mut renderers);
         let Some(job) = job else {
+            if !planned
+                && (prefetch_at_rest(shared, &mut renderers)
+                    || at_rest(shared, &mut renderers)
+                    || render_thumbnail_at_rest(shared, &mut renderers, &mut openings, &service, &policy))
+            {
+                continue;
+            }
             rest_or_wait_for_a_surface(planned, seen, shared, &mut renderers, &policy, &mut resting_since);
             continue;
         };
@@ -216,6 +223,9 @@ fn run(shared: &Shared) {
                     if file_changed {
                         open.looks.clear();
                         open.length_told = false;
+                        if let Some(thumbs) = shared.config.thumbnails.as_ref() {
+                            thumbs.clear();
+                        }
                         shared.events.file_replaced(job.tab);
                     }
                     // Which version a worker has, before what it drew is kept, so that's what it's kept as.
@@ -480,6 +490,105 @@ pub(super) struct OpenDoc {
     /// key, which is overwritten when the keyring lets go too: the keyring keeps a key only while a tab has its file open, cold ones included, so the
     /// password ends when the last tab that owns it closes. `None`: opened with no password, for any tab.
     keyed_for: Option<u32>,
+}
+
+/// Renders at most ONE pending sidebar thumbnail during the owning engine's at-rest cycle (strictly below
+/// visible tiles), enforcing a single app-wide in-flight draw, non-blocking opens, full inode+content stamp
+/// checks, password/withhold isolation, hidden-highlight sets, and generation-checked cache insertion.
+fn render_thumbnail_at_rest(
+    shared: &Shared,
+    renderers: &mut HashMap<PathBuf, OpenDoc>,
+    openings: &mut HashMap<PathBuf, Receiver<Result<File, RenderFailure>>>,
+    service: &Result<ServiceConfig, RenderFailure>,
+    policy: &Policy,
+) -> bool {
+    let Some(thumbs) = shared.config.thumbnails.as_ref() else {
+        return false;
+    };
+    // Read hot_tab & urgent work WITHOUT consuming any pending plan (e.g. links_plan) and BEFORE touching `thumbs` mutex (Astra M2 Round 3 #3).
+    let hot_tab = {
+        let reader = lock(&shared.reader);
+        if crate::tiles::plan::has_urgent_work(&reader) {
+            return false;
+        }
+        reader.docs.hot_tab()
+    };
+    let Some(hot_tab) = hot_tab else {
+        return false;
+    };
+    let Some((want, _in_flight)) = thumbs.pop_next_for(hot_tab) else {
+        return false;
+    };
+    // Register a cancellable thumbnail generation BEFORE opening any renderer so BOTH file-open waits and
+    // worker size/render jobs cancel immediately if visible canvas work arrives (Astra M2 Round 3 #4).
+    let generation = {
+        let mut reader = lock(&shared.reader);
+        if !crate::tiles::plan::is_window_open(&reader)
+            || reader.docs.hot_tab() != Some(want.tab)
+            || crate::tiles::plan::has_urgent_work(&reader)
+            || recto_core::blank::parse_blank_virtual_path(&want.key.path).is_some()
+            || reader.docs.withholds(want.tab, &want.key.path)
+        {
+            return true;
+        }
+        reader.work.begin_thumbnail(want.tab, None)
+    };
+    struct ThumbRunGuard<'a> {
+        shared: &'a Shared,
+        generation: u64,
+    }
+    impl Drop for ThumbRunGuard<'_> {
+        fn drop(&mut self) {
+            lock(&self.shared.reader).work.end_thumbnail(self.generation);
+        }
+    }
+    let _thumb_guard = ThumbRunGuard { shared, generation };
+    let Ok(open) = renderer_for(shared, renderers, openings, want.tab, &want.key.path, service, policy) else {
+        return true;
+    };
+    if !open.serves(want.tab, want.own_file) {
+        return true;
+    }
+    // Verify expected stamp against the already-open file descriptor (`fstat`, never blocking path I/O on the render thread — Astra M2 Round 4 #3).
+    if let Some(expected) = want.expected_stamp {
+        let matches = open
+            .doc
+            .read_structure(|file, _| recto_platform::open_file_stamp(&file).ok())
+            .flatten()
+            .is_some_and(|now| now.same_contents(expected) && now.inode == expected.inode);
+        if !matches {
+            return true;
+        }
+    }
+    {
+        let mut reader = lock(&shared.reader);
+        // Recheck `running_is_wanted()` BEFORE attaching the cancel handle so a window close or deactivation
+        // during `renderer_for` (while `cancel` was still `None`) stops the thumbnail immediately (Astra M2 Round 5 #2).
+        if !reader.running_is_wanted() || crate::tiles::plan::has_urgent_work(&reader) || reader.docs.hot_tab() != Some(want.tab) {
+            return true;
+        }
+        reader.work.set_cancel(open.doc.cancel_handle());
+    }
+    let hidden = super::selection::hidden_for(shared, want.tab, &want.key.path);
+    open.doc.hidden.draw_for(want.tab, hidden);
+    let pixels = crate::thumbnails::render_from_doc(&mut open.doc, &mut open.looks, &want.key, generation);
+    drop(_thumb_guard);
+    // Check replacement BEFORE inserting rendered pixels (Astra M2 Round 2 SF4).
+    let file_changed = seen_replaced(open) | std::mem::take(&mut open.replaced);
+    if file_changed {
+        open.looks.clear();
+        open.length_told = false;
+        thumbs.clear();
+        shared.events.file_replaced(want.tab);
+        return true;
+    }
+    let Some(pixels) = pixels else {
+        return true;
+    };
+    if thumbs.insert(want.key, pixels, want.expected_generation) {
+        shared.events.thumbnails_ready();
+    }
+    true
 }
 
 impl OpenDoc {
@@ -837,7 +946,7 @@ pub(super) fn draw_failed(failure: RenderFailure) -> Outcome {
 }
 
 /// Puts one tile on dark paper, as the rule says, and says what it is now. With `colour_only` a tile of one colour needs nothing done to its pixels, as it won't keep them.
-pub(super) fn onto_dark_paper(pixels: &mut [u8], drawn: recto_proto::TileRect, stride: u32, kind: TileKind, dark: DarkTile, colour_only: bool) -> TileKind {
+pub(crate) fn onto_dark_paper(pixels: &mut [u8], drawn: recto_proto::TileRect, stride: u32, kind: TileKind, dark: DarkTile, colour_only: bool) -> TileKind {
     match (dark, kind) {
         (DarkTile::Dim, TileKind::Blank { rgb }) if colour_only => TileKind::Blank { rgb: dim_rgb(rgb) },
         (DarkTile::TurnOver(keeps, whiten), TileKind::Blank { rgb }) if keeps.is_empty() && whiten.is_empty() && colour_only => {

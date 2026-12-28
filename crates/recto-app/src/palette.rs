@@ -175,7 +175,10 @@ pub fn items(bar: Vec<MenuModel>, enabled: impl Fn(&str) -> bool, edit_mode: boo
             if entry.id.is_empty()
                 || entry.hidden
                 || entry.parent == "file.open_recent"
-                || matches!(entry.id.as_str(), "app.services" | "palette.open" | "file.open_recent" | "view.paper")
+                || matches!(
+                    entry.id.as_str(),
+                    "app.services" | "palette.open" | "file.open_recent" | "view.paper" | "rotate.left" | "rotate.right"
+                )
                 || !seen.insert(entry.id.clone())
                 || !enabled(&entry.id)
             {
@@ -184,6 +187,7 @@ pub fn items(bar: Vec<MenuModel>, enabled: impl Fn(&str) -> bool, edit_mode: boo
             // A choice in a submenu, such as View > Paper's, is named with it, to stand alone: "Warm Paper".
             let title = match titles.get(&entry.parent) {
                 Some(submenu) => format!("{} {submenu}", entry.title),
+                None if entry.id == "edit_mode.toggle" && edit_mode => "Done Editing".to_string(),
                 None => entry.title.trim_end_matches('…').to_string(),
             };
             if !seen.insert(format!("title:{title}")) {
@@ -195,15 +199,18 @@ pub fn items(bar: Vec<MenuModel>, enabled: impl Fn(&str) -> bool, edit_mode: boo
     }
     // The panel's tools, worded to stand alone. Rotating needs a document.
     let has_document = enabled("edit.select_all");
-    for section in menus::panel(true, edit_mode, can_rotate).sections {
+    for section in menus::panel(true, edit_mode, can_rotate, enabled("pages.delete")).sections {
         for item in section.items {
             let title = match item.id.as_str() {
-                "rotate.left" | "rotate.right" if !has_document || !item.enabled => continue,
+                "rotate.left" | "rotate.right" | "edit_mode.enter" | "pages.blank" | "pages.duplicate" | "pages.delete" if !has_document || !item.enabled => {
+                    continue;
+                }
                 "rotate.left" if edit_mode => "Rotate This Page Left".to_string(),
                 "rotate.right" if edit_mode => "Rotate This Page Right".to_string(),
                 "rotate.left" => "Rotate All Pages Left".to_string(),
                 "rotate.right" => "Rotate All Pages Right".to_string(),
                 "edit_mode.done" => "Leave Edit Mode".to_string(),
+                "edit_mode.enter" | "pages.blank" | "pages.duplicate" | "pages.delete" => continue,
                 _ => item.title.clone(),
             };
             if seen.insert(item.id.clone()) {

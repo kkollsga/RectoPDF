@@ -426,10 +426,37 @@ impl Work {
         self.telling
     }
 
-    pub(super) fn fresh_generation(&mut self) -> u64 {
+    pub(crate) fn fresh_generation(&mut self) -> u64 {
         let generation = self.next_generation;
         self.next_generation += 1;
         generation
+    }
+
+    /// Registers a low-priority at-rest thumbnail render so `running_is_wanted()` stays true at rest (allowing
+    /// file opening) and flips false the instant visible canvas work arrives, tab switches, or window closes,
+    /// cancelling BOTH file-open waiting and worker requests (Astra M2 Round 3 #4).
+    pub(crate) fn begin_thumbnail(&mut self, tab: u32, cancel: Option<CancelHandle>) -> u64 {
+        let generation = self.fresh_generation();
+        self.running = Some(Running {
+            tab,
+            position: 0,
+            rect: None,
+            scale: 0.0,
+            preview: false,
+            generation,
+            cancel,
+            cancel_asked: false,
+            text: true,
+            check: true,
+        });
+        generation
+    }
+
+    /// Clears the running thumbnail registration once the render completes or cancels.
+    pub(crate) fn end_thumbnail(&mut self, generation: u64) {
+        if self.running.as_ref().is_some_and(|r| r.generation == generation) {
+            self.running = None;
+        }
     }
 }
 

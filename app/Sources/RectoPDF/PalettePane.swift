@@ -57,6 +57,7 @@ final class PaletteRowCell: NSView {
     private(set) var model = PaletteView(open: false, text: "", placeholder: "", rows: [], selected: nil, empty: "", listLabel: "")
     /// What a run leaves for the host, as a menu item's would.
     var hostAction: ((HostAction) -> Void)?
+    var beforeRun: ((String) -> Void)?
     /// ⌘K asked for the keyboard.
     var wantsFocus = false
     static let rowHeight: CGFloat = 30
@@ -156,7 +157,19 @@ final class PaletteRowCell: NSView {
         case "return":
             // The row on screen as selected, as a click runs the row clicked: what's run is what's seen.
             guard let selected = model.selected.map({ Int($0) }), selected < model.rows.count else { return }
-            let action = core.act(action: .paletteRun(id: model.rows[selected].id)).host
+            let id = model.rows[selected].id
+            beforeRun?(id)
+            let action = core.act(action: .paletteRun(id: id)).host
+            refresh()
+            hostAction?(action)
+        case let k where k.hasPrefix("return:"):
+            // QA Return bound to Rust's authorized row ID: refuse if cached selection diverged (Astra M2 Round 3 #2).
+            let expected = String(k.dropFirst("return:".count))
+            guard let selected = model.selected.map({ Int($0) }), selected < model.rows.count else { return }
+            let id = model.rows[selected].id
+            guard id == expected else { return }
+            beforeRun?(id)
+            let action = core.act(action: .paletteRun(id: id)).host
             refresh()
             hostAction?(action)
         case "escape": core.paletteClose(); refresh()
@@ -178,7 +191,9 @@ final class PaletteRowCell: NSView {
     @objc private func rowClicked() {
         let row = list.clickedRow
         guard row >= 0, row < model.rows.count else { return }
-        let action = core.act(action: .paletteRun(id: model.rows[row].id)).host
+        let id = model.rows[row].id
+        beforeRun?(id)
+        let action = core.act(action: .paletteRun(id: id)).host
         refresh()
         hostAction?(action)
     }

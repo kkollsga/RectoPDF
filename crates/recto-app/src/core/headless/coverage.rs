@@ -26,6 +26,18 @@ const HOST_ONLY: &[(&str, &str)] = &[
         "UiAction::SheetAnswered",
         "closes the sheet showing, and the feature that showed it acts: a save problem's Save As opens that sheet; with none showing it does nothing",
     ),
+    (
+        "UiAction::SidebarTab",
+        "switches the sidebar between Contents and Pages locally without mutating the document",
+    ),
+    (
+        "UiAction::ThumbFocus",
+        "tracks whether the sidebar thumbnail table holds keyboard first-responder focus",
+    ),
+    (
+        "UiAction::ClearPageClipboard",
+        "clears the person page clipboard token when NSPasteboard ownership changes externally",
+    ),
 ];
 
 /// A key to test: a menu id, run as the menu runs it, or a palette row, as the palette runs it.
@@ -73,7 +85,7 @@ pub(super) fn menu_ids() -> BTreeSet<String> {
         }
     }
     for (open, edit_mode, can_rotate, snapshot_on) in (0..16).map(|bits| (bits & 1 != 0, bits & 2 != 0, bits & 4 != 0, bits & 8 != 0)) {
-        let mut panel = menus::panel(open, edit_mode, can_rotate);
+        let mut panel = menus::panel(open, edit_mode, can_rotate, can_rotate);
         crate::snapshot_menu::add_to_panel(&mut panel, snapshot_on, edit_mode);
         let items = panel.sections.into_iter().flat_map(|section| section.items);
         ids.extend(items.map(|item| item.id));
@@ -154,6 +166,30 @@ fn prepare(app: &HeadlessApp, name: &str) {
     // A hit's row, which needs hits.
     if name == "UiAction::FindChoose" {
         app.agent(Level::Full, r#"{"cmd":"find","query":"page"}"#).expect("found");
+        app.settle();
+    }
+    // Page editing items require Edit Mode (SPEC.md:87; Astra M2 B7).
+    if matches!(
+        name,
+        "UiAction::ThumbDragMove" | "UiAction::ThumbDropPdf" | "pages.blank" | "pages.duplicate" | "pages.delete" | "pages.move_up" | "pages.move_down"
+    ) {
+        app.person(r#"{"cmd":"edit_mode","set":"on"}"#);
+        app.settle();
+        let page = if name == "pages.move_up" { 1 } else { 0 };
+        app.act(UiAction::ThumbClick {
+            page,
+            shift: false,
+            cmd: false,
+        });
+        app.settle();
+    }
+    if name == "UiAction::ThumbKey" {
+        app.act(UiAction::SidebarTab { pages: true });
+        app.act(UiAction::ThumbClick {
+            page: 0,
+            shift: false,
+            cmd: false,
+        });
         app.settle();
     }
 }
@@ -309,7 +345,36 @@ pub(super) fn every_kind(app: &HeadlessApp) -> Vec<(String, UiAction)> {
             serial: 2,
         },
     ];
+    let mut actions = actions;
+    actions.extend(page_editor_kinds(app.disk().files().join("c.pdf").display().to_string()));
     actions.into_iter().map(|action| (kind(&action), action)).collect()
+}
+
+fn page_editor_kinds(pdf_path: String) -> [UiAction; 8] {
+    [
+        UiAction::SidebarTab { pages: true },
+        UiAction::ThumbClick {
+            page: 1,
+            shift: false,
+            cmd: false,
+        },
+        UiAction::ThumbFocus { focused: true },
+        UiAction::ThumbKey {
+            key: "down".into(),
+            shift: false,
+        },
+        UiAction::ThumbDragMove {
+            tab: None,
+            map_version: None,
+            gap: 3,
+        },
+        UiAction::ThumbDropPdf { path: pdf_path, gap: 1 },
+        UiAction::ThumbContext {
+            page: 0,
+            id: "thumb.copy".into(),
+        },
+        UiAction::ClearPageClipboard,
+    ]
 }
 
 /// A control's name: its kind, and what tells its forms apart.

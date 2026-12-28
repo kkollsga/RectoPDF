@@ -759,6 +759,7 @@ fn settled_with(file: &TempPdf, policy: recto_render_service::Policy) -> (Engine
             service: None,
             policy: Some(policy),
             keys: None,
+            thumbnails: None,
         },
         Arc::new(Events::default()),
     );

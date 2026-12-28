@@ -86,6 +86,7 @@ fn shown_on_dark_paper_after(
             service: None,
             policy: Some(policy),
             keys: None,
+            thumbnails: None,
         },
         Arc::new(Quiet),
     );
@@ -691,6 +692,7 @@ fn dark_paper_view_costs() {
                 service: None,
                 policy: Some(Policy::default()),
                 keys: None,
+                thumbnails: None,
             },
             Arc::new(Quiet),
         );

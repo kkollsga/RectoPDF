@@ -593,13 +593,14 @@ pub fn is_kept_name(name: &str) -> bool {
         .is_some_and(|rest| is_journal_name(&format!("journal-{rest}.log")))
 }
 
-/// Whether a name is a managed copied/duplicated page package (`managed-<16hex>-<digits>.keptpages`).
+/// Whether a name is a managed copied/duplicated page package (`managed-[dup-]<16hex>-<digits>.keptpages`).
 /// Strict allowlist so checkpoints/journals can never mark arbitrary files as managed sources and agents can never
 /// open or insert managed packages directly by path.
 pub fn is_managed_name(name: &str) -> bool {
     let Some(rest) = name.strip_prefix("managed-").and_then(|rest| rest.strip_suffix(&format!(".{KEPT_EXTENSION}"))) else {
         return false;
     };
+    let rest = rest.strip_prefix("dup-").unwrap_or(rest);
     let Some((key, seq)) = rest.split_once('-') else {
         return false;
     };

@@ -80,7 +80,7 @@ mod wake_costs;
 mod window_reaches;
 mod window_script;
 mod withheld_compare;
-mod withheld_events;
+pub(in crate::core) mod withheld_events;
 mod withheld_routes;
 mod withheld_shift;
 

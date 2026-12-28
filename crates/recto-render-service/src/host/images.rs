@@ -42,6 +42,9 @@ pub(super) struct Known {
     prefetched: HashSet<u32>,
     /// A walk ahead of a click is running: a worker lost in it isn't replaced for it, and nothing starts one.
     pub(super) prefetching: bool,
+    /// When set (background thumbnail rendering), `ensure_worker`, `known_open_failure`, and cached image lookups
+    /// never perform synchronous path `stat` or `open` on the render thread (Astra M2 Round 5 #3).
+    pub(super) skip_reopen: bool,
 }
 
 impl Known {
@@ -143,6 +146,32 @@ impl DocRenderer {
     }
 }
 
+/// Cancellable page-size read for low-priority at-rest work (thumbnails) so incoming visible canvas jobs
+/// cancel an in-flight size request via `cancel_before(generation + 1)` instead of waiting up to 5 s (Astra M2 Round 3 #4).
+pub fn page_size_for(doc: &mut DocRenderer, page: u32, generation: u64) -> Result<(f32, f32), RenderFailure> {
+    if let Some(reason) = doc.remembered(page).and_then(|memory| memory.size) {
+        return Err(RenderFailure::PageReadFailed { page, reason });
+    }
+    let job_id = doc.next_job_id();
+    let frame = proto::encode_size_request(job_id, page);
+    let busy_before = busy::before(doc);
+    let size = doc.run_job(job_id, page, false, WorkerClass::Normal, Some(generation), &[], &frame, |reply| {
+        match reply.kind {
+            Kind::Size => {
+                let size = proto::PageSize::decode(&reply.payload)?;
+                proto::validate_page_size(job_id, &size)?;
+                Ok(size)
+            }
+            _ => Err(ProtoError("the wrong kind of reply to a size request")),
+        }
+    });
+    match size {
+        Ok(size) => Ok(busy::landed_with(doc, page, (size.width, size.height))),
+        Err(JobFailure::Stopped(reason)) => Err(busy::size_stopped(doc, page, reason, busy_before)),
+        Err(failure) => Err(failure.into()),
+    }
+}
+
 /// [`DocRenderer::image_boxes`], saying which `None` it is: a check the Mac was too busy for is [`Places::NotNow`], and is never remembered or counted in a page's busy draws (it is the engine's to ask again, on its own clock), where any other `None` is an answer ([`Places::Known`]). A function of the renderer's, not one of its methods, which are many.
 pub fn image_boxes_asked(doc: &mut DocRenderer, page: u32, generation: u64) -> Places {
     forget_places_of_a_replaced_file(doc);
@@ -169,9 +198,28 @@ pub fn image_boxes_asked(doc: &mut DocRenderer, page: u32, generation: u64) -> P
 /// ([`DocRenderer::reopen_if_replaced`], which forgets them, as it does when a worker finds the file changed) wouldn't have run: a click after a rewrite got the old file's "no
 /// picture". One `fstat` (about a microsecond), and only when something's kept; a miss goes to a job, which checks as every job does.
 fn forget_places_of_a_replaced_file(doc: &mut DocRenderer) {
-    if doc.images.holds_any() {
+    if !doc.images.skip_reopen && doc.images.holds_any() {
         doc.reopen_if_replaced();
     }
+}
+
+/// Returns the on-disk stamp for `doc`'s path unless `skip_reopen` is active (background thumbnails).
+pub(super) fn stamp_if_reopen(doc: &DocRenderer) -> Option<recto_platform::FileStamp> {
+    (!doc.images.skip_reopen).then(|| file_stamp(&doc.path).ok()).flatten()
+}
+
+/// Runs `f` on `doc` with synchronous path-based `stat`/`reopen` disabled (used by low-priority background
+/// thumbnail rendering so a stalled volume can never block the render thread past cancellation — Astra M2 Round 5 #3).
+pub fn render_without_path_reopen<R>(doc: &mut DocRenderer, f: impl FnOnce(&mut DocRenderer) -> R) -> R {
+    struct Reset<'a>(&'a mut DocRenderer, bool);
+    impl Drop for Reset<'_> {
+        fn drop(&mut self) {
+            self.0.images.skip_reopen = self.1;
+        }
+    }
+    let prev = std::mem::replace(&mut doc.images.skip_reopen, true);
+    let guard = Reset(doc, prev);
+    f(guard.0)
 }
 
 /// **Reads a page's click places ahead of a click,** so one after the tab's worker has been let go at rest is answered from what's kept and starts no worker. It runs only where
@@ -184,19 +232,20 @@ fn forget_places_of_a_replaced_file(doc: &mut DocRenderer) {
 ///
 /// Says whether a walk was made, so the thread that draws can go on to the next page, or rest.
 pub fn prefetch_click_places(doc: &mut DocRenderer, page: u32, generation: u64) -> bool {
-    forget_places_of_a_replaced_file(doc);
+    if doc.worker.is_none()
+        || doc.stopped()
+        || doc.control.is_stale(generation)
+        || doc.images.click_places.contains_key(&page)
+        || doc.images.prefetched.contains(&page)
+        || doc.page_draw_state(page) != PageDrawState::Sharp
+        || !doc.images.traits.iter().any(|(known, _)| *known == page)
+    {
+        return false;
+    }
     doc.reap_if_gone();
-    let looked = doc.images.traits.iter().any(|(known, _)| *known == page);
-    let unchanged = file_stamp(&doc.path).ok() == doc.opened_stamp;
-    let fit = doc.worker.is_some()
-        && looked
-        && unchanged
-        && doc.page_draw_state(page) == PageDrawState::Sharp
-        && !doc.stopped()
-        && !doc.control.is_stale(generation)
-        && !doc.images.click_places.contains_key(&page)
-        && !doc.images.prefetched.contains(&page);
-    if !fit {
+    // Check via the already-open file descriptor (`fstat`) and disable synchronous path `stat`/`reopen` so
+    // an at-rest cycle before thumbnail rendering can never block on a stalled volume (Astra M2 Round 6 #1).
+    if doc.worker.is_none() || recto_platform::open_file_stamp(&doc.file).ok() != doc.opened_stamp {
         return false;
     }
     if doc.images.prefetched.len() >= MAX_IMAGE_PLACES {
@@ -204,8 +253,10 @@ pub fn prefetch_click_places(doc: &mut DocRenderer, page: u32, generation: u64) 
     }
     doc.images.prefetched.insert(page);
     doc.images.prefetching = true;
-    let asked = places_asked(doc, page, generation, Ask::Prefetch, |payload| {
-        proto::PageImagesForAClick::decode(payload).map(|images| (images.job_id, images.places))
+    let asked = render_without_path_reopen(doc, |doc| {
+        places_asked(doc, page, generation, Ask::Prefetch, |payload| {
+            proto::PageImagesForAClick::decode(payload).map(|images| (images.job_id, images.places))
+        })
     });
     doc.images.prefetching = false;
     // Only an answer is kept: stale and failed say nothing about the page.

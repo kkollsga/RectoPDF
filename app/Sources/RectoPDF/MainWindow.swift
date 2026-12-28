@@ -5,6 +5,7 @@ class ReaderWindow: NSWindow {
     /// What an item does, and whether it can be chosen, by its id: the app's `perform` and Rust's `menuItemEnabled`.
     var edit: ((String) -> Void)?
     var editEnabled: ((String) -> Bool)?
+    var editTitle: ((String) -> String?)?
     /// Whether what a person does reaches the window yet: Rust says, as one up without the state is made again once it's in.
     var takesInput: (() -> Bool)?
 
@@ -26,6 +27,7 @@ class ReaderWindow: NSWindow {
         switch action {
         case #selector(ReaderWindow.undo(_:)): "edit.undo"
         case #selector(ReaderWindow.redo(_:)): "edit.redo"
+        case #selector(ReaderWindow.paste(_:)): "edit.paste"
         default: nil
         }
     }
@@ -38,8 +40,17 @@ class ReaderWindow: NSWindow {
         edit?("edit.redo")
     }
 
+    @objc func paste(_ sender: Any?) {
+        edit?("edit.paste")
+    }
+
     override func validateUserInterfaceItem(_ item: NSValidatedUserInterfaceItem) -> Bool {
-        if let id = Self.editId(item.action) { return editEnabled?(id) ?? false }
+        if let id = Self.editId(item.action) {
+            if let menuItem = item as? NSMenuItem, let title = editTitle?(id) {
+                menuItem.title = title
+            }
+            return editEnabled?(id) ?? false
+        }
         return super.validateUserInterfaceItem(item)
     }
 }
@@ -344,7 +355,8 @@ final class BookMark: NSView {
         window.delegate = self
         if let reader = window as? ReaderWindow {
             reader.edit = { [weak delegate] id in delegate?.perform(id) }
-            reader.editEnabled = { [weak delegate] id in delegate?.core.menuItemEnabled(id: id) ?? false }
+            reader.editEnabled = { [weak delegate] id in delegate?.menuItemEnabled(id) ?? false }
+            reader.editTitle = { [weak delegate] id in delegate?.menuItemTitle(id) }
             reader.takesInput = { [weak delegate] in delegate?.core.windowInteractive() ?? true }
         }
         window.contentView = root
@@ -404,6 +416,8 @@ final class BookMark: NSView {
         buildHome()
         sidebar.addPressed = { [weak delegate] in delegate?.openDocument(nil) }
         sidebar.performAction = { [weak delegate] id in delegate?.perform(id) }
+        sidebar.canPerformAction = { [weak delegate] id in delegate?.menuItemEnabled(id) ?? false }
+        sidebar.beforePaste = { [weak delegate] in delegate?.syncPageClipboardOwnership() }
         // What a row run from the palette leaves the host to do: the Open panel, Settings, Find's field taking the keyboard, and the rest.
         sidebar.palette.hostAction = { [weak delegate] action in delegate?.handle(action) }
         sidebar.revealHost = root

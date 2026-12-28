@@ -74,6 +74,11 @@ impl Linking {
         self.held.iter().any(|(held, _, settled)| *held == page && *settled)
     }
 
+    /// Whether a page's links are currently wanted without consuming the request (read-only priority check).
+    pub fn has_wanted(&self) -> bool {
+        self.wanted.is_some_and(|page| !self.knows(page))
+    }
+
     /// The page to read next, taken: it's being asked for now.
     pub fn next_wanted(&mut self) -> Option<u32> {
         let page = self.wanted.take()?;

@@ -74,8 +74,15 @@ impl<'a> RowParts<'a> {
     }
 
     /// The person's selection in the pane being read, to the system's clipboard, by the page view's own copy; `anyway` once they've said to copy a
-    /// protected document's text.
+    /// protected document's text. When the sidebar thumbnail strip holds focus, PowerPoint-style Copy copies the selected page(s) in reading or Edit Mode.
     pub fn copy_selection(&self, anyway: bool) {
+        if !anyway
+            && self.tools.page_editor().is_focused()
+            && let Some(cmd) = self.tools.page_editor().copy_command(None)
+        {
+            self.person.submit(cmd);
+            return;
+        }
         // A plain Copy with an image picked is the image's ([`super::image_select::copy`]).
         if super::image_select::copy(self.person, anyway) {
             return;
@@ -92,9 +99,20 @@ impl<'a> RowParts<'a> {
         super::image_select::let_go(self.panes, self.engine);
     }
 
-    /// Everything selected in the pane being read.
+    /// Everything selected in the pane being read, or all sidebar thumbnails when the thumbnail strip holds focus.
     pub fn select_all(&self) {
+        if self.tools.page_editor().is_focused() {
+            if self.tools.page_editor().select_all() {
+                self.listener.model_changed();
+            }
+            return;
+        }
         self.panes.reading_engine(self.engine).selection().select_all();
+    }
+
+    /// The sidebar page editor's own state.
+    pub fn page_editor(&self) -> &crate::page_editor::PageEditor {
+        self.tools.page_editor()
     }
 
     /// Whether Save can be chosen now, as the menu says ([`super::saving::can_save`]).

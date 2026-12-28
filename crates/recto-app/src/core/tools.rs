@@ -28,11 +28,13 @@ pub struct Tools {
     page_ids: Arc<super::page_ids::PageIds>,
     /// What the app keeps of a removal: which writers its quiesce holds.
     removal: super::removal::Removal,
+    /// Sidebar page editor state, selection, and shared ≤ 8 MiB thumbnail LRU cache (Edit Mode M2).
+    page_editor: Arc<crate::page_editor::PageEditor>,
 }
 
 impl Tools {
     /// At launch: every tool at rest.
-    pub fn new(save_step: &Arc<AtomicU8>) -> Self {
+    pub fn new(save_step: &Arc<AtomicU8>, thumbnails: Arc<recto_reader::thumbnails::Thumbnails>) -> Self {
         Self {
             prompts: crate::prompts::Prompts::default(),
             save_ui: saving::SaveUi::new(Arc::clone(save_step)),
@@ -44,7 +46,13 @@ impl Tools {
             find_field: Mutex::new(crate::find::Field::default()),
             page_ids: Arc::default(),
             removal: super::removal::Removal::default(),
+            page_editor: Arc::new(crate::page_editor::PageEditor::new(thumbnails)),
         }
+    }
+
+    /// Sidebar page editor state & thumbnail cache (Edit Mode M2).
+    pub fn page_editor(&self) -> &Arc<crate::page_editor::PageEditor> {
+        &self.page_editor
     }
 
     /// What the app keeps of a removal.

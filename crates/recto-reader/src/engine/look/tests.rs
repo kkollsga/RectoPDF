@@ -82,7 +82,7 @@ impl LookSource for StandIn {
         self.alive
     }
 
-    fn page_size(&mut self, _page: u32) -> Result<(f32, f32), RenderFailure> {
+    fn page_size(&mut self, _page: u32, _generation: u64) -> Result<(f32, f32), RenderFailure> {
         if let Some(failure) = self.size_fails {
             return Err(failure);
         }

@@ -72,7 +72,17 @@ pub struct QaDrive {
 }
 
 /// The verbs that act on whatever tab the window shows, and so take `--tab` and say in their answer which tab they acted on.
-pub const ON_THE_SHOWN_TAB: &[&str] = &["menu", "button", "key_action", "print_to_pdf"];
+pub const ON_THE_SHOWN_TAB: &[&str] = &[
+    "menu",
+    "button",
+    "key_action",
+    "print_to_pdf",
+    "thumb_click",
+    "thumb_drag",
+    "thumb_key",
+    "thumb_context",
+    "thumb_drop_pdf",
+];
 
 impl Cmd for QaDrive {
     const TAG: &'static str = "qa_drive";

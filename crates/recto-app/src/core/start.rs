@@ -8,6 +8,21 @@ use recto_control::record_store::{Flavor, RecordStore};
 use recto_reader::EngineConfig;
 use recto_render_service::Policy;
 
+fn engine_config(args: &LaunchArgs, keys: Arc<recto_reader::engine::Keyring>, thumbnails: Arc<recto_reader::thumbnails::Thumbnails>) -> EngineConfig {
+    let mut policy = Policy::default();
+    if let Some(limit) = args.memory_limit_mib {
+        policy.memory_limit_bytes = limit * 1024 * 1024;
+        // At or below the normal limit, this step is off, so a page reaches its lower-resolution version straight away.
+        policy.heavy_limit_bytes = policy.memory_limit_bytes;
+    }
+    EngineConfig {
+        service: None,
+        policy: Some(policy),
+        keys: Some(keys),
+        thumbnails: Some(thumbnails),
+    }
+}
+
 /// What the host starts the core with.
 pub struct Start {
     pub listener: Arc<dyn crate::Listener>,
@@ -63,18 +78,9 @@ impl Inner {
             core: Arc::clone(&core),
             listener: Arc::clone(&listener),
         });
-        let mut policy = Policy::default();
-        if let Some(limit) = args.memory_limit_mib {
-            policy.memory_limit_bytes = limit * 1024 * 1024;
-            // At or below the normal limit, this step is off, so a page reaches its lower-resolution version straight away.
-            policy.heavy_limit_bytes = policy.memory_limit_bytes;
-        }
         let keys = Arc::new(recto_reader::engine::Keyring::default());
-        let config = EngineConfig {
-            service: None,
-            policy: Some(policy),
-            keys: Some(Arc::clone(&keys)),
-        };
+        let thumbnails = recto_reader::thumbnails::Thumbnails::new();
+        let config = engine_config(&args, Arc::clone(&keys), Arc::clone(&thumbnails));
         let engine = Engine::new(config.clone(), Arc::clone(&hooks));
         let watchdog = Watchdog::new();
         let qa = args
@@ -157,7 +163,7 @@ impl Inner {
                 place_seams: crate::testkit::place_seams::PlaceSeams::default(),
             },
             window: Window::new(watchdog),
-            tools: Tools::new(&save_step),
+            tools: Tools::new(&save_step, thumbnails),
         });
         saver.attach(Arc::downgrade(&inner));
         // A jump or a step in the trail, whoever's it is, first takes in where the page views are (R2.3, accident A1).

@@ -38,8 +38,16 @@ fn place(action: &UiAction) -> (usize, usize) {
         UiAction::SheetAnswered { .. } => 25,
         UiAction::OpenAt { .. } => 26,
         UiAction::OpenLink { .. } => 27,
+        UiAction::SidebarTab { .. } => 28,
+        UiAction::ThumbClick { .. } => 29,
+        UiAction::ThumbFocus { .. } => 30,
+        UiAction::ThumbKey { .. } => 31,
+        UiAction::ThumbDragMove { .. } => 32,
+        UiAction::ThumbDropPdf { .. } => 33,
+        UiAction::ThumbContext { .. } => 34,
+        UiAction::ClearPageClipboard => 35,
     };
-    (place, 28)
+    (place, 36)
 }
 
 /// An app with two files open, and one of every kind of control on it, every menu item among them.
@@ -183,7 +191,35 @@ fn every_kind_of_control() -> (crate::testkit::headless::HeadlessApp, Vec<UiActi
         },
         UiAction::Row { row, adding: false },
     ]);
+    actions.extend(page_editor_controls(not_open.display().to_string()));
     (app, actions)
+}
+
+fn page_editor_controls(pdf_path: String) -> [UiAction; 8] {
+    [
+        UiAction::SidebarTab { pages: true },
+        UiAction::ThumbClick {
+            page: 1,
+            shift: false,
+            cmd: false,
+        },
+        UiAction::ThumbFocus { focused: true },
+        UiAction::ThumbKey {
+            key: "down".into(),
+            shift: false,
+        },
+        UiAction::ThumbDragMove {
+            tab: None,
+            map_version: None,
+            gap: 3,
+        },
+        UiAction::ThumbDropPdf { path: pdf_path, gap: 1 },
+        UiAction::ThumbContext {
+            page: 0,
+            id: "thumb.copy".into(),
+        },
+        UiAction::ClearPageClipboard,
+    ]
 }
 
 /// Failure (rule 3): a control the window has waits for the session's lock on the UI thread, so a command holding it (a save, a long read) freezes the window

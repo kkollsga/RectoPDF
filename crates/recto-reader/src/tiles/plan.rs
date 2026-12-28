@@ -7,6 +7,25 @@ use recto_proto::{MAX_SCALE, MIN_SCALE, TILE_EDGE, TileRect, device_size};
 use recto_render_service::plan_regions;
 use std::time::Instant;
 
+/// Whether the window is currently open (read-only accessor keeping `Reader::window_open` encapsulated).
+pub(crate) fn is_window_open(reader: &Reader) -> bool {
+    reader.window_open
+}
+
+/// Non-consuming priority check used by at-rest thumbnail scheduling so checking for incoming canvas,
+/// link, or click-image work never mutates `links.wanted` or consumes a pending plan (Astra M2 Round 3 #3).
+pub(crate) fn has_urgent_work(reader: &Reader) -> bool {
+    if !reader.window_open || reader.work.hold_drawing {
+        return false;
+    }
+    let image = &reader.pointer.selecting.image;
+    reader.view_needs_something()
+        || reader.pointer.linking.has_wanted()
+        || image.text_wanted().is_some()
+        || image.boxes_wanted().is_some()
+        || image.check_wanted().is_some()
+}
+
 impl Reader {
     /// Whether what's running is still of use: on the tab showing, its page in view, and if it's a tile, at the zoom the view is at now and touching the view.
     pub fn running_is_wanted(&self) -> bool {

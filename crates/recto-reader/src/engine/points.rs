@@ -82,6 +82,10 @@ impl Points<'_> {
         let mut reader = lock(&self.engine.shared.reader);
         if crate::tiles::withhold_own_pages(&mut reader, tab, on) {
             self.engine.after(reader);
+            // Clear thumbnails AFTER dropping `shared.reader` to keep strict lock separation (Astra M2 Round 2 #1).
+            if on && let Some(thumbs) = self.engine.shared.config.thumbnails.as_ref() {
+                thumbs.clear();
+            }
         }
     }
 

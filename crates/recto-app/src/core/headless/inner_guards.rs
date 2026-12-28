@@ -67,13 +67,14 @@ fn the_apps_state_and_its_parts_stay_within_their_budgets() {
 /// And 8.4's cap on links from outside (2026-11-27): Inner 4,496 to 4,504 and Window 464 to 472, one `Box` of the arrival times (a plain Box: a few
 /// dozen bytes allocated once per app, at launch, for a mutex, a queue that holds at most 8 times and a flag; the coordinator chose it over 56 inline). One of
 /// each per app. And Clear Leftovers out (simple removal S2a): Tools 1,448 to 1,232 and Inner 4,504 to 4,288, 216 each (the five fields that went: the confirmation store, the clearing flag, the hold, `world` and `limit_ms`, and the sheet slot).
+// Edit Mode M2 (2026-12-28): Tools 1,232 to 1,240 and Inner 4,288 to 4,304 (one `Arc<PageEditor>`, 8 bytes + 8 bytes alignment, 1 per app, 0 bytes per tab).
 const BUDGETS: [(&str, usize); 14] = [
-    ("Inner", 4288),
+    ("Inner", 4304),
     ("Lifecycle", 344),
     ("Serving", 1040),
     ("Window", 472),
     ("Notices", 80),
-    ("Tools", 1232),
+    ("Tools", 1240),
     ("Published", 824),
     ("AppState", 248),
     ("Sleeper", 608),
@@ -133,6 +134,8 @@ AnswerParts::pub fn fail_open(&self, words: String)
 AnswerParts::pub fn find_handle<R>(&self, step: impl FnOnce(&FindHandle<'_, dyn Listener>) -> R) -> R
 AnswerParts::pub fn image_looked(&self, said: impl FnOnce(&super::snapshot_tool::Tool, &[Engine]))
 AnswerParts::pub fn notice(&self, words: String)
+AnswerParts::pub fn page_copy_answered(&self, token: String)
+AnswerParts::pub fn page_editor_select_after(&self, tab: recto_session::TabId, start: u32, count: u32)
 AnswerParts::pub fn person(&self) -> Person<'a>
 AnswerParts::pub fn print_answered(&self, said: impl FnOnce(&super::printing::Printing))
 AnswerParts::pub fn say(&self, words: String)
@@ -346,6 +349,7 @@ RowParts::pub fn link_not_taken(&self)
 RowParts::pub fn mark_update_menu(&self) -> bool
 RowParts::pub fn open(&self, path: PathBuf)
 RowParts::pub fn open_palette(&self)
+RowParts::pub fn page_editor(&self) -> &crate::page_editor::PageEditor
 RowParts::pub fn person(&self) -> Person<'a>
 RowParts::pub fn print_anyway(&self, serial: u64)
 RowParts::pub fn published<R>(&self, read: impl FnOnce(&Published) -> R) -> R
@@ -370,7 +374,8 @@ Serving.pub(crate) waiting_server: Mutex<Option<Server>>
 Tools (pub struct)
 Tools::pub fn chrome(&self) -> &crate::chrome::Chrome
 Tools::pub fn folds(&self) -> &crate::sidebar_access::Folds
-Tools::pub fn new(save_step: &Arc<AtomicU8>) -> Self
+Tools::pub fn new(save_step: &Arc<AtomicU8>, thumbnails: Arc<recto_reader::thumbnails::Thumbnails>) -> Self
+Tools::pub fn page_editor(&self) -> &Arc<crate::page_editor::PageEditor>
 Tools::pub fn printing(&self) -> &printing::Printing
 Tools::pub fn prompts(&self) -> &crate::prompts::Prompts
 Tools::pub fn removal(&self) -> &super::removal::Removal

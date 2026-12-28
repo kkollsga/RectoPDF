@@ -81,6 +81,22 @@ pub enum UiAction {
         /// The host's own number for this answer, which the file it makes comes back with ([`super::printing::Panel::serial`]).
         serial: u64,
     },
+    /// Contents | Pages switch in the sidebar (`pages == true` for Pages).
+    SidebarTab { pages: bool },
+    /// Thumbnail clicked in the sidebar (0-based `page`, with Shift/⌘ modifiers).
+    ThumbClick { page: u32, shift: bool, cmd: bool },
+    /// Thumbnail table keyboard first-responder focus changed.
+    ThumbFocus { focused: bool },
+    /// Key pressed while thumbnail table holds focus (`"up"`, `"down"`, `"delete"`, `"escape"`).
+    ThumbKey { key: String, shift: bool },
+    /// Drag-and-drop selected thumbnails onto insertion gap `gap` (`0..=page_count`), pinned to originating tab & map revision.
+    ThumbDragMove { tab: Option<u32>, map_version: Option<u64>, gap: u32 },
+    /// External PDF file dropped onto thumbnail insertion gap `gap`.
+    ThumbDropPdf { path: String, gap: u32 },
+    /// Context menu item chosen on thumbnail `page` (`0`-based).
+    ThumbContext { page: u32, id: String },
+    /// Clears the person's page clipboard token when the system pasteboard no longer holds it.
+    ClearPageClipboard,
 }
 
 impl UiAction {
@@ -115,6 +131,14 @@ impl UiAction {
             Self::SnapshotTaken => "SnapshotTaken",
             Self::Pasted { .. } => "Pasted",
             Self::Print { .. } => "Print",
+            Self::SidebarTab { .. } => "SidebarTab",
+            Self::ThumbClick { .. } => "ThumbClick",
+            Self::ThumbFocus { .. } => "ThumbFocus",
+            Self::ThumbKey { .. } => "ThumbKey",
+            Self::ThumbDragMove { .. } => "ThumbDragMove",
+            Self::ThumbDropPdf { .. } => "ThumbDropPdf",
+            Self::ThumbContext { .. } => "ThumbContext",
+            Self::ClearPageClipboard => "ClearPageClipboard",
         }
     }
 }
@@ -256,6 +280,39 @@ impl Inner {
                 self.core.push(super::CoreCall::Reconcile);
                 if !self.tools.printing().taken(super::person::submit(self, print)) {
                     return Acted::NOT_UNDERSTOOD;
+                }
+                return Acted::DONE;
+            }
+            UiAction::SidebarTab { pages } => {
+                if self.tools.page_editor().set_sidebar_tab(pages) {
+                    self.listener.model_changed();
+                }
+                return Acted::DONE;
+            }
+            UiAction::ThumbClick { page, shift, cmd } => {
+                let goto = self.tools.page_editor().click(page, shift, cmd);
+                self.listener.model_changed();
+                goto
+            }
+            UiAction::ThumbFocus { focused } => {
+                if self.tools.page_editor().set_focused(focused) {
+                    self.listener.model_changed();
+                }
+                return Acted::DONE;
+            }
+            UiAction::ThumbKey { key, shift } => {
+                let (cmd, changed) = crate::page_editor::handle_thumb_key(self.tools.page_editor(), &key, shift);
+                if changed {
+                    self.listener.model_changed();
+                }
+                cmd
+            }
+            UiAction::ThumbDragMove { tab, map_version, gap } => self.tools.page_editor().drag_move_command_checked(tab, map_version, gap),
+            UiAction::ThumbDropPdf { path, gap } => self.tools.page_editor().drop_pdf_command(PathBuf::from(path), gap),
+            UiAction::ThumbContext { page, id } => crate::page_editor::handle_thumb_context(self.tools.page_editor(), page, &id),
+            UiAction::ClearPageClipboard => {
+                if self.tools.page_editor().clear_person_clipboard() {
+                    self.listener.model_changed();
                 }
                 return Acted::DONE;
             }

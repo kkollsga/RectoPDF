@@ -136,6 +136,7 @@ impl Twins {
         let kept = |app: &HeadlessApp, root: &str| {
             let mut record: Value = serde_json::from_str(&app.session_json().to_string().replace(root, "<files>")).expect("json");
             strip(&mut record, &[&["file"], except].concat());
+            scrub_managed_paths(&mut record);
             record
         };
         let mut leaves = Vec::new();
@@ -234,6 +235,19 @@ fn strip(value: &mut Value, keys: &[&str]) {
             map.values_mut().for_each(|value| strip(value, keys));
         }
         Value::Array(list) => list.iter_mut().for_each(|value| strip(value, keys)),
+        _ => {}
+    }
+}
+
+/// Normalizes per-instance durable managed page-package paths (`.../managed-pages.noindex/managed-<hex>-<seq>.keptpages`)
+/// so person vs agent twin comparisons ignore each headless instance's unique state folder and salt.
+fn scrub_managed_paths(value: &mut Value) {
+    match value {
+        Value::String(s) if s.contains("/managed-pages") && s.ends_with(".keptpages") => {
+            *s = "<managed-pages>".into();
+        }
+        Value::Object(map) => map.values_mut().for_each(scrub_managed_paths),
+        Value::Array(list) => list.iter_mut().for_each(scrub_managed_paths),
         _ => {}
     }
 }

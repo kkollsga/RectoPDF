@@ -314,3 +314,57 @@ fn a_tile_still_drawing_for_the_tab_just_left_is_wanted_no_longer() {
     reader.set_viewport(view(0.0));
     assert!(!reader.running_is_wanted(), "a tile for a tab off screen is wanted by nobody");
 }
+
+/// Failure (Astra M2 Round 4 #5 & Round 5 #2): closing the window or deactivating a reader while a thumbnail
+/// job is in flight (either with its `CancelHandle` attached or during the `cancel: None` registration window)
+/// fails to mark the thumbnail generation stale or fails to flip `running_is_wanted()` to `false`.
+#[test]
+fn thumbnail_cancellation_marks_live_generation_stale_on_window_close_and_deactivate() {
+    let dir = std::env::temp_dir().join(format!("recto-thumb-cancel-{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&dir);
+    let pdf = dir.join("sample.pdf");
+    let bytes = recto_core::blank::create_blank_pdf(612.0, 792.0).expect("blank pdf");
+    std::fs::write(&pdf, &bytes).expect("write pdf");
+    for deactivate in [false, true] {
+        let fresh_file = recto_render_service::DocRenderer::open_file(&pdf).expect("open pdf");
+        let fresh_doc = recto_render_service::DocRenderer::with_file(
+            fresh_file,
+            &pdf,
+            None,
+            recto_render_service::ServiceConfig::discover().expect("worker"),
+            recto_render_service::Policy::default(),
+        )
+        .expect("fresh renderer");
+        let mut reader = Reader::new();
+        reader.activate(1, 1, 0, PageMap::default(), &[], None, Spread::Single);
+        let thumb_gen = reader.work.begin_thumbnail(1, Some(fresh_doc.cancel_handle()));
+        // Regression: `report()` must never panic (e.g. `position + 1` overflow) while a thumbnail is running.
+        assert!(reader.report().0["running"].is_object());
+        assert!(reader.running_is_wanted(), "thumbnail must be wanted while canvas is at rest");
+        assert!(!fresh_doc.is_stale(thumb_gen), "thumb_gen must be strictly LIVE before cancellation");
+        if deactivate {
+            reader.deactivate();
+        } else {
+            reader.window_closed();
+        }
+        assert!(
+            fresh_doc.is_stale(thumb_gen),
+            "deactivate={deactivate}: cancelling thumbnail must transition thumb_gen from live to stale"
+        );
+        assert!(
+            !reader.running_is_wanted(),
+            "deactivate={deactivate}: running_is_wanted must flip false immediately"
+        );
+    }
+    // Registration race: when `cancel` is still `None` (during file open) and the window closes before `set_cancel`.
+    let mut race_reader = Reader::new();
+    race_reader.activate(1, 1, 0, PageMap::default(), &[], None, Spread::Single);
+    let _gen = race_reader.work.begin_thumbnail(1, None);
+    assert!(race_reader.running_is_wanted());
+    race_reader.window_closed();
+    assert!(
+        !race_reader.running_is_wanted(),
+        "closing the window before set_cancel must make running_is_wanted() return false"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

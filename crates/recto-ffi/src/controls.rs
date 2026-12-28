@@ -74,6 +74,22 @@ pub enum UiAction {
         /// The host's own number for this answer, which the file it makes comes back with.
         serial: u64,
     },
+    /// Switches the active sidebar tab between Contents and Pages (Edit Mode M2).
+    SidebarTab { pages: bool },
+    /// Clicks a sidebar page thumbnail (0-based `page`, optional Shift/⌘ modifiers).
+    ThumbClick { page: u32, shift: bool, cmd: bool },
+    /// Reports whether the sidebar thumbnail table holds keyboard first-responder focus.
+    ThumbFocus { focused: bool },
+    /// Forwards a keyboard navigation/delete/escape key from the focused thumbnail strip.
+    ThumbKey { key: String, shift: bool },
+    /// Drops selected thumbnails onto 0-based gap `gap`, pinned to originating `tab` and `map_version`.
+    ThumbDragMove { tab: Option<u32>, map_version: Option<u64>, gap: u32 },
+    /// Drops an external PDF file onto 0-based thumbnail gap `gap`.
+    ThumbDropPdf { path: String, gap: u32 },
+    /// Chooses a context-menu action on 0-based thumbnail `page`.
+    ThumbContext { page: u32, id: String },
+    /// Clears the person's page clipboard token when `NSPasteboard` ownership changes externally.
+    ClearPageClipboard,
 }
 
 /// What came of an action for the host: what's left for it to do, and whether the action was something to act on (a typed page or zoom that's understood).

@@ -24,7 +24,8 @@ extension QAChannel {
             return true
         case "palette_key":
             guard let palette = controller?.sidebar.palette else { return false }
-            palette.press(value)
+            // QA Return must carry Rust's bound row ID (`return:<id>`); bare `"return"` is ignored from QA (Astra M2 Round 4 #1).
+            if value != "return" { palette.press(value) }
             return true
         case "panel":
             guard let sidebar = controller?.sidebar else { return fail(id, "The window is closed.") }
@@ -36,6 +37,40 @@ extension QAChannel {
             return true
         case "sidebar_width":
             delegate.core.setSidebarWidth(width: Double(value) ?? 0)
+            return true
+        case "sidebar_tab":
+            _ = delegate.core.act(action: .sidebarTab(pages: value == "pages"))
+            return true
+        case "thumb_click":
+            let parts = value.split(separator: ":")
+            let page = UInt32(parts.first ?? "0") ?? 0
+            let shift = parts.contains("shift")
+            let cmd = parts.contains("cmd")
+            if let thumbs = controller?.sidebar.thumbnails {
+                thumbs.qaClick(page: page, shift: shift, cmd: cmd)
+            } else {
+                _ = delegate.core.act(action: .thumbFocus(focused: true))
+                _ = delegate.core.act(action: .thumbClick(page: page, shift: shift, cmd: cmd))
+            }
+            return true
+        case "thumb_drag":
+            _ = delegate.core.act(action: .thumbDragMove(tab: nil, mapVersion: nil, gap: UInt32(value) ?? 0))
+            return true
+        case "thumb_key":
+            let parts = value.split(separator: ":")
+            _ = delegate.core.act(action: .thumbKey(key: String(parts.first ?? ""), shift: parts.contains("shift")))
+            return true
+        case "thumb_context":
+            let parts = value.split(separator: ":", maxSplits: 1)
+            if parts.count == 2, let page = UInt32(parts[0]) {
+                _ = delegate.core.act(action: .thumbContext(page: page, id: String(parts[1])))
+            }
+            return true
+        case "thumb_drop_pdf":
+            let parts = value.split(separator: ":", maxSplits: 1)
+            if parts.count == 2, let gap = UInt32(parts[0]) {
+                _ = delegate.core.act(action: .thumbDropPdf(path: String(parts[1]), gap: gap))
+            }
             return true
         default:
             return nil
@@ -56,6 +91,7 @@ extension QAChannel {
             "palette": sidebar.palette.report(),
             "hover": sidebar.hoveredRow.map { $0 as Any } ?? NSNull(),
             "panel": sidebar.panelReport(),
+            "page_editor": sidebar.thumbnails.report(),
         ]
     }
 }

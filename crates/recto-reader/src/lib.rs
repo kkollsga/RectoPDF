@@ -15,6 +15,7 @@ pub mod links;
 pub mod paper;
 pub mod selection;
 pub mod snapshot;
+pub mod thumbnails;
 pub mod tiles;
 
 #[cfg(test)]

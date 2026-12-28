@@ -138,6 +138,106 @@ impl Chrome {
     }
 }
 
+/// The scroll thumb's look, for every scrolling area of the window.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ScrollThumbLook {
+    pub width: f64,
+    pub hover_width: f64,
+    pub hit_width: f64,
+    pub inset: f64,
+    pub min_length: f64,
+    pub light_rgb: u32,
+    pub light_alpha: f64,
+    pub light_hover_alpha: f64,
+    pub dark_rgb: u32,
+    pub dark_alpha: f64,
+    pub dark_hover_alpha: f64,
+}
+
+impl ScrollThumbLook {
+    #[must_use]
+    pub fn current() -> Self {
+        let thumb = recto_session::SCROLL_THUMB;
+        Self {
+            width: thumb.width,
+            hover_width: thumb.hover_width,
+            hit_width: thumb.hit_width,
+            inset: thumb.inset,
+            min_length: thumb.min_length,
+            light_rgb: thumb.light.0,
+            light_alpha: thumb.light.1,
+            light_hover_alpha: thumb.light_hover.1,
+            dark_rgb: thumb.dark.0,
+            dark_alpha: thumb.dark.1,
+            dark_hover_alpha: thumb.dark_hover.1,
+        }
+    }
+}
+
+/// All the wording the host draws that doesn't come from a document.
+#[derive(Clone, Debug)]
+pub struct AppStrings {
+    pub app_name: String,
+    pub home_hint: String,
+    pub open_button: String,
+    pub open_panel_title: String,
+    pub add_tooltip: String,
+    pub agent_tooltip: String,
+    pub sidebar_button_tooltip: String,
+    pub notice_mark: String,
+    pub home_note: String,
+}
+
+impl AppStrings {
+    #[must_use]
+    pub fn for_app(checks_updates_by_itself: bool) -> Self {
+        Self {
+            app_name: "RectoPDF".into(),
+            home_hint: "Drop a PDF here, or".into(),
+            open_button: "Open a PDF".into(),
+            open_panel_title: "Open a PDF".into(),
+            add_tooltip: "Open another PDF".into(),
+            agent_tooltip: "The agent isn't built yet".into(),
+            sidebar_button_tooltip: "Show or hide the sidebar (⌃⌘S)".into(),
+            notice_mark: "\u{26A0}\u{FE0E}".into(),
+            home_note: crate::privacy::home_note(checks_updates_by_itself).unwrap_or_default().into(),
+        }
+    }
+}
+
+/// Limits the host applies to native controls.
+#[derive(Clone, Copy, Debug)]
+pub struct ReaderLimits {
+    pub min_zoom: f64,
+    pub max_zoom: f64,
+    pub window_width: f64,
+    pub window_height: f64,
+    pub sidebar_width: f64,
+    pub reveal_delay_seconds: f64,
+    pub restore_patience_seconds: f64,
+    pub show_patience_seconds: f64,
+    pub autoscroll_every_seconds: f64,
+    pub notice_seconds: f64,
+}
+
+impl ReaderLimits {
+    #[must_use]
+    pub fn current() -> Self {
+        Self {
+            min_zoom: recto_reader::tiles::MIN_ZOOM,
+            max_zoom: recto_reader::tiles::MAX_ZOOM,
+            window_width: 1440.0,
+            window_height: 900.0,
+            sidebar_width: recto_session::record::SIDEBAR_WIDTH,
+            reveal_delay_seconds: 0.0,
+            restore_patience_seconds: crate::core::RESTORE_PATIENCE.as_secs_f64(),
+            show_patience_seconds: crate::core::SHOW_PATIENCE.as_secs_f64(),
+            autoscroll_every_seconds: recto_reader::selection::AUTOSCROLL_EVERY,
+            notice_seconds: 6.0,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

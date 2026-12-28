@@ -29,7 +29,7 @@ pub(super) const HEAL_AFTER: Duration = Duration::from_secs(30);
 
 /// What asking where a page's images are came to.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) enum ImagesAsked {
+pub(crate) enum ImagesAsked {
     /// Where they are (none, for a page with no images).
     Known(Vec<[u16; 4]>),
     /// They can't be told, and won't be: the page is judged whole.
@@ -39,14 +39,14 @@ pub(super) enum ImagesAsked {
 }
 
 /// What the look is decided with: a file's renderer, or a test's stand-in for one.
-pub(super) trait LookSource {
+pub(crate) trait LookSource {
     /// The places its images were decided from have been forgotten since this was last asked, so no look decided from them may stand.
     fn take_image_places_cleared(&mut self) -> bool;
     fn image_boxes(&mut self, page: u32, generation: u64) -> ImagesAsked;
     fn is_stale(&self, generation: u64) -> bool;
     /// Whether the renderer's worker is running now. A heal asks only of a worker that is: it never starts one ([`heal`]).
     fn worker_alive(&mut self) -> bool;
-    fn page_size(&mut self, page: u32) -> Result<(f32, f32), RenderFailure>;
+    fn page_size(&mut self, page: u32, generation: u64) -> Result<(f32, f32), RenderFailure>;
     fn render_tile(&mut self, request: &TileRequest, surface: &PixelSurface) -> Result<TileResult, RenderFailure>;
 }
 
@@ -72,8 +72,8 @@ impl LookSource for DocRenderer {
         self.worker_pid().is_some()
     }
 
-    fn page_size(&mut self, page: u32) -> Result<(f32, f32), RenderFailure> {
-        DocRenderer::page_size(self, page)
+    fn page_size(&mut self, page: u32, generation: u64) -> Result<(f32, f32), RenderFailure> {
+        recto_render_service::page_size_for(self, page, generation)
     }
 
     fn render_tile(&mut self, request: &TileRequest, surface: &PixelSurface) -> Result<TileResult, RenderFailure> {
@@ -83,7 +83,7 @@ impl LookSource for DocRenderer {
 
 /// What's been decided about a file's pages on dark paper, and the pages whose picture has failed for a reason that may pass, how many times and when it may be tried next. Of the file that's open now: a replacement clears it before anything goes by it.
 #[derive(Debug, Default)]
-pub(super) struct Looks {
+pub(crate) struct Looks {
     decided: HashMap<u32, Arc<PageLook>>,
     tries: HashMap<u32, Tries>,
     /// Pages whose look in `decided` was kept for want of an answer, when each is asked again ([`heal`]). At most [`MAX_LOOKS`] of about 24 bytes, and only for starved pages. Never has a page `decided` doesn't.
@@ -183,7 +183,7 @@ enum Picture {
 }
 
 /// **What a tile drawn for dark paper does with its page's look** ([`page_look`]): goes by it, or ends as the outcome given, its tile not handed on and nothing kept: [`Outcome::Cancelled`] for a job gone stale and [`Outcome::LookLater`] for a look to be tried again, which holds the page till then.
-pub(super) fn tile_look(
+pub(crate) fn tile_look(
     doc: &mut impl LookSource,
     looks: &mut Looks,
     page: u32,
@@ -260,7 +260,7 @@ fn decided_from(
     };
     // A tile that is the whole page, as one zoomed out past a preview is, is as good a picture of a page with no images. Its size is asked only when it would decide.
     let at_hand = whole.or_else(|| {
-        tile.filter(|&(_, rect, scale)| image_less && covers_page(doc, page, scale, rect))
+        tile.filter(|&(_, rect, scale)| image_less && covers_page(doc, page, generation, scale, rect))
             .map(|(surface, rect, _)| (surface, rect))
     });
     let picture = match at_hand {
@@ -282,7 +282,7 @@ fn decided_from(
 
 /// A small picture of the whole page, drawn to decide its look, and the part of it that was drawn: [`LOOK_PICTURE_EDGE`] long, or [`IMAGELESS_LOOK_EDGE`] for a page with no images. Or why there's none, as what it gives the page.
 fn small_picture(doc: &mut impl LookSource, page: u32, generation: u64, image_less: bool) -> Result<Result<(PixelSurface, TileRect), Picture>, NoLook> {
-    let (width, height) = match doc.page_size(page) {
+    let (width, height) = match doc.page_size(page, generation) {
         Ok(size) => size,
         // The Mac gave the worker no processor: nothing is known of the page, so it's asked again.
         Err(RenderFailure::TooBusy { .. } | RenderFailure::TooBusyToStart | RenderFailure::OutOfResources) => return Ok(Err(Picture::Passing)),
@@ -325,11 +325,11 @@ fn small_picture(doc: &mut impl LookSource, page: u32, generation: u64, image_le
 }
 
 /// Whether `rect`, drawn at `scale`, is the whole of a page: from its top left corner, and the page's size at that scale. A size that can't be had now is no.
-fn covers_page(doc: &mut impl LookSource, page: u32, scale: f32, rect: TileRect) -> bool {
+fn covers_page(doc: &mut impl LookSource, page: u32, generation: u64, scale: f32, rect: TileRect) -> bool {
     rect.x == 0
         && rect.y == 0
         && doc
-            .page_size(page)
+            .page_size(page, generation)
             .ok()
             .and_then(|(width, height)| recto_proto::device_size(width, height, scale).ok())
             == Some((rect.width, rect.height))

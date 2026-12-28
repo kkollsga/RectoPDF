@@ -14,11 +14,14 @@ fn settled_waits_for_a_window_up_and_not_yet_shown() {
     let app = HeadlessApp::start();
     let qa = answering_bridge(&app);
     let settle = |ms: u64| {
-        qa.run(&Qa::QaRead(QaRead {
-            verb: "settled".to_owned(),
-            out: None,
-            timeout_ms: Some(ms),
-        }))
+        qa.run(
+            recto_agent::Actor::Agent(recto_agent::Level::Full),
+            &Qa::QaRead(QaRead {
+                verb: "settled".to_owned(),
+                out: None,
+                timeout_ms: Some(ms),
+            }),
+        )
     };
     settle(10_000).expect("the launch's window, shown by the kit's host, settles");
     let inner = app.core();

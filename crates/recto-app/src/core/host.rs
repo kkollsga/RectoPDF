@@ -252,7 +252,7 @@ impl AppHost {
         }
         match command {
             Command::Qa(asked) => match &self.qa {
-                Some(qa) => qa.run(asked),
+                Some(qa) => qa.run(actor, asked),
                 None => Err(recto_agent::qa_needs_app()),
             },
             Command::Move(Move::View(asked @ View { zoom: Some(_), .. })) => self.zoom(actor, asked, events),
@@ -465,6 +465,10 @@ impl EngineEvents for EngineHooks {
 
     fn copy_ready(&self) {
         self.listener.copy_ready();
+    }
+
+    fn thumbnails_ready(&self) {
+        self.listener.model_changed();
     }
 
     fn image_wanted(&self) {

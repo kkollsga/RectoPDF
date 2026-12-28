@@ -241,6 +241,8 @@ final class NoteCell: SidebarCell {
 final class ActiveTabCell: FlippedView {
     let tab = SidebarCell(frame: .zero)
     let note = NoteCell(frame: .zero)
+    private weak var modeBar: NSView?
+    private var modeBarHeight: CGFloat = 0
     private weak var box: NSView?
     private var noteHeight: CGFloat = 0
 
@@ -256,6 +258,17 @@ final class ActiveTabCell: FlippedView {
         noteHeight = row == nil ? 0 : height
         note.isHidden = row == nil
         if let row { note.show(row: row, foldedActive: false, hovered: hovered) }
+        needsLayout = true
+    }
+
+    func holdModeSwitch(_ bar: NSView?, height: CGFloat) {
+        if let bar, bar.superview !== self {
+            bar.removeFromSuperview()
+            addSubview(bar)
+        }
+        if bar == nil, let modeBar, modeBar.superview === self { modeBar.removeFromSuperview() }
+        modeBar = bar
+        modeBarHeight = bar == nil ? 0 : height
         needsLayout = true
     }
 
@@ -277,8 +290,10 @@ final class ActiveTabCell: FlippedView {
     override func layout() {
         super.layout()
         tab.frame = NSRect(x: 0, y: 0, width: bounds.width, height: tabHeight)
-        note.frame = NSRect(x: 0, y: tabHeight, width: bounds.width, height: noteHeight)
-        box?.frame = NSRect(x: 0, y: tabHeight + noteHeight, width: bounds.width, height: max(bounds.height - tabHeight - noteHeight, 0))
+        modeBar?.frame = NSRect(x: 0, y: tabHeight, width: bounds.width, height: modeBarHeight)
+        let top = tabHeight + modeBarHeight
+        note.frame = NSRect(x: 0, y: top, width: bounds.width, height: noteHeight)
+        box?.frame = NSRect(x: 0, y: top + noteHeight, width: bounds.width, height: max(bounds.height - top - noteHeight, 0))
     }
 }
 
@@ -415,10 +430,15 @@ final class ContentsTable: NSTableView {
     let palette: PalettePane
     /// Find, over the tabs while it's open.
     let find: FindPane
+    /// Contents | Pages pill switch and virtualized page thumbnails strip (Edit Mode M2).
+    let modeSwitch = SidebarModeSwitch(frame: .zero)
+    let thumbnails: PageThumbnailsPane
     private(set) var panel: PanelView?
     private var panelModel = PanelModel(open: false, buttonTooltip: "", sections: [])
     private var panelHeight: CGFloat = 0
     var performAction: ((String) -> Void)?
+    var canPerformAction: ((String) -> Bool)?
+    var beforePaste: (() -> Void)?
     private let core: AppCore
     private let noticeMark: String
     private(set) var model = SidebarView(tabsVersion: 0, tabCount: 0, activeIndex: nil, contentsCount: 0, contentsVersion: 0, contentsChangedFrom: 0, contentsRemoved: 0, contentsInserted: 0, contentsPlaceShift: 0, contentsCurrent: nil, tocOpen: false, edited: false, undoneOwnerSteps: false, contentsNote: nil)
@@ -427,7 +447,7 @@ final class ContentsTable: NSTableView {
     private var shownTabsVersion: UInt64 = 0
     private var shownContentsVersion: UInt64 = 0
     private var activeIndex: Int?
-    private var layout = SidebarLayout(tabRow: 32, contentsRow: 28, contentsHeight: 0, tabsScroll: false, noteHeight: 0, findBlock: 0, findList: 0, findRow: 24, findField: 28, findStatus: 20)
+    private var layout = SidebarLayout(tabRow: 32, contentsRow: 28, contentsHeight: 0, tabsScroll: false, noteHeight: 0, modeBarHeight: 0, showingPages: false, tocShown: false, findBlock: 0, findList: 0, findRow: 24, findField: 28, findStatus: 20)
     private(set) var hoveredRow: Int?
     /// The contents row a right-click menu was last made for, which its item acts on.
     private var menuRow: SidebarRow?
@@ -456,7 +476,18 @@ final class ContentsTable: NSTableView {
         revealDelay = core.limits().revealDelaySeconds
         palette = PalettePane(core: core)
         find = FindPane(core: core)
+        thumbnails = PageThumbnailsPane(core: core)
         super.init()
+        modeSwitch.onSelect = { [weak self] pages in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                _ = self.core.act(action: .sidebarTab(pages: pages))
+            }
+        }
+        thumbnails.performAction = { [weak self] id in self?.performAction?(id) }
+        thumbnails.canPerformAction = { [weak self] id in self?.canPerformAction?(id) ?? false }
+        thumbnails.beforePaste = { [weak self] in self?.beforePaste?() }
+        palette.beforeRun = { [weak self] id in if id == "edit.paste" { self?.beforePaste?() } }
         frames = FrameRunner(view: contentsScroll, onScreen: !isQuiet) { [weak self] dt in
             MainActor.assumeIsolated { self?.frame(dt) ?? false }
         }
@@ -593,21 +624,21 @@ final class ContentsTable: NSTableView {
     /// The reader's place and the contents' own position, for QA.
     func contentsReport() -> [String: Any] {
         let visible = contentsTable.rows(in: contentsTable.visibleRect)
-        let shown = contentsScroll.superview != nil
+        let shown = tocShown && contentsScroll.superview != nil
         // Not in their row at all, as well as in it with no height: CI run 43751284816 had the contents out of the view tree (`row_views` 18 then 0, the table's
         // 28 rows unchanged), and the line this says was asked only for the second, so the apps said nothing.
-        if contentsHeight > 0, activeIndex != nil, !shown || contentsScroll.frame.height == 0 { sayContentsWithoutHeight() }
+        if tocShown, contentsHeight > 0, activeIndex != nil, !shown || contentsScroll.frame.height == 0 { sayContentsWithoutHeight() }
         return [
             "count": Int(model.contentsCount),
             "current": model.contentsCurrent.map { Int($0) as Any } ?? NSNull(),
             "height": shown ? contentsScroll.frame.height : 0,
             "first_visible": shown ? visible.location : 0,
             "visible_rows": shown ? visible.length : 0,
-            "current_in_view": model.contentsCurrent.map { visible.contains(Int($0)) } ?? false,
-            "following": core.contentsIsFollowing(),
-            "moving": core.contentsIsMoving(),
-            "frames_running": frames?.isRunning ?? false,
-            "scroll_y": contentsY,
+            "current_in_view": shown && (model.contentsCurrent.map { visible.contains(Int($0)) } ?? false),
+            "following": tocShown && core.contentsIsFollowing(),
+            "moving": tocShown && core.contentsIsMoving(),
+            "frames_running": tocShown && (frames?.isRunning ?? false),
+            "scroll_y": shown ? contentsY : 0,
             "reduce_motion": shouldReduceMotion,
             "row_views": shown ? contentsTable.subviews.count : 0,
             "table_rows": contentsTable.numberOfRows,
@@ -620,7 +651,7 @@ final class ContentsTable: NSTableView {
             "tabs_scroll": layout.tabsScroll,
             "list_height": scroll.frame.height,
             "panel_button_on_screen": moreButton.frame.maxY <= view.bounds.height && !moreButton.isHidden,
-            "note": model.tocOpen ? (model.contentsNote?.text ?? "") : "",
+            "note": tocShown ? (model.contentsNote?.text ?? "") : "",
             "note_height": noteHeight,
         ]
     }
@@ -670,10 +701,13 @@ final class ContentsTable: NSTableView {
     }
 
     /// Tabs and contents, as a person counts them.
-    var rowCount: Int { tabs.count + Int(model.tocOpen ? model.contentsCount : 0) }
+    var rowCount: Int { tabs.count + Int(tocShown ? model.contentsCount : 0) }
 
-    private var contentsHeight: CGFloat { model.tocOpen ? layout.contentsHeight : 0 }
-    private var noteHeight: CGFloat { model.tocOpen && model.contentsNote != nil ? layout.noteHeight : 0 }
+    private var showingPages: Bool { layout.showingPages }
+    private var tocShown: Bool { layout.tocShown }
+    private var modeBarHeight: CGFloat { layout.modeBarHeight }
+    private var contentsHeight: CGFloat { layout.contentsHeight }
+    private var noteHeight: CGFloat { layout.noteHeight }
 
     /// What a click on the note over the contents does, and what `recto qa click-row note` calls.
     func clickNote() {
@@ -702,6 +736,7 @@ final class ContentsTable: NSTableView {
         panel?.frame = NSRect(x: 0, y: size.height - 40 - panelHeight, width: size.width, height: panelHeight)
         if let column = table.tableColumns.first { column.width = size.width }
         if let column = contentsTable.tableColumns.first { column.width = size.width }
+        thumbnails.resize(width: size.width)
         updateTracking()
         relayout()
     }
@@ -749,7 +784,7 @@ final class ContentsTable: NSTableView {
         }
         let row = table.row(at: table.convert(point, from: nil))
         guard row >= 0 else { return nil }
-        if let active = activeIndex, row > active, model.tocOpen { return row + Int(model.contentsCount) }
+        if let active = activeIndex, row > active, tocShown { return row + Int(model.contentsCount) }
         return row
     }
 
@@ -789,12 +824,12 @@ final class ContentsTable: NSTableView {
 
     /// What's drawn for a row, and its data, if it's on screen.
     private func cellAndRow(_ row: Int) -> (SidebarCell, SidebarRow)? {
-        if model.tocOpen, let active = activeIndex, row > active, row - active - 1 < Int(model.contentsCount) {
+        if tocShown, let active = activeIndex, row > active, row - active - 1 < Int(model.contentsCount) {
             let inContents = row - active - 1
             guard let cell = contentsTable.view(atColumn: 0, row: inContents, makeIfNecessary: false) as? SidebarCell, let data = core.contentsRows(first: UInt32(inContents), count: 1).first else { return nil }
             return (cell, data)
         }
-        let tab = model.tocOpen && activeIndex.map({ row > $0 }) == true ? row - Int(model.contentsCount) : row
+        let tab = tocShown && activeIndex.map({ row > $0 }) == true ? row - Int(model.contentsCount) : row
         guard tab >= 0, tab < tabs.count, let view = table.view(atColumn: 0, row: tab, makeIfNecessary: false) else { return nil }
         guard let cell = (view as? ActiveTabCell)?.tab ?? view as? SidebarCell else { return nil }
         return (cell, tabs[tab])
@@ -832,8 +867,8 @@ final class ContentsTable: NSTableView {
         table.enumerateAvailableRowViews { [self] _, index in
             guard index < tabs.count, let view = table.view(atColumn: 0, row: index, makeIfNecessary: false) else { return }
             let cell = (view as? ActiveTabCell)?.tab ?? view as? SidebarCell
-            cell?.show(row: tabs[index], foldedActive: !model.tocOpen, hovered: hoveredRow != nil)
-            (view as? ActiveTabCell)?.showNote(model.tocOpen ? model.contentsNote : nil, height: layout.noteHeight, hovered: hoveredRow != nil)
+            cell?.show(row: tabs[index], foldedActive: !model.tocOpen && !showingPages, hovered: hoveredRow != nil)
+            (view as? ActiveTabCell)?.showNote(tocShown ? model.contentsNote : nil, height: layout.noteHeight, hovered: hoveredRow != nil)
         }
         reloadContentsCells()
     }
@@ -870,7 +905,7 @@ final class ContentsTable: NSTableView {
     /// What a ⌘-click on a row does, and what `recto qa compare-click` calls, rows counted as `clickRow` counts them. A contents row does what a click does.
     func compareClickRow(_ row: Int) {
         guard row >= 0 else { return }
-        guard model.tocOpen, let active = activeIndex, row > active else { return compareTab(row) }
+        guard tocShown, let active = activeIndex, row > active else { return compareTab(row) }
         let inContents = row - active - 1
         if inContents < Int(model.contentsCount) {
             tapContents(inContents)
@@ -916,7 +951,7 @@ final class ContentsTable: NSTableView {
 
     /// The same, with rows counted down the sidebar as a person sees them.
     func clickFold(_ row: Int) {
-        guard model.tocOpen, let active = activeIndex, row > active, row - active - 1 < Int(model.contentsCount) else { return }
+        guard tocShown, let active = activeIndex, row > active, row - active - 1 < Int(model.contentsCount) else { return }
         toggleSection(row - active - 1)
     }
 
@@ -933,7 +968,7 @@ final class ContentsTable: NSTableView {
     /// What a click on a row does, and what `recto qa click-row` calls. Rows count down the sidebar as a person sees them, the contents under the active tab.
     func clickRow(_ row: Int) {
         guard row >= 0 else { return }
-        guard model.tocOpen, let active = activeIndex, row > active else { return tapTab(row) }
+        guard tocShown, let active = activeIndex, row > active else { return tapTab(row) }
         let inContents = row - active - 1
         if inContents < Int(model.contentsCount) {
             tapContents(inContents)
@@ -985,6 +1020,9 @@ final class ContentsTable: NSTableView {
     }
 
     func update(_ new: SidebarView) {
+        let wasPages = showingPages
+        thumbnails.update()
+        modeSwitch.show(pages: thumbnails.model.pagesTab, contentsTitle: thumbnails.model.labels.contentsTabTitle, pagesTitle: thumbnails.model.labels.pagesTabTitle)
         updatePanel()
         palette.refresh()
         let (oldTabCount, oldActive, oldOpen) = (tabs.count, activeIndex, model.tocOpen)
@@ -1002,11 +1040,11 @@ final class ContentsTable: NSTableView {
         let next = core.sidebarLayout(room: room)
         find.update(core.findView(), layout: next)
         let sameTab = activeTabID == oldActiveTab
-        let sameList = tabs.count == oldTabCount && new.tocOpen == oldOpen && activeIndex == oldActive && sameTab
+        let sameList = tabs.count == oldTabCount && new.tocOpen == oldOpen && activeIndex == oldActive && sameTab && wasPages == next.showingPages
         let heightChanged = next != layout
         layout = next
         placeLists()
-        contentsTable.isHidden = !new.tocOpen
+        contentsTable.isHidden = !tocShown
         if !sameTab { rowShift = 0 }
         if sameList {
             // A version applied once and only once: a publish can come twice for one change, and two changes can come as one pull.
@@ -1049,8 +1087,13 @@ final class ContentsTable: NSTableView {
 
     /// Rust's rule says whether the place being read needs bringing into view, and how. A resize changes the height with the table not laid out yet, so the height is the rule's, not the view's.
     private func revealPlace() {
+        guard tocShown else {
+            frames?.stop()
+            if core.contentsIsMoving() { core.contentsUserScrolled() }
+            return
+        }
         table.layoutSubtreeIfNeeded()
-        switch core.contentsReached(row: model.tocOpen ? model.contentsCurrent : nil, scrollY: contentsY, height: contentsHeight, reduceMotion: shouldReduceMotion) {
+        switch core.contentsReached(row: model.contentsCurrent, scrollY: contentsY, height: contentsHeight, reduceMotion: shouldReduceMotion) {
         case .stay:
             break
         case let .setTo(y):
@@ -1102,6 +1145,8 @@ final class ContentsTable: NSTableView {
         palette.view.layer?.backgroundColor = Theme.sidebar.cg
         palette.appearanceChanged()
         find.appearanceChanged()
+        modeSwitch.applyLook()
+        thumbnails.appearanceChanged()
         contentsThumb.refresh()
         tabsThumb.refresh()
         addButton.contentTintColor = Theme.textQuiet.ns
@@ -1120,7 +1165,7 @@ final class ContentsTable: NSTableView {
 
     func tableView(_ tableView: NSTableView, heightOfRow row: Int) -> CGFloat {
         if tableView === contentsTable { return layout.contentsRow }
-        return layout.tabRow + (row == activeIndex ? noteHeight + contentsHeight : 0)
+        return layout.tabRow + (row == activeIndex ? modeBarHeight + noteHeight + contentsHeight : 0)
     }
 
     func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
@@ -1139,12 +1184,21 @@ final class ContentsTable: NSTableView {
                 made.identifier = id
                 return made
             }()
-            let held: NSView? = contentsHeight > 0 ? contentsScroll : nil
+            holder.holdModeSwitch(modeBarHeight > 0 ? modeSwitch : nil, height: modeBarHeight)
+            let held: NSView? = if showingPages && contentsHeight > 0 {
+                thumbnails.scroll
+            } else if !showingPages && contentsHeight > 0 {
+                contentsScroll
+            } else {
+                nil
+            }
+            if held !== contentsScroll { contentsScroll.removeFromSuperview() }
+            if held !== thumbnails.scroll { thumbnails.scroll.removeFromSuperview() }
             holder.hold(held, tabHeight: layout.tabRow)
             lastHold = (row, contentsHeight, held != nil)
-            holder.showNote(model.tocOpen ? model.contentsNote : nil, height: layout.noteHeight, hovered: hoveredRow != nil)
+            holder.showNote(!showingPages && model.tocOpen ? model.contentsNote : nil, height: layout.noteHeight, hovered: hoveredRow != nil)
             holder.note.clicked = { [weak self] in self?.clickNote() }
-            holder.tab.show(row: tab, foldedActive: !model.tocOpen, hovered: hoveredRow != nil)
+            holder.tab.show(row: tab, foldedActive: !model.tocOpen && !showingPages, hovered: hoveredRow != nil)
             return holder
         }
         let cell = reused(tableView, "tab")
@@ -1269,7 +1323,7 @@ final class ThumbView: NSView {
 
     /// Where the thumb is, in this view, or nothing with nothing to scroll.
     func knob() -> NSRect? {
-        guard let scrollView, let document = scrollView.documentView, let look = Self.look else { return nil }
+        guard let scrollView, scrollView.superview != nil, let document = scrollView.documentView, let look = Self.look else { return nil }
         let visible = scrollView.contentView.bounds.height
         // A table's frame can stay taller than its rows after the area it's in has shrunk, so its rows are what count.
         let extra = room()

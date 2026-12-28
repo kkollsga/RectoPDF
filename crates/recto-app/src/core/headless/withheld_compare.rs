@@ -404,13 +404,31 @@ fn the_persons_rotate_of_this_page_turns_it_where_an_agents_is_refused() {
     control(&app, r#"{"cmd":"edit_mode","set":"on"}"#).expect("edit mode");
     // The palette's rows are the menus as published, which edit mode names "Rotate this page".
     app.settle();
-    assert_eq!(
-        control(&app, r#"{"cmd":"palette","query":"rotate this page right","run":true}"#)
-            .err()
-            .as_deref(),
-        Some("place_withheld"),
-        "an agent's starts from where the tab is"
-    );
+    // Boundary-dependent Move Up / Move Down rows must be hidden from palette listings while the tab's place is
+    // withheld across first, middle, and last pages (Astra M2 Round 2 #3), while position-agnostic edits refuse `place_withheld`.
+    for fraction in [0.0f64, 0.5, 1.0] {
+        app.act(UiAction::Menu { id: "compare.sync".into() });
+        app.settle();
+        person_scrolls(&app, locked_tab, fraction);
+        app.act(UiAction::Menu { id: "compare.separate".into() });
+        app.act(UiAction::PaneRead { tab: plain_tab });
+        app.settle();
+        for move_q in ["move up", "move down"] {
+            let listed = control(&app, &format!(r#"{{"cmd":"palette","query":"{move_q}","run":false}}"#)).expect("palette list");
+            let items = listed["items"].as_array().expect("items");
+            assert!(
+                items.iter().all(|row| !matches!(row["id"].as_str(), Some("pages.move_up" | "pages.move_down"))),
+                "Move Up/Down leaked in palette at withheld fraction {fraction}: {listed}"
+            );
+        }
+    }
+    for query in ["rotate this page right", "insert blank page", "duplicate pages", "delete pages"] {
+        assert_eq!(
+            control(&app, &format!(r#"{{"cmd":"palette","query":"{query}","run":true}}"#)).err().as_deref(),
+            Some("place_withheld"),
+            "an agent's palette action '{query}' starts from where the tab is and must refuse when place is withheld"
+        );
+    }
     app.act(UiAction::Menu { id: "rotate.right".into() });
     app.settle();
     let turns = app.core().host.session.with_session(|s| {

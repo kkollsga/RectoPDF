@@ -208,5 +208,11 @@ Testing the app:
   qa sleep-write-gap   How many seconds a tab that's only moving about waits for its next sleep file, in place of five minutes.
   qa live-budget       How many MiB the documents off screen may hold, in place of 256.
   qa memory-pressure   What the system saying memory's short calls: `warning` or `critical`.
+  qa sidebar-tab       Switches the sidebar's active-tab sub-view between `contents` and `pages` (thumbnails), by what clicking the pill switch calls.
+  qa thumb-click       Clicks a sidebar page thumbnail (0-based), optionally with `:shift` or `:cmd`, by what clicking the thumbnail strip calls.
+  qa thumb-drag        Drops the selected sidebar thumbnails at 0-based gap `GAP` (0 = before page 1, N = after page N), as the person on a test's own files.
+  qa thumb-drop-pdf    Drops an external PDF file onto sidebar thumbnail gap `GAP:PATH` (0-based gap), as the person on a test's own files.
+  qa thumb-key         Presses a key (`up`, `down`, `up:shift`, `down:shift`, `delete`, `escape`) with thumbnail focus, as the person on a test's own files.
+  qa thumb-context     Chooses a thumbnail right-click context-menu item (`PAGE:ITEM`), as the person on a test's own files.
 
 Exit codes: 0 ok, 1 failed, 2 usage, 3 not found, 4 ambiguous, 5 permission denied, 6 not running, 7 timed out, 8 protected, 10 busy.

@@ -100,7 +100,7 @@ impl<'a> Person<'a> {
 /// Whether a person's command, as it's queued, is one that runs on a thread of its own: one that may wait, or isn't the session's to answer. Only a command
 /// held while a late keep's restore was read is queued so ([`submit`]), and it goes to its thread once it's let go.
 pub(crate) fn on_a_thread_of_its_own(run: &PersonCommand) -> bool {
-    run.origin.is_persons_input() && run.fetched.is_none() && super::person_lane::runs_on_its_own_thread(&run.command)
+    run.origin.is_persons_input() && run.fetched.is_none() && run.when_run.is_none() && super::person_lane::runs_on_its_own_thread(&run.command)
 }
 
 /// What the person is told when their command's thread couldn't be started, before its feature's own words, if it has any.
@@ -344,7 +344,7 @@ pub fn run(inner: &Arc<Inner>, reads: &mut FileReads, run: PersonCommand, events
         fetched,
         origin,
         when_run,
-        turn: _turn,
+        turn,
     } = run;
     let command = match when_run {
         Some(resolve) => match inner.host.session.with_session(|session| resolve(session, Actor::Person, command.clone())) {
@@ -357,6 +357,13 @@ pub fn run(inner: &Arc<Inner>, reads: &mut FileReads, run: PersonCommand, events
         },
         None => command,
     };
+    // A waiting command resolved on the session thread (`submit_when_run`, e.g. PageBlank/PageDuplicate) now hands
+    // its live arbitrated `turn` to its own worker thread so ordering holds and the session thread never blocks (Astra M2 Round 2 #4).
+    if fetched.is_none() && super::person_lane::runs_on_its_own_thread(&command) {
+        Person::of(inner).lane().start_waiting(command, turn);
+        return Ok(Value::Null);
+    }
+    let _turn = turn;
     if origin.is_persons_input() {
         sent(&inner.serving, &command);
         for before in BEFORE {

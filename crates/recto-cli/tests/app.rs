@@ -1199,8 +1199,8 @@ fn the_panel_opens_and_does_what_it_says() {
         .collect();
     assert_eq!(
         ids,
-        ["tools.snapshot", "rotate.left", "rotate.right"],
-        "tools and nothing else: paper is View's, and zoom is the top right's, by the owner's word"
+        ["tools.snapshot", "edit_mode.enter", "rotate.left", "rotate.right"],
+        "tools and Edit Mode entry, nothing else: paper is View's, and zoom is the top right's, by the owner's word"
     );
     assert!(
         open["app"]["contents"]["list_height"].as_f64().unwrap() < list_at_rest,
@@ -1249,8 +1249,8 @@ fn the_menu_bar_and_the_agent_icon() {
         .iter()
         .map(|menu| menu["title"].as_str().unwrap())
         .collect();
-    // The Go menu has Back, Forward and Go to Page…, as SPEC lists the menus.
-    assert_eq!(titles, ["RectoPDF", "File", "Edit", "View", "Go", "Mark Up", "Tools"], "{state}");
+    // The Go menu has Back, Forward and Go to Page…, and Pages holds Edit Mode's page actions, as SPEC lists the menus.
+    assert_eq!(titles, ["RectoPDF", "File", "Edit", "Pages", "View", "Go", "Mark Up", "Tools"], "{state}");
     // Mark Up > Highlight on ⌃⌘H, as AppKit has it (R4.3): with nothing selected, it and Remove Highlight can't be chosen.
     let mark_up = state["app"]["menu_bar"]
         .as_array()
@@ -1295,7 +1295,7 @@ fn the_menu_bar_and_the_agent_icon() {
         );
         assert!(item["mask"].is_u64(), "an item without its modifier mask: {item}");
     }
-    let view = &state["app"]["menu_bar"][3]["items"];
+    let view = &state["app"]["menu_bar"][4]["items"];
     let names: Vec<&str> = view.as_array().unwrap().iter().map(|item| item["title"].as_str().unwrap()).collect();
     // Paper is View > Paper, its submenu's items following it (the owner's default of 2026-11-08).
     assert_eq!(

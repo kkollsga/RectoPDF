@@ -834,7 +834,7 @@ impl DocRenderer {
             config,
             policy,
             path: path.to_path_buf(),
-            opened_stamp: file_stamp(path).ok(),
+            opened_stamp: recto_platform::open_file_stamp(&file).ok(),
             version: None,
             file,
             password,
@@ -1196,7 +1196,7 @@ impl DocRenderer {
         if scale < proto::MIN_SCALE {
             return Err(RenderFailure::TooLargeAtThisScale);
         }
-        let (width, height) = self.page_size(page)?;
+        let (width, height) = images::page_size_for(self, page, request.generation)?;
         let (full_width, full_height) = device_size(width, height, scale).map_err(|_| RenderFailure::TooLargeAtThisScale)?;
         let x = (request.rect.x / LOW_RES_DIVISOR).min(full_width - 1);
         let y = (request.rect.y / LOW_RES_DIVISOR).min(full_height - 1);
@@ -1694,7 +1694,7 @@ impl DocRenderer {
     /// **A file that's been replaced since it was opened is opened again, before a job goes to a worker that has the old one.** A worker reads through the file it was given, so after a save or another app's, without this it would go on drawing what was there. A look at the file's stamp, which is microseconds. What's been drawn till now says it's of another version: [`Self::take_file_changed`].
     fn reopen_if_replaced(&mut self) {
         // Gone from its path isn't replaced: the file that's open is still there to read, as it is for anyone who has it open.
-        let Ok(now) = file_stamp(&self.path) else { return };
+        let Some(now) = images::stamp_if_reopen(self) else { return };
         if self.open_failure.is_some() || Some(now) == self.opened_stamp {
             return;
         }
@@ -1707,8 +1707,8 @@ impl DocRenderer {
         // Through the wall, as the first open was: what's put at the path since may be a link into `/dev`.
         match Self::open_file(&self.path) {
             Ok(file) => {
+                self.opened_stamp = recto_platform::open_file_stamp(&file).ok();
                 self.file = file;
-                self.opened_stamp = file_stamp(&self.path).ok();
             }
             Err(failure) => {
                 self.opened_stamp = None;
@@ -1722,7 +1722,7 @@ impl DocRenderer {
         let known = self.open_failure?;
         // A file seen to change while it was open fails until that's been taken (`take_file_changed`), then is opened afresh, as a file replaced since is.
         let seen_changed = matches!(known.failure, RenderFailure::SourceChanged);
-        if seen_changed && self.file_changed {
+        if self.images.skip_reopen || (seen_changed && self.file_changed) {
             return Some(known.failure);
         }
         if seen_changed || file_stamp(&self.path).ok() != self.opened_stamp {

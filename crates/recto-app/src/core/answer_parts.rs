@@ -135,4 +135,17 @@ impl<'a> AnswerParts<'a> {
     pub fn person(&self) -> Person<'a> {
         self.person
     }
+
+    /// Records the person's copied page package token + bytes for pasteboard export and notifies the host.
+    pub fn page_copy_answered(&self, token: String) {
+        let bytes = self.session.person_page_clipboard_bytes(&token);
+        self.tools.page_editor().note_person_copy(token, bytes);
+        self.listener.copy_ready();
+        self.listener.model_changed();
+    }
+
+    /// Selects newly inserted/pasted/duplicated pages in the sidebar page editor.
+    pub fn page_editor_select_after(&self, tab: recto_session::TabId, start: u32, count: u32) {
+        self.tools.page_editor().select_range_after_insert(tab, start, count);
+    }
 }

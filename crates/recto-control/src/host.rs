@@ -398,6 +398,14 @@ impl<L: DocLoader + Clone> SessionHost<L> {
         live
     }
 
+    /// Reads the person's standalone copied-page package bytes (capped at 32 MiB) for system pasteboard export.
+    pub fn person_page_clipboard_bytes(&self, token: &str) -> Option<Vec<u8>> {
+        let pkg = self.page_clipboard.get(recto_agent::Actor::Person, token)?;
+        recto_platform::local::read_private_file(&pkg.path, recto_agent::page_clipboard::MAX_CLIPBOARD_PACKAGE_BYTES)
+            .ok()
+            .flatten()
+    }
+
     /// With `session save` and `session restore`, to a record of its own.
     #[must_use]
     pub fn with_own_record(mut self, paths: &StatePaths) -> Self {

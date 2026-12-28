@@ -10,6 +10,7 @@ pub(crate) mod controls;
 mod find;
 pub mod linking;
 mod menus;
+mod page_editor;
 mod palette;
 pub mod passwords;
 mod printing;
@@ -21,20 +22,20 @@ mod snapshot_tool;
 pub mod updates;
 
 pub use menus::{HostAction, MenuEntry, MenuModel, PanelItem, PanelModel, PanelSection};
+pub use recto_app::chrome::{AppStrings, ReaderLimits, ScrollThumbLook};
 pub use recto_app::core::WindowPlacement;
 use recto_app::core::controls::UiAction;
 pub use recto_app::core::sheets::SheetModel;
 use recto_app::core::*;
 pub use recto_app::hand_off::{BusyItem, HandOffCheck, HandOffError, HandOffReport};
 pub use recto_app::listener::QuitAnswer;
-use recto_app::privacy;
 use recto_app::queue::CoreCall;
 pub use recto_app::reader_view::ReaderView;
 pub use recto_app::records::{HighlightRect, MarkPage, ReaderOp, ScreenInfo};
 pub use recto_app::{PaneView, RecentFile, RowKind, SelectionNotice, SidebarRow, SidebarView, lock};
-use recto_reader::tiles::{MAX_ZOOM, MIN_ZOOM, Viewport};
+use recto_reader::tiles::Viewport;
 use recto_session::record::{self, SettingsWindow};
-use recto_session::{CONTENTS_ROW_HEIGHT, ContentsRowChange, ContentsView, FollowMove, TAB_ROW_HEIGHT, TabId, row_full_text, sidebar_heights_with_note};
+use recto_session::{ContentsRowChange, ContentsView, FollowMove, TabId, row_full_text};
 use serde_json::json;
 use std::io::Write;
 use std::path::PathBuf;
@@ -184,60 +185,44 @@ pub enum RowKind {
     Note,
 }
 
-/// A row of the sidebar. At rest it's a name. Its page number shows on hover.
 #[uniffi::remote(Record)]
 pub struct SidebarRow {
     pub kind: RowKind,
     pub tab: u32,
-    /// From the file, so it's only ever drawn as text.
     pub text: String,
     pub page: Option<u32>,
     pub depth: u8,
     pub current: bool,
-    /// The rail is filled down to here.
     pub rail_filled: bool,
-    /// A contents row of the tab that has a rail: the first and last draw its ends.
     pub rail_first: bool,
     pub rail_last: bool,
-    /// Something's wrong with this tab's file, in Rust's words. On a note, what it means.
     pub notice: Option<String>,
-    /// What tapping a note does, by Rust's own name for it.
     pub action: Option<String>,
-    /// A contents row with sections under it, which its chevron folds, and whether they show.
     pub expandable: bool,
     pub expanded: bool,
-    /// A tab side by side with others, which reads as the active one does.
     pub in_comparison: bool,
 }
 
-/// Everything the sidebar draws, but for the contents' rows, which are pulled with `contents_rows` as they come on screen.
 #[uniffi::remote(Record)]
 pub struct SidebarView {
-    /// Goes up when the tabs change, which is when to pull them with `sidebar_tabs`. A page crossed doesn't copy them all, with thousands of them, on the UI thread.
     pub tabs_version: u64,
     pub tab_count: u32,
-    /// Which tab is the active one, whose contents go under it, as many as `contents_count`.
     pub active_index: Option<u32>,
     pub contents_count: u32,
-    /// Goes up by one each time the contents' rows change. What follows says how the list at this version differs from the one before, and stays the same until the next change, so a host a version behind applies it once, a host already there applies nothing, and a host further behind reloads.
     pub contents_version: u64,
-    /// The last change closed `contents_removed` rows here and opened `contents_inserted`: a chapter closing as the reader leaves it, and the next one opening.
     pub contents_changed_from: u32,
     pub contents_removed: u32,
     pub contents_inserted: u32,
-    /// By how many rows that moved what the reader is looking at, so it can stay where it is on screen.
     pub contents_place_shift: i32,
-    /// The contents row of the place being read.
     pub contents_current: Option<u32>,
     pub toc_open: bool,
     pub edited: bool,
     pub undone_owner_steps: bool,
-    /// A quiet line over the active tab's contents, about generated contents, which stays put while they scroll. Drawn only while they're showing.
     pub contents_note: Option<SidebarRow>,
 }
 
 /// The scroll thumb, for every scrolling area of the window: `recto_session::SCROLL_THUMB`, where its widths and colours are decided and why.
-#[derive(Clone, Copy, Debug, PartialEq, uniffi::Record)]
+#[uniffi::remote(Record)]
 pub struct ScrollThumbLook {
     pub width: f64,
     pub hover_width: f64,
@@ -252,16 +237,19 @@ pub struct ScrollThumbLook {
     pub dark_hover_alpha: f64,
 }
 
+pub use recto_app::page_editor::SidebarLayout;
+
 /// Rust's height rule, in points.
-#[derive(Clone, Copy, Debug, PartialEq, uniffi::Record)]
+#[uniffi::remote(Record)]
 pub struct SidebarLayout {
     pub tab_row: f64,
     pub contents_row: f64,
     pub contents_height: f64,
     pub tabs_scroll: bool,
-    /// The note's height over the contents, or nothing.
     pub note_height: f64,
-    /// Find's whole block over the tabs, and its list's part of that, both 0 while it's closed. The tabs and contents divide what's left.
+    pub mode_bar_height: f64,
+    pub showing_pages: bool,
+    pub toc_shown: bool,
     pub find_block: f64,
     pub find_list: f64,
     pub find_row: f64,
@@ -280,82 +268,48 @@ pub enum ContentsMove {
     Move,
 }
 
-/// A comparison's pane, as its label says it.
 #[uniffi::remote(Record)]
 pub struct PaneView {
     pub tab: u32,
-    /// Its file's name, cleaned, so it's only ever drawn as text.
     pub title: String,
-    /// It's the pane being read: the page number and the contents are its.
     pub reading: bool,
-    /// Its tab's layout, by name, which its right-click ticks.
     pub layout: String,
-    /// What's wrong with its file, in Rust's words, shown in the pane: a pane that isn't read has no other place to say so.
     pub note: Option<String>,
 }
 
-/// What the page area shows.
 #[uniffi::remote(Record)]
 pub struct ReaderView {
-    /// Tabs side by side, left to right, a pane each. Empty with one tab showing, which is one pane with no label.
     pub panes: Vec<PaneView>,
-    /// Synced scroll's on, which the right-click menu ticks.
     pub compare_synced: bool,
-    /// No PDF is open, so it's the home state.
     pub home: bool,
-    /// Something the reader needs to be told, such as a page at a lower resolution, in words.
     pub note: Option<String>,
-    /// The sidebar's hidden, by its button or the View menu.
     pub sidebar_hidden: bool,
-    /// The tab showing's layout, by its name: `single`, `two-up` or `two-up-cover`. Empty with none showing.
     pub layout: String,
-    /// The tab showing has unsaved edits, which the red window button's dot shows.
     pub edited: bool,
     pub can_undo: bool,
     pub can_redo: bool,
-    /// Edit mode's on, which the panel's Rotate goes by. Published, so drawing the panel never waits on the session.
     pub edit_mode: bool,
-    /// Whether the panel's Rotate can turn the tab showing: there is one, more than the renderer can read it, and its edits can be read.
     pub can_rotate: bool,
-    /// The page number in the lower right, such as "32 of 96". Empty with nothing open. The sidebar has no footer saying it again (the owner's default of 2026-11-08).
     pub place: String,
-    /// The paper's name, which QA and the menu use.
     pub paper: String,
-    /// The paper's colour, `0xRRGGBB`.
     pub paper_rgb: u32,
-    /// Whether the star at the top right is hidden.
     pub agent_icon_hidden: bool,
-    /// A colour to multiply over each page in the compositor, for warm paper. No tile changes for it.
     pub page_tint: Option<u32>,
     pub sidebar_width: f64,
-    /// Which of the system's selection colours a highlight uses, going by the page and not the window.
     pub highlight_dark_colour: bool,
-    /// A highlight lightens the page under it, for a dark page, or multiplies it. See `recto_reader::paper::HighlightLook`.
     pub highlight_lighten: bool,
-    /// A line by the page about a copy, going by itself if it says so.
     pub selection_notice: Option<SelectionNotice>,
-    /// A save of the tab showing is under way.
     pub saving: bool,
-    /// What the Save icon beside the window's controls says, and the step a long save is at.
     pub save_tooltip: String,
-    /// The sheet over the window, in Rust's words, until it's answered.
     pub sheet: Option<SheetModel>,
-    /// What Save As's sheet says about this document, as for a signed one.
     pub save_as_note: Option<String>,
-    /// The tab showing, which an action from the window is about. 0 with none.
     pub shown_tab: u32,
-    /// Its file's name and folder, for Save As's sheet and the close prompt, so neither waits on the session.
     pub document_name: String,
     pub document_folder: String,
-    /// Whether the Save icon is beside the window's controls: with unsaved edits, or while saving.
     pub save_button: bool,
-    /// A print's pages are ready: call `take_print`, and hand the file to the system's printing.
     pub print_ready: bool,
-    /// A password being asked for, for the system's sheet with a secure field.
     pub password_prompt: Option<passwords::PasswordPrompt>,
-    /// Whether it does anything: not while saving, and not when Save over the file would break a person's signature, which Save As's unsigned copy is the way round.
     pub save_enabled: bool,
-    /// Back and Forward can go somewhere in the tab being read: Go > Back and Forward, ⌘[ and ⌘], and a swipe.
     pub can_go_back: bool,
     pub can_go_forward: bool,
     /// A web or email address a click asked to open, for the sheet that asks first.
@@ -420,7 +374,7 @@ pub struct RowReveal {
 }
 
 /// All the wording the host draws that doesn't come from a document.
-#[derive(Clone, Debug, uniffi::Record)]
+#[uniffi::remote(Record)]
 pub struct AppStrings {
     pub app_name: String,
     pub home_hint: String,
@@ -437,7 +391,7 @@ pub struct AppStrings {
 }
 
 /// Limits the host applies to native controls. The zoom limits are Rust's, and it says them once.
-#[derive(Clone, Copy, Debug, uniffi::Record)]
+#[uniffi::remote(Record)]
 pub struct ReaderLimits {
     pub min_zoom: f64,
     pub max_zoom: f64,
@@ -471,11 +425,9 @@ pub struct ViewportInput {
     pub by_reader: bool,
 }
 
-/// What the host does to its layers, in order.
 #[uniffi::remote(Enum)]
 pub enum ReaderOp {
     Clear,
-    /// The document's size, and how far the view may scroll past its top and its end: the rest of the margin at each end.
     Document {
         width: f64,
         height: f64,
@@ -489,11 +441,9 @@ pub enum ReaderOp {
         y: f64,
         seq: u64,
     },
-    /// Across, when zoomed in.
     ScrollAcross {
         x: f64,
     },
-    /// `width` and `height` are the page before it's turned, and `turns` quarter turns clockwise turn it, with its turned top left at `x` and `y`.
     ShowPage {
         page: u32,
         x: f64,
@@ -507,7 +457,6 @@ pub enum ReaderOp {
     HidePage {
         page: u32,
     },
-    /// `surface` is an `IOSurfaceRef` the host now owns one reference to, as a number, or zero if `rgb` is the colour.
     Attach {
         id: u64,
         page: u32,
@@ -524,17 +473,14 @@ pub enum ReaderOp {
     Detach {
         id: u64,
     },
-    /// All of what's selected on a page, in its own coordinates. Nothing clears it.
     Highlight {
         page: u32,
         rects: Vec<HighlightRect>,
     },
-    /// The snapshot tool's box on a page, in its own coordinates, or none to take it off.
     SnapshotBox {
         page: u32,
         rect: Option<HighlightRect>,
     },
-    /// The tab's unsaved highlights, the whole set by page, replacing what the host had, in `rgb`, lightening or multiplying.
     Marks {
         pages: Vec<MarkPage>,
         rgb: u32,
@@ -612,32 +558,11 @@ impl AppCore {
     }
 
     pub fn strings(&self) -> AppStrings {
-        AppStrings {
-            app_name: "RectoPDF".into(),
-            home_hint: "Drop a PDF here, or".into(),
-            open_button: "Open a PDF".into(),
-            open_panel_title: "Open a PDF".into(),
-            add_tooltip: "Open another PDF".into(),
-            agent_tooltip: "The agent isn't built yet".into(),
-            sidebar_button_tooltip: "Show or hide the sidebar (⌃⌘S)".into(),
-            notice_mark: "\u{26A0}\u{FE0E}".into(),
-            home_note: privacy::home_note(self.inner.updates.source().checks_by_itself()).unwrap_or_default().into(),
-        }
+        AppStrings::for_app(self.inner.updates.source().checks_by_itself())
     }
 
     pub fn limits(&self) -> ReaderLimits {
-        ReaderLimits {
-            min_zoom: MIN_ZOOM,
-            max_zoom: MAX_ZOOM,
-            window_width: 1440.0,
-            window_height: 900.0,
-            sidebar_width: record::SIDEBAR_WIDTH,
-            reveal_delay_seconds: 0.0,
-            restore_patience_seconds: RESTORE_PATIENCE.as_secs_f64(),
-            show_patience_seconds: SHOW_PATIENCE.as_secs_f64(),
-            autoscroll_every_seconds: recto_reader::selection::AUTOSCROLL_EVERY,
-            notice_seconds: 6.0,
-        }
+        ReaderLimits::current()
     }
 
     /// The sidebar as it stands, but for its tabs. A short lock and a small copy.
@@ -664,44 +589,13 @@ impl AppCore {
 
     /// The scroll thumb's look, the same for the sidebar's lists and the page area.
     pub fn scroll_thumb(&self) -> ScrollThumbLook {
-        let thumb = recto_session::SCROLL_THUMB;
-        ScrollThumbLook {
-            width: thumb.width,
-            hover_width: thumb.hover_width,
-            hit_width: thumb.hit_width,
-            inset: thumb.inset,
-            min_length: thumb.min_length,
-            light_rgb: thumb.light.0,
-            light_alpha: thumb.light.1,
-            light_hover_alpha: thumb.light_hover.1,
-            dark_rgb: thumb.dark.0,
-            dark_alpha: thumb.dark.1,
-            dark_hover_alpha: thumb.dark_hover.1,
-        }
+        ScrollThumbLook::current()
     }
 
     /// The sidebar's height rule, for this much room between its header and footer.
     pub fn sidebar_layout(&self, room: f64) -> SidebarLayout {
-        let published = lock(&self.inner.published);
-        let tabs = published.sidebar.tab_count;
-        let rows = if published.sidebar.toc_open { published.sidebar.contents_count } else { 0 };
-        let note = published.sidebar.toc_open && published.sidebar.contents_note.is_some();
-        drop(published);
-        // Find's block comes off the top first, and the rest divides as it always has.
-        let found = find::layout(&self.inner, room);
-        let heights = sidebar_heights_with_note((room - found.block).max(0.0), tabs, rows, note);
-        SidebarLayout {
-            tab_row: TAB_ROW_HEIGHT,
-            contents_row: CONTENTS_ROW_HEIGHT,
-            contents_height: heights.contents,
-            tabs_scroll: heights.tabs_scroll,
-            note_height: heights.note,
-            find_block: found.block,
-            find_list: found.list,
-            find_row: find::ROW_HEIGHT,
-            find_field: find::FIELD_HEIGHT,
-            find_status: found.status,
-        }
+        let sidebar = Arc::clone(&lock(&self.inner.published).sidebar);
+        recto_app::page_editor::sidebar_layout(room, find::layout(&self.inner, room), &sidebar, &self.inner.tools.page_editor().view())
     }
 
     /// Everything Find shows but its rows. Short locks, never the session's.
@@ -863,7 +757,8 @@ impl AppCore {
     /// The sidebar's panel as it stands.
     pub fn panel(&self) -> PanelModel {
         let reader = lock(&self.inner.published).reader.clone();
-        let mut panel = menus::panel(self.inner.window.panel_open(), reader.edit_mode, reader.can_rotate);
+        let can_delete = self.inner.tools.page_editor().view().caps.can_delete;
+        let mut panel = menus::panel(self.inner.window.panel_open(), reader.edit_mode, reader.can_rotate, can_delete);
         recto_app::snapshot_menu::add_to_panel(&mut panel, self.inner.tools.tool().is_on(), reader.edit_mode);
         panel
     }

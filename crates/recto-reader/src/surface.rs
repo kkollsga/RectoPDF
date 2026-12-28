@@ -582,7 +582,7 @@ DocPlace (pub(super) struct, derives Debug)
 DocRenderer: LookSource (trait impl)
 DocRenderer: LookSource::fn image_boxes(&mut self, page: u32, generation: u64) -> ImagesAsked
 DocRenderer: LookSource::fn is_stale(&self, generation: u64) -> bool
-DocRenderer: LookSource::fn page_size(&mut self, page: u32) -> Result<(f32, f32), RenderFailure>
+DocRenderer: LookSource::fn page_size(&mut self, page: u32, generation: u64) -> Result<(f32, f32), RenderFailure>
 DocRenderer: LookSource::fn render_tile(&mut self, request: &TileRequest, surface: &PixelSurface) -> Result<TileResult, RenderFailure>
 DocRenderer: LookSource::fn take_image_places_cleared(&mut self) -> bool
 DocRenderer: LookSource::fn worker_alive(&mut self) -> bool
@@ -657,17 +657,19 @@ Engine::pub fn window_opened(&self)
 Engine::pub fn workers(&self) -> WorkerFigures<'_>
 Engine::pub fn zoom(&self, zoom: Zoom) -> Option<f64>
 Engine::pub fn zoom_soon(&self, value: f64) -> bool
+Engine::pub(crate) fn unpark_thread(&self)
 EngineConfig (pub struct, derives Clone, Debug, Default)
 EngineConfig.pub keys: Option<Arc<Keyring>>
 EngineConfig.pub policy: Option<Policy>
 EngineConfig.pub service: Option<ServiceConfig>
+EngineConfig.pub thumbnails: Option<Arc<crate::thumbnails::Thumbnails>>
 Entry (pub(super) struct, derives Debug)
 Healed (pub(super) enum, derives Debug, PartialEq, Eq)
 HostQueue (pub(crate) struct, derives Debug)
 HostQueue: Drop (trait impl)
 HostQueue: Drop::fn drop(&mut self)
 HostQueue::pub(crate) fn has_ops(&self) -> bool
-ImagesAsked (pub(super) enum, derives Debug, Clone, PartialEq, Eq)
+ImagesAsked (pub(crate) enum, derives Debug, Clone, PartialEq, Eq)
 Issue (pub(super) struct, derives Clone, Debug)
 Job (pub struct, derives Debug)
 Job.pub asked: u64
@@ -701,7 +703,7 @@ Links::pub fn clicked_for_qa(&self, hit: crate::links::LinkHit) [qa feature only
 Links::pub fn own_file_page(&self, position: u32) -> Option<u32>
 Links::pub fn position_in_same_file(&self, from: u32, file_page: u32) -> Option<u32>
 Links::pub fn take_clicked(&self) -> Option<crate::links::LinkHit>
-Looks (pub(super) struct, derives Debug, Default)
+Looks (pub(crate) struct, derives Debug, Default)
 LowResNote (pub(super) struct, derives Debug)
 Need (private enum, derives Clone, Copy, Debug, PartialEq)
 NoLook (pub(super) enum, derives Debug, PartialEq, Eq)
@@ -853,6 +855,7 @@ Selection::pub fn dismiss_notice(&self)
 Selection::pub fn drag(&self, x: f64, y: f64) -> Vec<Op>
 Selection::pub fn has_any(&self) -> bool
 Selection::pub fn hidden_sets(&self) -> usize
+Selection::pub fn hidden_version(&self) -> u64
 Selection::pub fn hot(&self) -> Option<(u32, Option<recto_index::select::Range>)>
 Selection::pub fn image_finding(&self) -> bool
 Selection::pub fn image_found(&self, tab: u32, serial: u32, number: u32, rect: Rect) -> bool
@@ -936,6 +939,9 @@ Waking::pub(crate) fn last_wake(&self) -> Option<WakeReport>
 Waking::pub(crate) fn window_up(&mut self)
 Work (pub(crate) struct, derives Debug)
 Work.pub(crate) surfaces: SurfaceRetry
+Work::pub(crate) fn begin_thumbnail(&mut self, tab: u32, cancel: Option<CancelHandle>) -> u64
+Work::pub(crate) fn end_thumbnail(&mut self, generation: u64)
+Work::pub(crate) fn fresh_generation(&mut self) -> u64
 Work::pub(crate) fn hold_drawing(&mut self, on: bool)
 Work::pub(crate) fn note_started(&mut self, job: &Job, cancel: Option<CancelHandle>)
 Work::pub(crate) fn set_cancel(&mut self, cancel: CancelHandle)
@@ -955,10 +961,13 @@ fn (pub(crate)) pub(crate) fn drop_look(reader: &mut Reader, file: &Path, source
 fn (pub(crate)) pub(crate) fn drop_look_if_kept(reader: &mut Reader, tab: u32, generation: u64, file: &Path, source_page: u32)
 fn (pub(crate)) pub(crate) fn finding(reader: &Reader) -> bool
 fn (pub(crate)) pub(crate) fn found(reader: &mut Reader, tab: u32, serial: u32, number: u32, rect: Rect) -> bool
+fn (pub(crate)) pub(crate) fn has_urgent_work(reader: &Reader) -> bool
+fn (pub(crate)) pub(crate) fn is_window_open(reader: &Reader) -> bool
 fn (pub(crate)) pub(crate) fn let_go(reader: &mut Reader) -> bool
 fn (pub(crate)) pub(crate) fn looking(reader: &Reader) -> Option<(u32, PagePoint, u32)>
 fn (pub(crate)) pub(crate) fn not_found(reader: &mut Reader, tab: u32, serial: u32)
 fn (pub(crate)) pub(crate) fn on_dark_paper(reader: &mut Reader) -> Option<(Vec<(PathBuf, u32)>, u64)>
+fn (pub(crate)) pub(crate) fn onto_dark_paper(pixels: &mut [u8], drawn: recto_proto::TileRect, stride: u32, kind: TileKind, dark: DarkTile, colour_only: bool) -> TileKind
 fn (pub(crate)) pub(crate) fn pages_on_show(reader: &mut Reader) -> Option<(Vec<(std::path::PathBuf, u32)>, u64)>
 fn (pub(crate)) pub(crate) fn picked(reader: &Reader) -> Option<(u32, ImagePick)>
 fn (pub(crate)) pub(crate) fn publish(reader: &mut Reader, old: Option<FileStamp>) -> u32
@@ -970,6 +979,7 @@ fn (pub(crate)) pub(crate) fn set_band(reader: &mut Reader, band: Option<(u32, u
 fn (pub(crate)) pub(crate) fn stand_in_plan(reader: &mut Reader, file: &Path, source_page: u32) -> Option<JobPlan>
 fn (pub(crate)) pub(crate) fn system_takes_only_when_told() [qa feature only]
 fn (pub(crate)) pub(crate) fn tell(host: &mut HostQueue, docs: &Docs, marks: &TabMarks, paper: PaperKind)
+fn (pub(crate)) pub(crate) fn tile_look(doc: &mut impl LookSource, looks: &mut Looks, page: u32, generation: u64, whole: Option<(&PixelSurface, TileRect)>, tile: Option<(&PixelSurface, TileRect, f32)>, now: Instant) -> Result<Arc<PageLook>, Outcome>
 fn (pub(in crate::engine)) pub(in crate::engine) fn at_rest(shared: &Shared, renderers: &mut HashMap<PathBuf, OpenDoc>) -> bool
 fn (pub(in crate::engine)) pub(in crate::engine) fn next_heal<'a>(pages: &[(PathBuf, u32)], looks_of: impl Fn(&Path) -> Option<&'a Looks>, now: Instant) -> Option<Duration>
 fn (pub) pub fn look(paper: PaperKind) -> (u32, bool)

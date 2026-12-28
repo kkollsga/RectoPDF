@@ -488,6 +488,10 @@ final class Bridge: AppListener, @unchecked Sendable {
         perform("edit.select_all")
     }
 
+    @objc func paste(_ sender: Any?) {
+        perform("edit.paste")
+    }
+
     /// Undo and Redo of the tab's edits, once nothing with the focus has wanted them, as a text field typing a zoom level does.
     @objc func undo(_ sender: Any?) {
         perform("edit.undo")
@@ -497,18 +501,57 @@ final class Bridge: AppListener, @unchecked Sendable {
         perform("edit.redo")
     }
 
+    /// Pasteboard changeCount owned by our latest page copy, or -1 when another copy owns the clipboard (Astra M2 SF8).
+    private var pageClipboardChangeCount: Int = -1
+
+    func syncPageClipboardOwnership() {
+        if pageClipboardChangeCount >= 0 && pasteboard.changeCount != pageClipboardChangeCount {
+            pageClipboardChangeCount = -1
+            _ = core.act(action: .clearPageClipboard)
+        }
+    }
+
+    func menuItemEnabled(_ id: String) -> Bool {
+        if id == "edit.paste" { syncPageClipboardOwnership() }
+        return core.menuItemEnabled(id: id)
+    }
+
+    func menuItemTitle(_ id: String) -> String? {
+        switch id {
+        case "edit.undo": pageEditorView(core: core).labels.undoTitle
+        case "edit.redo": pageEditorView(core: core).labels.redoTitle
+        case "edit_mode.toggle": pageEditorView(core: core).labels.editModeTitle
+        default: nil
+        }
+    }
+
     /// Rust says what can be chosen, each time a menu opens or its key is pressed.
     func validateMenuItem(_ item: NSMenuItem) -> Bool {
         guard let id = item.representedObject as? String else { return item.action != nil }
-        return core.menuItemEnabled(id: id)
+        if let title = menuItemTitle(id) { item.title = title }
+        return menuItemEnabled(id)
     }
 
     /// The clipboard: the system's, or a quiet run's own, which nothing else can see.
     lazy var pasteboard: NSPasteboard = isQuiet ? NSPasteboard(name: NSPasteboard.Name("com.rectopdf.qa.\(ProcessInfo.processInfo.processIdentifier)")) : .general
 
-    /// A copy has come back from the thread that read it: one offer from Rust, a snapshot's or a selection's text, in the types and order Rust gave. What's made now goes on the clipboard a type at a time; what's promised is declared, and made only when a paste asks for it.
+    /// A copy has come back from the thread that read it: either a copied page package (Edit Mode M2) or
+    /// a snapshot/selection offer from Rust.
     func copyReady() {
+        if let pages = pageEditorTakeClipboardOffer(core: core) {
+            let tokenType = NSPasteboard.PasteboardType("com.rectopdf.page-token")
+            pasteboard.clearContents()
+            pasteboard.declareTypes([tokenType, .pdf], owner: nil)
+            pasteboard.setString(pages.token, forType: tokenType)
+            if !pages.pdfBytes.isEmpty {
+                pasteboard.setData(pages.pdfBytes, forType: .pdf)
+            }
+            pageClipboardChangeCount = pasteboard.changeCount
+            return
+        }
         guard let offer = core.takeClipboard(), !offer.types.isEmpty else { return }
+        pageClipboardChangeCount = -1
+        _ = core.act(action: .clearPageClipboard)
         clipboardOffer = offer.promised.isEmpty ? nil : offer.serial
         clipboardPromised = Set(offer.promised)
         pasteboard.declareTypes(offer.types.map { NSPasteboard.PasteboardType($0) }, owner: offer.promised.isEmpty ? nil : self)
@@ -538,6 +581,7 @@ final class Bridge: AppListener, @unchecked Sendable {
 
     /// What every menu item, panel button and zoom key comes to.
     func perform(_ id: String) {
+        if id == "edit.paste" { syncPageClipboardOwnership() }
         handle(core.act(action: .menu(id: id)).host)
     }
 

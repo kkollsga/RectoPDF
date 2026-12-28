@@ -88,12 +88,43 @@ pub(super) fn check_drive_value(verb: &str, value: &str) -> Result<(), AgentErro
         }
         "panel" => {
             value == "toggle"
+                || value == "edit_mode.enter"
                 || value == "edit_mode.done"
+                || value.starts_with("pages.")
                 || value.starts_with("paper.")
                 || value.starts_with("view.")
                 || value.starts_with("rotate.")
                 || value.starts_with("tools.")
         }
+        "sidebar_tab" => one_of(&["contents", "pages"]),
+        "thumb_click" => {
+            let mut parts = value.split(':');
+            parts.next().is_some_and(|p| p.parse::<u32>().is_ok()) && parts.all(|m| matches!(m, "shift" | "cmd"))
+        }
+        "thumb_drag" => row(),
+        "thumb_drop_pdf" => value
+            .split_once(':')
+            .is_some_and(|(gap, path)| gap.parse::<u32>().is_ok() && !path.is_empty() && Path::new(path).is_absolute()),
+        "thumb_key" => {
+            let mut parts = value.split(':');
+            parts.next().is_some_and(|k| matches!(k, "up" | "down" | "delete" | "escape")) && parts.all(|m| m == "shift")
+        }
+        "thumb_context" => value.split_once(':').is_some_and(|(page, id)| {
+            page.parse::<u32>().is_ok()
+                && matches!(
+                    id,
+                    "thumb.copy"
+                        | "thumb.paste"
+                        | "thumb.duplicate"
+                        | "thumb.blank"
+                        | "thumb.rotate_left"
+                        | "thumb.rotate_right"
+                        | "thumb.move_up"
+                        | "thumb.move_down"
+                        | "thumb.delete"
+                        | "edit_mode.enter"
+                )
+        }),
         "button" => one_of(&["sidebar", "zoom", "zoom_reset", "save", "page"]),
         "sheet_answer" => one_of(&["first", "second", "third", "cancel"]),
         "key_action" => one_of(&["undo", "redo"]),
