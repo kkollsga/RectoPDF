@@ -36,6 +36,11 @@ enum Theme {
     static let pill = ThemeColor(0xF6F7F8, 0x24262A)
     static let buttonFill = ThemeColor(0x176A94, 0x2B7EA9)
     static let bookLeft = ThemeColor(0xD3D5D8, 0x3C3F45)
+    static let panelCard = ThemeColor(0xFFFFFF, 0x24262A)
+    static let panelBorder = ThemeColor(0xD9DBDE, 0x3C3F45)
+    static let segmentTrack = ThemeColor(0xE6E7E9, 0x1B1D21)
+    static let segmentSelected = ThemeColor(0xFFFFFF, 0x3C3F45)
+    static let destructive = ThemeColor(0xD93025, 0xFF5A52)
 
     static func isDark(_ view: NSView) -> Bool {
         view.effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua

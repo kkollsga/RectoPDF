@@ -78,9 +78,9 @@ impl<'a> Person<'a> {
         submit_when_run(self.app, command, when_run);
     }
 
-    /// Saving's own: the person's Save of `tab`, on a thread of its own with the window's progress ([`super::saving::start_save`]).
+    /// Saving's own: the person's Save of `tab`, committing any active text draft first ([`super::saving::start_save`]).
     pub fn save(self, tab: recto_session::TabId) {
-        super::saving::start_save(self.app, tab, None, false);
+        super::saving::start_save(self.app, tab, None, false, None);
     }
 
     /// The snapshot tool's own: a notice's Copy anyway, for the person's snapshot it refused ([`super::snapshot_tool::anyway`]).
@@ -376,10 +376,24 @@ pub fn run(inner: &Arc<Inner>, reads: &mut FileReads, run: PersonCommand, events
         command: &command,
         fetched: RefCell::new(fetched),
     };
-    let result = inner
-        .host
-        .session
-        .run_for_person_reading_later(&command, events, &later, &super::find::effects_now(inner));
+    // A finishing close queued after Save must never discard a newer dirty in-place text draft opened
+    // while Save was writing (Astra M4 Round 6 #1).
+    let result = if origin == Origin::Finishing
+        && matches!(&command, Command::Move(recto_agent::commands::Move::Close(_)))
+        && let Some(draft_tab) = inner.tools.text_editor().dirty_draft_tab()
+        && recto_control::host::Host::acted_tab(&inner.host.session, &command) == Some(draft_tab)
+    {
+        Err(AgentError::new(
+            recto_agent::Code::UNSAVED_CHANGES,
+            "A new text edit is active in this tab since it was saved, so it wasn't closed.",
+            recto_agent::exit::FAILED,
+        ))
+    } else {
+        inner
+            .host
+            .session
+            .run_for_person_reading_later(&command, events, &later, &super::find::effects_now(inner))
+    };
     answered(&AnswerParts::of(inner), &command, origin, &result);
     result
 }

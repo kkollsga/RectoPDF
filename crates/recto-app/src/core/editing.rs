@@ -6,9 +6,36 @@ use super::*;
 use recto_agent::Actor;
 use recto_agent::commands::Edit;
 use recto_agent::commands::edit_mode::EditMode;
-use recto_agent::commands::edit_pages::PageBlank;
+use recto_agent::commands::edit_pages::{EditTool as AgentEditTool, PageBlank};
 use recto_agent::commands::editing::{ClearHistory, PageRotate, Redo, Undo};
 use recto_agent::commands::words::OnOff;
+
+/// Builds a pane's right-click context menu from the latest published state (moved out of `recto-ffi`).
+#[must_use]
+pub fn pane_context_menu(published: &std::sync::Mutex<Published>, pane: u32) -> Vec<crate::menus::MenuEntry> {
+    let r = lock(published).reader.clone();
+    let layout = r.panes.get(pane as usize).map_or(r.layout.as_str(), |v| v.layout.as_str());
+    crate::menus::context_menu(
+        recto_session::record::Spread::from_name(layout),
+        (!r.panes.is_empty()).then_some(r.compare_synced),
+    )
+}
+
+/// Builds the sidebar's compact tool card model from the latest published state (moved out of `recto-ffi`).
+#[must_use]
+pub fn panel_model(window: &Window, published: &std::sync::Mutex<Published>, tools: &Tools) -> crate::menus::PanelModel {
+    let r = lock(published).reader.clone();
+    let pe = tools.page_editor().view();
+    crate::menus::window_panel(
+        window.panel_open(),
+        r.edit_mode,
+        tools.text_editor().edit_tool(),
+        r.can_rotate,
+        pe.caps.can_delete,
+        pe.selected_count > 1,
+        tools.tool().is_on(),
+    )
+}
 
 /// The panel's Rotate, a quarter turn each way: every page, or in edit mode the selected/current page(s).
 fn rotate(tab: recto_agent::TabRef, turns: i32, pages: String) -> Command {
@@ -138,6 +165,24 @@ fn delete_survivor_index(pages_spec: &str, data: &serde_json::Value) -> u32 {
     }
 }
 
+fn answered_text_edit(parts: &super::answer_parts::AnswerParts<'_>, ran: &person::Ran<'_>) {
+    let err = ran.result.as_ref().err().map(|e| e.message.as_str());
+    match ran.command {
+        Command::Edit(Edit::TextEditReplace(asked)) => {
+            if let recto_agent::TabRef::Id(tab) = asked.tab {
+                let style = recto_agent::commands::text_edit::parse_style_override(asked.font.as_deref(), asked.size.as_deref(), asked.color.as_deref()).ok();
+                parts.text_edit_answered(tab, asked.page, &asked.block, Some(&asked.text), style.as_ref(), err);
+            }
+        }
+        Command::Edit(Edit::TextEditDelete(asked)) => {
+            if let recto_agent::TabRef::Id(tab) = asked.tab {
+                parts.text_edit_answered(tab, asked.page, &asked.block, None, None, err);
+            }
+        }
+        _ => {}
+    }
+}
+
 /// **What the window says of a person's page edits:** captures `PageCopy` clipboard offers for the system
 /// pasteboard, selects newly inserted/pasted/duplicated pages in the sidebar, clears notices on success, and
 /// explains refusals in the session's words.
@@ -218,6 +263,7 @@ pub fn answered(parts: &super::answer_parts::AnswerParts<'_>, ran: &person::Ran<
             }
             (Err(_), None) => {}
         },
+        Command::Edit(Edit::TextEditReplace(_) | Edit::TextEditDelete(_)) => answered_text_edit(parts, ran),
         Command::Edit(Edit::PageDelete(asked)) => match (ran.result, ran.refused()) {
             (Ok(data), _) => {
                 parts.take_notice();
@@ -314,6 +360,7 @@ pub fn row<'a>(parts: &super::row_parts::RowParts<'a>, asked: &super::menu_rows:
             when_run: Some(toggle_edit_mode_now),
             host: HostAction::None,
         },
+        menus::Action::EditTool(tool) => Row::command(AgentEditTool { tool: *tool }),
         menus::Action::Paste => {
             let parts = *parts;
             Row::window("the person's page clipboard", Agents::ItsOwn("page paste"), move || {

@@ -13,10 +13,11 @@ use crate::page_clipboard::PinnedTarget;
 use crate::table::{Access, Arg, BASE, GROUP_EDIT, Kind, PAGE, Spec, TAB};
 use crate::{AgentError, Level, Runs, SessionAccess, TabRef, edit_state_json, edits_changed, exit, one_based, select};
 use recto_core::text_edit::{
-    BlockKind, EditableBlock, MAX_EDIT_TEXT_BYTES, ReflowLayout, TextEditError, inspect_open_file_page_blocks, preview_open_file_block_edit,
+    BlockKind, EditableBlock, InspectedPageBlocksWithFonts, MAX_EDIT_TEXT_BYTES, MAX_RESOURCE_NAME_BYTES, ReflowLayout, TextColor, TextEditError,
+    TextStyleOverride, inspect_open_file_page_blocks_with_fonts, preview_open_file_block_edit_styled,
 };
 use recto_platform::FileStamp;
-use recto_session::edit::text::staged_for_position;
+use recto_session::edit::text::staged_for_position_styled;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -70,6 +71,72 @@ fn validate_replacement_text(text: &str) -> Result<(), AgentError> {
     Ok(())
 }
 
+/// Parses optional CLI/socket `--font`, `--size`, and `--color` style arguments into a validated [`TextStyleOverride`].
+pub fn parse_style_override(font: Option<&str>, size: Option<&str>, color: Option<&str>) -> Result<TextStyleOverride, AgentError> {
+    let parsed_font = match font {
+        None => None,
+        Some(f) => {
+            let trimmed = f.trim();
+            if trimmed.is_empty() || trimmed.len() > MAX_RESOURCE_NAME_BYTES || trimmed.bytes().any(|b| b < 0x20 || b == 0x7F) {
+                return Err(AgentError::new(
+                    Code::USAGE,
+                    "That isn't a valid font identifier. Use a font ID from `recto text-edit blocks` or `std14:<Name>` / `bundled:Tuffy`.",
+                    exit::USAGE,
+                ));
+            }
+            Some(trimmed.to_owned())
+        }
+    };
+    let parsed_size = match size {
+        None => None,
+        Some(s) => {
+            let v: f32 = s.trim().parse().map_err(|_| {
+                AgentError::new(
+                    Code::USAGE,
+                    "That isn't a valid font size. Write a number in points between 4 and 144 (for example `--size 14`).",
+                    exit::USAGE,
+                )
+            })?;
+            let tenths = TextStyleOverride::quantize_font_size(v)
+                .ok_or_else(|| AgentError::new(Code::USAGE, "Font size must be between 4 and 144 points.", exit::USAGE))?;
+            Some(tenths)
+        }
+    };
+    let parsed_color = match color {
+        None => None,
+        Some(c) => {
+            let hex = c.trim().strip_prefix('#').unwrap_or(c.trim());
+            if hex.len() != 6 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Err(AgentError::new(
+                    Code::USAGE,
+                    "That isn't a valid colour. Write a 6-digit hex RGB value such as `#DC2626`.",
+                    exit::USAGE,
+                ));
+            }
+            let rgb = u32::from_str_radix(hex, 16).map_err(|_| AgentError::new(Code::USAGE, "That isn't a valid hex RGB colour.", exit::USAGE))?;
+            Some(rgb)
+        }
+    };
+    Ok(TextStyleOverride {
+        font: parsed_font,
+        font_size_tenths: parsed_size,
+        color_rgb: parsed_color,
+    })
+}
+
+fn color_hex(color: TextColor) -> String {
+    let byte = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
+    let (r, g, b) = match color {
+        TextColor::Gray(v) => {
+            let u = byte(v);
+            (u, u, u)
+        }
+        TextColor::Rgb([r, g, b]) => (byte(r), byte(g), byte(b)),
+        TextColor::Cmyk([c, m, y, k]) => (byte((1.0 - c) * (1.0 - k)), byte((1.0 - m) * (1.0 - k)), byte((1.0 - y) * (1.0 - k))),
+    };
+    format!("#{r:02X}{g:02X}{b:02X}")
+}
+
 /// Snapshot of the single page source needed to inspect blocks outside the session lock.
 struct PageSourceSnapshot {
     pinned: PinnedTarget,
@@ -79,7 +146,109 @@ struct PageSourceSnapshot {
     source_page: u32,
     use_own_pw: bool,
     persons_keys: Option<crate::keys::PersonsKeys>,
-    staged: HashMap<String, String>,
+    staged: HashMap<String, (String, TextStyleOverride)>,
+}
+
+/// Exact in-process page identity pin for live UI drafts (never serialized on wire/CLI).
+/// Combines the materialized [`recto_session::edit::instances::PageInstanceId`] (when active) with the exact
+/// `(source, source_page)` slot origin so both non-materialized page moves/deletes AND materialized duplicate
+/// copies are distinguished without ambiguity (Astra M4 Round 3 B3).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ExpectedPageTarget {
+    pub instance: Option<recto_session::edit::instances::PageInstanceId>,
+    pub origin: (u16, u32),
+}
+
+impl ExpectedPageTarget {
+    /// Captures the live page identity at `position` (0-based) on `tab`.
+    pub fn capture<L: recto_session::DocLoader>(s: &recto_session::Session<L>, id: recto_session::TabId, position: u32) -> Option<Self> {
+        if position >= s.pages().count(id) {
+            return None;
+        }
+        match s.lists().get(id) {
+            None => Some(Self {
+                instance: None,
+                origin: (0, position),
+            }),
+            Some(edits) => {
+                let slot = edits.slots().get(position as usize)?;
+                let instance = recto_session::edit::instances::slot_ids(edits).and_then(|ids| ids.get(position as usize).copied());
+                Some(Self {
+                    instance,
+                    origin: (slot.source, slot.page),
+                })
+            }
+        }
+    }
+
+    /// Finds the current slot position of this pinned page on `tab` (and upgrades `instance` if unambiguously materialized).
+    pub fn locate<L: recto_session::DocLoader>(self, s: &recto_session::Session<L>, id: recto_session::TabId) -> Option<(u32, Self)> {
+        let _ = s.tabs().tab(id)?;
+        match s.lists().get(id) {
+            None => {
+                if self.instance.is_some() || self.origin.0 != 0 {
+                    return None;
+                }
+                let pos = self.origin.1;
+                (pos < s.pages().count(id)).then_some((pos, self))
+            }
+            Some(edits) => {
+                if let Some(inst) = self.instance {
+                    let pos = recto_session::edit::instances::position_of(edits, inst)?;
+                    let slot = edits.slots().get(pos as usize)?;
+                    // Materialized `PageInstanceId` is globally unique and preserved across Save's slot origin
+                    // renumbering (`edit.rs:857`), so update `origin` to the live slot rather than rejecting it (R6 #2).
+                    Some((
+                        pos,
+                        Self {
+                            instance: Some(inst),
+                            origin: (slot.source, slot.page),
+                        },
+                    ))
+                } else {
+                    let mut matches = edits
+                        .slots()
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, sl)| (sl.source, sl.page) == self.origin)
+                        .map(|(i, _)| i as u32);
+                    let pos = matches.next()?;
+                    if matches.next().is_some() {
+                        // Ambiguous: multiple slots now share this origin while draft had no materialized instance.
+                        return None;
+                    }
+                    let upgraded_inst = recto_session::edit::instances::slot_ids(edits).and_then(|ids| ids.get(pos as usize).copied());
+                    Some((
+                        pos,
+                        Self {
+                            instance: upgraded_inst,
+                            origin: self.origin,
+                        },
+                    ))
+                }
+            }
+        }
+    }
+
+    /// Verifies that `position` (0-based) on `tab` still refers to this exact page.
+    pub fn matches_at<L: recto_session::DocLoader>(self, s: &recto_session::Session<L>, id: recto_session::TabId, position: u32) -> bool {
+        let Some(live) = Self::capture(s, id, position) else {
+            return false;
+        };
+        match (self.instance, live.instance) {
+            // Materialized `PageInstanceId` uniquely identifies the exact page even across Save origin renumbering.
+            (Some(want), Some(got)) => want == got,
+            (Some(_), None) => false,
+            (None, None) => live.origin == self.origin,
+            (None, Some(_)) => {
+                // Only safe when this origin is still unique across the entire document.
+                live.origin == self.origin
+                    && s.lists()
+                        .get(id)
+                        .is_some_and(|edits| edits.slots().iter().filter(|sl| (sl.source, sl.page) == self.origin).count() == 1)
+            }
+        }
+    }
 }
 
 fn snapshot_page_source<A: SessionAccess>(
@@ -87,6 +256,7 @@ fn snapshot_page_source<A: SessionAccess>(
     tab: &TabRef,
     one_based_page: u32,
     check_owner_edits: bool,
+    expected_target: Option<ExpectedPageTarget>,
 ) -> Result<PageSourceSnapshot, AgentError> {
     let position = one_based(one_based_page)?;
     let persons_keys = cx.access.persons_keys(cx.actor);
@@ -128,6 +298,15 @@ fn snapshot_page_source<A: SessionAccess>(
         if position >= page_count {
             return Err(AgentError::new(Code::PAGE_OUT_OF_RANGE, "That page isn't in this document.", exit::FAILED));
         }
+        if let Some(want) = expected_target
+            && !want.matches_at(s, id, position)
+        {
+            return Err(AgentError::new(
+                Code::CHANGED,
+                "That page moved or was deleted while you were editing it.",
+                exit::FAILED,
+            ));
+        }
         let own_path = s
             .tabs()
             .path_of(id)
@@ -142,7 +321,10 @@ fn snapshot_page_source<A: SessionAccess>(
                     .get(position as usize)
                     .copied()
                     .ok_or_else(|| AgentError::new(Code::PAGE_OUT_OF_RANGE, "That page isn't in this document.", exit::FAILED))?;
-                let staged: HashMap<String, String> = staged_for_position(edits, position).into_iter().collect();
+                let staged: HashMap<String, (String, TextStyleOverride)> = staged_for_position_styled(edits, position)
+                    .into_iter()
+                    .map(|(id, text, style)| (id, (text, style)))
+                    .collect();
                 if slot.source == 0 {
                     (Some(own_path), own_stamp, slot.page, staged, true)
                 } else {
@@ -205,22 +387,23 @@ fn open_verified_source(snap: &PageSourceSnapshot) -> Result<Option<VerifiedOpen
     Ok(Some((file, password)))
 }
 
-/// Inspects page blocks outside any session lock through a single verified file descriptor (SF1).
-fn inspect_snapshot(snap: &PageSourceSnapshot) -> Result<Vec<EditableBlock>, AgentError> {
+/// Inspects page blocks and verified page fonts outside any session lock through a single verified file descriptor (SF1).
+fn inspect_snapshot(snap: &PageSourceSnapshot) -> Result<InspectedPageBlocksWithFonts, AgentError> {
     let Some((file, password)) = open_verified_source(snap)? else {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), Vec::new(), Vec::new()));
     };
     let pw = password.as_deref().map(recto_core::Password::bytes);
-    inspect_open_file_page_blocks(file, pw, snap.source_page as usize).map_err(from_text_edit_error)
+    inspect_open_file_page_blocks_with_fonts(file, pw, snap.source_page as usize).map_err(from_text_edit_error)
 }
 
-/// Previews reflowing `text` (or `char_range`) on `block_id` outside any session lock through a single verified
+/// Previews reflowing `text` (or `char_range`) with `style` on `block_id` outside any session lock through a single verified
 /// file descriptor (SF1), validating full page-level pairwise and obstacle overlap against all staged edits (B9 + SF7).
 fn preview_snapshot(
     snap: &PageSourceSnapshot,
     block_id: &str,
     text: &str,
     char_range: Option<(usize, usize)>,
+    style: &TextStyleOverride,
 ) -> Result<(EditableBlock, ReflowLayout, String), AgentError> {
     let Some((file, password)) = open_verified_source(snap)? else {
         return Err(AgentError::new(
@@ -230,8 +413,8 @@ fn preview_snapshot(
         ));
     };
     let pw = password.as_deref().map(recto_core::Password::bytes);
-    let staged_all: Vec<(String, String)> = snap.staged.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
-    preview_open_file_block_edit(file, pw, snap.source_page as usize, block_id, &staged_all, text, char_range).map_err(from_text_edit_error)
+    let staged_all: Vec<(String, String, TextStyleOverride)> = snap.staged.iter().map(|(k, (v, st))| (k.clone(), v.clone(), st.clone())).collect();
+    preview_open_file_block_edit_styled(file, pw, snap.source_page as usize, block_id, &staged_all, text, char_range, style).map_err(from_text_edit_error)
 }
 
 /// Materializes a private single-page preview PDF containing staged in-place text edits for `position` so
@@ -444,6 +627,7 @@ fn kind_name(kind: BlockKind) -> &'static str {
 }
 
 /// Shared execution path for both `text-edit replace` and `text-edit delete` (Rule 4: one implementation).
+#[allow(clippy::too_many_arguments)]
 fn commit_text_edit<A: SessionAccess>(
     cx: &mut Cx<'_, A>,
     tab: &TabRef,
@@ -451,15 +635,20 @@ fn commit_text_edit<A: SessionAccess>(
     block_id: &str,
     text: &str,
     chars: Option<&str>,
+    font: Option<&str>,
+    size: Option<&str>,
+    color: Option<&str>,
+    expected_target: Option<ExpectedPageTarget>,
 ) -> Result<Value, AgentError> {
     validate_block_id(block_id)?;
     validate_replacement_text(text)?;
     let char_range = chars.map(parse_chars_range).transpose()?;
+    let style = parse_style_override(font, size, color)?;
 
-    // Lock #1: resolve & pin target tab + page source + staged text.
-    let snap = snapshot_page_source(cx, tab, one_based_page, true)?;
-    // Outside lock: inspect verified block with real PDF font widths, apply char range, and check reflow fits.
-    let (block, layout, final_text) = preview_snapshot(&snap, block_id, text, char_range)?;
+    // Lock #1: resolve & pin target tab + page source + staged text (verifying exact ExpectedPageTarget when supplied).
+    let snap = snapshot_page_source(cx, tab, one_based_page, true, expected_target)?;
+    // Outside lock: inspect verified block with real PDF font widths, apply char range + style, and check reflow fits.
+    let (block, layout, final_text) = preview_snapshot(&snap, block_id, text, char_range, &style)?;
     validate_replacement_text(&final_text)?;
     if layout.overflow {
         return Err(AgentError::new(
@@ -472,8 +661,9 @@ fn commit_text_edit<A: SessionAccess>(
         ));
     }
     let original_hash = block.original_hash;
-    // SF7: Replacing a block with its original PDF text clears any staged override (or is a clean no-op).
-    let staged_value = (final_text != block.text).then_some(final_text);
+    // SF7: Replacing a block with its original PDF text AND no style override clears any staged override.
+    let staged_value = (final_text != block.text || !style.is_empty()).then_some(final_text);
+    let staged_style = if staged_value.is_some() { style } else { TextStyleOverride::default() };
     let line_count = layout.lines.len();
     let uses_fallback_font = layout.uses_fallback_font;
 
@@ -497,7 +687,7 @@ fn commit_text_edit<A: SessionAccess>(
         cx.actor.note_who_edits(s);
         let mut did_change = false;
         s.edit_pages_as(snap.pinned.tab, cx.actor.author(), |edits| {
-            did_change = edits.replace_text_block(snap.position, block_id.to_string(), original_hash, staged_value)?;
+            did_change = edits.replace_text_block(snap.position, block_id.to_string(), original_hash, staged_value, staged_style)?;
             Ok(())
         })?;
         let mut state = edit_state_json(s, cx.actor, snap.pinned.tab);
@@ -554,14 +744,15 @@ impl Cmd for TextEditBlocks {
         json!({ "tab": super::log_tab(&self.tab), "page": self.page })
     }
     fn run<A: SessionAccess>(&self, cx: &mut Cx<'_, A>) -> Result<Value, AgentError> {
-        let snap = snapshot_page_source(cx, &self.tab, self.page, false)?;
-        let blocks = inspect_snapshot(&snap)?;
+        let snap = snapshot_page_source(cx, &self.tab, self.page, false, None)?;
+        let (blocks, available_fonts, addable_fonts) = inspect_snapshot(&snap)?;
         revalidate_read(cx, &snap.pinned)?;
         let rows: Vec<Value> = blocks
             .iter()
             .map(|b| {
                 let staged = snap.staged.get(&b.id);
-                let current_text = staged.map(String::as_str).unwrap_or(b.text.as_str());
+                let current_text = staged.map(|(t, _)| t.as_str()).unwrap_or(b.text.as_str());
+                let font_id = String::from_utf8_lossy(&b.style.font_name).into_owned();
                 json!({
                     "id": b.id,
                     "kind": kind_name(b.kind),
@@ -571,19 +762,33 @@ impl Cmd for TextEditBlocks {
                     "bbox": [b.bbox.x0, b.bbox.y0, b.bbox.x1, b.bbox.y1],
                     "max_bbox": [b.max_bbox.x0, b.max_bbox.y0, b.max_bbox.x1, b.max_bbox.y1],
                     "font_size": b.style.font_size,
+                    "color": color_hex(b.style.color),
                     "line_count": b.original_lines,
                     "staged": staged.is_some(),
                     "untrusted": {
                         "original_text": b.text,
                         "current_text": current_text,
+                        "font": font_id,
                     },
                 })
             })
+            .collect();
+        let avail_json: Vec<Value> = available_fonts
+            .iter()
+            .map(|f| json!({ "id": f.id, "label": f.label, "in_pdf": f.in_pdf }))
+            .collect();
+        let add_json: Vec<Value> = addable_fonts
+            .iter()
+            .map(|f| json!({ "id": f.id, "label": f.label, "in_pdf": f.in_pdf }))
             .collect();
         Ok(json!({
             "tab": format!("#{}", snap.pinned.tab.0),
             "page": self.page,
             "count": rows.len(),
+            "addable_fonts": add_json,
+            "untrusted": {
+                "available_fonts": avail_json,
+            },
             "blocks": rows,
         }))
     }
@@ -612,7 +817,7 @@ pub(crate) const ROWS_TEXT_EDIT_BLOCKS: &[Spec] = &[Spec {
         TAB,
     ],
     bare_page: true,
-    data: "`{ tab, page, count, blocks: [{ id, kind, editable, refusal, bbox, max_bbox, font_size, line_count, staged, untrusted: { original_text, current_text } }] }`.",
+    data: "`{ tab, page, count, addable_fonts, untrusted: { available_fonts }, blocks: [{ id, kind, editable, refusal, bbox, max_bbox, font_size, color, line_count, staged, untrusted: { original_text, current_text, font } }] }`.",
     examples: &["recto text-edit blocks 1", "recto text-edit blocks --page 2 --tab #1"],
     ..BASE
 }];
@@ -632,6 +837,12 @@ pub struct TextEditPreview {
     pub text: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub chars: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub font: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color: Option<String>,
 }
 
 impl Cmd for TextEditPreview {
@@ -662,8 +873,9 @@ impl Cmd for TextEditPreview {
         validate_block_id(&self.block)?;
         validate_replacement_text(&self.text)?;
         let char_range = self.chars.as_deref().map(parse_chars_range).transpose()?;
-        let snap = snapshot_page_source(cx, &self.tab, self.page, false)?;
-        let (_block, layout, final_text) = preview_snapshot(&snap, &self.block, &self.text, char_range)?;
+        let style = parse_style_override(self.font.as_deref(), self.size.as_deref(), self.color.as_deref())?;
+        let snap = snapshot_page_source(cx, &self.tab, self.page, false, None)?;
+        let (_block, layout, final_text) = preview_snapshot(&snap, &self.block, &self.text, char_range, &style)?;
         validate_replacement_text(&final_text)?;
         revalidate_read(cx, &snap.pinned)?;
         let lines: Vec<&str> = layout.lines.iter().map(|l| l.text.as_str()).collect();
@@ -722,6 +934,27 @@ pub(crate) const ROWS_TEXT_EDIT_PREVIEW: &[Spec] = &[Spec {
             required: false,
             help: "Optional `START-END` character range within the block's current text.",
         },
+        Arg {
+            key: "font",
+            flag: Some("--font"),
+            kind: Kind::Text,
+            required: false,
+            help: "Optional font ID already in this PDF (or explicit `std14:<Name>` / `bundled:Tuffy`).",
+        },
+        Arg {
+            key: "size",
+            flag: Some("--size"),
+            kind: Kind::Text,
+            required: false,
+            help: "Optional font size in PDF points (`4`–`144`).",
+        },
+        Arg {
+            key: "color",
+            flag: Some("--color"),
+            kind: Kind::Text,
+            required: false,
+            help: "Optional 6-digit hex RGB colour (e.g. `#DC2626`).",
+        },
         TAB,
     ],
     data: "`{ tab, page, block_id, fits, overflow_chars, overflow_lines, line_count, uses_fallback_font, untrusted: { lines } }`.",
@@ -730,11 +963,11 @@ pub(crate) const ROWS_TEXT_EDIT_PREVIEW: &[Spec] = &[Spec {
 }];
 
 // ---------------------------------------------------------------------------
-// `text-edit replace <BLOCK_ID> --page <PAGE> --text <TEXT> [--chars S-E]`
+// `text-edit replace <BLOCK_ID> --page <PAGE> --text <TEXT> [--chars S-E] [--font F] [--size PT] [--color #RRGGBB]`
 // ---------------------------------------------------------------------------
 
 /// Stages an undoable in-place text replacement on a verified block.
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct TextEditReplace {
     #[serde(default)]
@@ -744,6 +977,33 @@ pub struct TextEditReplace {
     pub text: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub chars: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub font: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color: Option<String>,
+    /// Internal in-process page identity guard for live UI drafts (never on wire/CLI; prevents committing to a moved/deleted page — Astra M4 R3 B3).
+    #[serde(skip)]
+    pub expected_instance: Option<ExpectedPageTarget>,
+}
+
+impl std::fmt::Debug for TextEditReplace {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut s = f.debug_struct("TextEditReplace");
+        s.field("tab", &self.tab)
+            .field("block", &self.block)
+            .field("page", &self.page)
+            .field("text", &self.text)
+            .field("chars", &self.chars)
+            .field("font", &self.font)
+            .field("size", &self.size)
+            .field("color", &self.color);
+        if self.expected_instance.is_some() {
+            s.field("expected_instance", &self.expected_instance);
+        }
+        s.finish()
+    }
 }
 
 impl Cmd for TextEditReplace {
@@ -770,7 +1030,18 @@ impl Cmd for TextEditReplace {
         json!({ "tab": super::log_tab(&self.tab), "page": self.page, "block": log_block_id(&self.block) })
     }
     fn run<A: SessionAccess>(&self, cx: &mut Cx<'_, A>) -> Result<Value, AgentError> {
-        commit_text_edit(cx, &self.tab, self.page, &self.block, &self.text, self.chars.as_deref())
+        commit_text_edit(
+            cx,
+            &self.tab,
+            self.page,
+            &self.block,
+            &self.text,
+            self.chars.as_deref(),
+            self.font.as_deref(),
+            self.size.as_deref(),
+            self.color.as_deref(),
+            self.expected_instance,
+        )
     }
     fn human(data: &Value) -> String {
         let page = data["page"].as_u64().unwrap_or(0);
@@ -813,6 +1084,27 @@ pub(crate) const ROWS_TEXT_EDIT_REPLACE: &[Spec] = &[Spec {
             required: false,
             help: "Optional `START-END` character range within the block's current text.",
         },
+        Arg {
+            key: "font",
+            flag: Some("--font"),
+            kind: Kind::Text,
+            required: false,
+            help: "Optional font ID already in this PDF (or explicit `std14:<Name>` / `bundled:Tuffy`).",
+        },
+        Arg {
+            key: "size",
+            flag: Some("--size"),
+            kind: Kind::Text,
+            required: false,
+            help: "Optional font size in PDF points (`4`–`144`).",
+        },
+        Arg {
+            key: "color",
+            flag: Some("--color"),
+            kind: Kind::Text,
+            required: false,
+            help: "Optional 6-digit hex RGB colour (e.g. `#DC2626`).",
+        },
         TAB,
     ],
     data: "`{ ...edit_state, page, block_id, changed, line_count, uses_fallback_font }`.",
@@ -826,13 +1118,27 @@ pub(crate) const ROWS_TEXT_EDIT_REPLACE: &[Spec] = &[Spec {
 // ---------------------------------------------------------------------------
 
 /// Stages an undoable deletion of a verified text block (`new_text = ""`).
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct TextEditDelete {
     #[serde(default)]
     pub tab: TabRef,
     pub block: String,
     pub page: u32,
+    /// Internal in-process page identity guard for live UI drafts (never on wire/CLI — Astra M4 R3 B3).
+    #[serde(skip)]
+    pub expected_instance: Option<ExpectedPageTarget>,
+}
+
+impl std::fmt::Debug for TextEditDelete {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut s = f.debug_struct("TextEditDelete");
+        s.field("tab", &self.tab).field("block", &self.block).field("page", &self.page);
+        if self.expected_instance.is_some() {
+            s.field("expected_instance", &self.expected_instance);
+        }
+        s.finish()
+    }
 }
 
 impl Cmd for TextEditDelete {
@@ -859,7 +1165,7 @@ impl Cmd for TextEditDelete {
         json!({ "tab": super::log_tab(&self.tab), "page": self.page, "block": log_block_id(&self.block) })
     }
     fn run<A: SessionAccess>(&self, cx: &mut Cx<'_, A>) -> Result<Value, AgentError> {
-        commit_text_edit(cx, &self.tab, self.page, &self.block, "", None)
+        commit_text_edit(cx, &self.tab, self.page, &self.block, "", None, None, None, None, self.expected_instance)
     }
     fn human(data: &Value) -> String {
         let page = data["page"].as_u64().unwrap_or(0);

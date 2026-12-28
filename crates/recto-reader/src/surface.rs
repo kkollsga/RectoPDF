@@ -721,6 +721,10 @@ PageMap.pub follows: Option<FileStamp>
 PageMap.pub own: Option<FileStamp>
 PageMap.pub slots: Option<Vec<(u16, u32)>>
 PageMap.pub turns: Option<Arc<[u8]>>
+PageOverride (pub struct, derives Clone, Debug, PartialEq, Eq)
+PageOverride.pub expected: Option<FileStamp>
+PageOverride.pub path: PathBuf
+PageOverride.pub source_page: u32
 Pending (private struct, derives Default)
 Picture (private enum)
 Place (pub(crate) struct, derives Debug)
@@ -976,6 +980,7 @@ fn (pub(crate)) pub(crate) fn raise_floors(reader: &mut Reader) -> u32
 fn (pub(crate)) pub(crate) fn redraw_own_pages(reader: &mut Reader, tab: u32, file_pages: &[u32])
 fn (pub(crate)) pub(crate) fn set(reader: &mut Reader, tab: u32, on: bool) -> bool
 fn (pub(crate)) pub(crate) fn set_band(reader: &mut Reader, band: Option<(u32, u16, u16)>)
+fn (pub(crate)) pub(crate) fn set_page_overrides(reader: &mut Reader, tab: u32, overrides: std::collections::BTreeMap<u32, PageOverride>)
 fn (pub(crate)) pub(crate) fn stand_in_plan(reader: &mut Reader, file: &Path, source_page: u32) -> Option<JobPlan>
 fn (pub(crate)) pub(crate) fn system_takes_only_when_told() [qa feature only]
 fn (pub(crate)) pub(crate) fn tell(host: &mut HostQueue, docs: &Docs, marks: &TabMarks, paper: PaperKind)
@@ -984,6 +989,7 @@ fn (pub(in crate::engine)) pub(in crate::engine) fn at_rest(shared: &Shared, ren
 fn (pub(in crate::engine)) pub(in crate::engine) fn next_heal<'a>(pages: &[(PathBuf, u32)], looks_of: impl Fn(&Path) -> Option<&'a Looks>, now: Instant) -> Option<Duration>
 fn (pub) pub fn look(paper: PaperKind) -> (u32, bool)
 fn (pub) pub fn place_stamp() -> u64
+fn (pub) pub fn set_page_overrides(engine: &Engine, tab: u32, overrides: std::collections::BTreeMap<u32, crate::tiles::PageOverride>)
 fn (pub) pub fn typed_zoom(text: &str, decimal: char) -> Option<Zoom>
 fn (pub) pub fn zoom_after_scroll(current: f64, points: f64) -> f64
 fn (pub) pub fn zoom_percent(magnification: f64, fit: f64) -> f64

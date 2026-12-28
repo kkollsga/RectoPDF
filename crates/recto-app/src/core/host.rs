@@ -84,20 +84,34 @@ impl AppHost {
     /// **A command run as `origin` says it was asked:** one asked before a freeze whose turn in the person's lane has come goes through it
     /// ([`crate::queue::Origin::held_back_by_a_freeze`]), as on the session thread's queue; anything else asked now is refused past it.
     pub fn run_as(&self, actor: Actor, command: &Command, events: &mut Vec<Event>, origin: crate::queue::Origin) -> Result<Value, AgentError> {
-        self.counted(actor, command, origin, || self.run_counted(actor, command, events))
+        self.counted(actor, command, origin, |cmd| self.run_counted(actor, cmd, events))
     }
 
     /// **A command of the person's at the window, as `origin` says it was asked:** as [`Self::run_as`] with [`Actor::Person`], counted the same, by the
     /// person's own door, which alone carries their passwords to their own Find and Print ([`SessionHost::run_for_person`]). The server holds this host as
     /// a [`Host`], whose `run` is [`Self::run_as`]: it can't reach this.
     pub fn run_for_person(&self, command: &Command, events: &mut Vec<Event>, origin: crate::queue::Origin) -> Result<Value, AgentError> {
-        self.counted(Actor::Person, command, origin, || match command.route() {
-            Runs::App => self.run_app(Actor::Person, command, events),
-            Runs::Record => self.session.run(Actor::Person, command, events),
-            Runs::Session | Runs::Server => {
-                let result = self.session.run_for_person(command, events);
-                self.core.push(CoreCall::Reconcile);
-                result
+        self.counted(Actor::Person, command, origin, |command| {
+            // A close queued after Save must not discard a newer dirty text draft opened while writing (Astra M4 R5 #3).
+            if origin == crate::queue::Origin::Finishing
+                && matches!(command, Command::Move(Move::Close(_)))
+                && let Some(draft_tab) = self.saver.inner().and_then(|inner| inner.tools.text_editor().dirty_draft_tab())
+                && self.session.acted_tab(command) == Some(draft_tab)
+            {
+                return Err(AgentError::new(
+                    Code::UNSAVED_CHANGES,
+                    "A new text edit is active in this tab since it was saved, so it wasn't closed.",
+                    recto_agent::exit::FAILED,
+                ));
+            }
+            match command.route() {
+                Runs::App => self.run_app(Actor::Person, command, events),
+                Runs::Record => self.session.run(Actor::Person, command, events),
+                Runs::Session | Runs::Server => {
+                    let result = self.session.run_for_person(command, events);
+                    self.core.push(CoreCall::Reconcile);
+                    result
+                }
             }
         })
     }
@@ -108,7 +122,7 @@ impl AppHost {
         actor: Actor,
         command: &Command,
         origin: crate::queue::Origin,
-        run: impl FnOnce() -> Result<Value, AgentError>,
+        run: impl FnOnce(&Command) -> Result<Value, AgentError>,
     ) -> Result<Value, AgentError> {
         let asks_only = command.only_asks();
         // While keeping the record is settling, an agent's command that isn't a look is refused before it's counted, so none is ever under way then
@@ -119,6 +133,9 @@ impl AppHost {
                 AgentError::new(Code::BUSY, "RectoPDF is still starting, so this wasn't done.", recto_agent::exit::BUSY).then("Try again in a moment."),
             );
         }
+        // Preserve the first bound target through execution so a tab switch cannot re-resolve `Active` (Astra M4 R9 #1).
+        let bound = self.guard_and_bind_dirty_draft(actor, command)?;
+        let command = bound.as_ref().unwrap_or(command);
         // Counted first, and then looked: a hand-off that's set this flag and sees no count can't have this one slip past both looks. Past the last look, a change would be lost: what's been written is what comes back.
         let changes = !asks_only && super::command_kinds::changes(command);
         // Let go as this returns, however: a command that panicked was counted running for good.
@@ -128,7 +145,7 @@ impl AppHost {
         }
         #[cfg(test)]
         self.core.holds.at(command.tag());
-        run()
+        run(command)
     }
 
     /// **News from outside a command** (the page-identity thread's): to the watchers, by the one outlet that judges what of it may go to an agent
@@ -220,8 +237,80 @@ impl AppHost {
         super::running::ended(&self.core);
     }
 
+    /// Refuses agent commands that would leave Edit Text / Edit Mode or close/mutate a tab owning an active
+    /// dirty or committing in-place text draft, AND binds any allowed tab-mutating agent command to the exact
+    /// checked `TabRef::Id` so a concurrent tab switch cannot redirect execution onto the protected draft tab
+    /// (Astra M4 R2 B1 + R3 B1 + R4 B2/B3 + R5 #4).
+    fn guard_and_bind_dirty_draft(&self, actor: Actor, command: &Command) -> Result<Option<Command>, AgentError> {
+        if !actor.is_agent() || !actor.may(command.access()) {
+            return Ok(None);
+        }
+        let Some(draft_tab) = self.saver.inner().and_then(|inner| inner.tools.text_editor().dirty_draft_tab()) else {
+            return Ok(None);
+        };
+        let leaves_text_edit = matches!(
+            command,
+            Command::Edit(recto_agent::commands::Edit::EditMode(m)) if m.set == recto_agent::commands::words::OnOff::Off
+        ) || matches!(
+            command,
+            Command::Edit(recto_agent::commands::Edit::EditTool(t)) if t.tool == recto_session::EditTool::Pages
+        );
+        if leaves_text_edit {
+            return Err(AgentError::new(
+                Code::BUSY,
+                "A text edit is currently active in the window, so the mode wasn't changed.",
+                recto_agent::exit::BUSY,
+            )
+            .then("Wait until the user finishes or cancels their text edit."));
+        }
+        let affects_draft_tab = matches!(
+            command,
+            Command::Move(Move::Close(_))
+                | Command::Edit(
+                    recto_agent::commands::Edit::Discard(_)
+                        | recto_agent::commands::Edit::Save(_)
+                        | recto_agent::commands::Edit::Undo(_)
+                        | recto_agent::commands::Edit::Redo(_)
+                        | recto_agent::commands::Edit::PageMove(_)
+                        | recto_agent::commands::Edit::PageDelete(_)
+                        | recto_agent::commands::Edit::PageBlank(_)
+                        | recto_agent::commands::Edit::PageDuplicate(_)
+                        | recto_agent::commands::Edit::PagePaste(_)
+                )
+        );
+        if !affects_draft_tab {
+            return Ok(None);
+        }
+        let resolved = self.session.acted_tab(command);
+        if resolved == Some(draft_tab) {
+            return Err(AgentError::new(
+                Code::BUSY,
+                "A text edit is currently active in that tab, so it wasn't closed or altered.",
+                recto_agent::exit::BUSY,
+            )
+            .then("Wait until the user finishes or cancels their text edit."));
+        }
+        if let Some(id) = resolved {
+            let mut bound = command.clone();
+            if let Some(slot) = draft_guarded_tab_mut(&mut bound) {
+                *slot = recto_agent::TabRef::Id(id);
+                return Ok(Some(bound));
+            }
+        } else if draft_guarded_tab_mut(&mut command.clone()).is_some_and(|t| !matches!(t, recto_agent::TabRef::Id(_))) {
+            return Err(AgentError::new(
+                Code::BUSY,
+                "A text edit is currently active, so an unresolved tab selector couldn't be verified safely.",
+                recto_agent::exit::BUSY,
+            )
+            .then("Name the target tab by #id or wait until the user finishes their text edit."));
+        }
+        Ok(None)
+    }
+
     /// Where a command goes, by its declared route: the app's own to [`Self::run_app`], the rest to the session.
     pub fn run_counted(&self, actor: Actor, command: &Command, events: &mut Vec<Event>) -> Result<Value, AgentError> {
+        let bound = self.guard_and_bind_dirty_draft(actor, command)?;
+        let command = bound.as_ref().unwrap_or(command);
         match command.route() {
             Runs::App => self.run_app(actor, command, events),
             // The record's commands are the session's, with the app's record: they change nothing the window needs to look at again.
@@ -232,7 +321,78 @@ impl AppHost {
 
     /// A command the session answers, and what the window does after it.
     fn run_session(&self, actor: Actor, command: &Command, events: &mut Vec<Event>) -> Result<Value, AgentError> {
+        // Check actor level before resolving/binding tab selectors so unauthorized agents always get a
+        // permission refusal rather than leaking tab-resolution or active-draft state.
+        if !actor.may(command.access()) {
+            return self.session.run(actor, command, events);
+        }
+        // Track agent/direct saves in `SaveUi::queued` (Dekker-ordered with UI draft opens) so no new
+        // in-place text draft can open mid-save and get invalidated by Save's origin renumbering (Astra M4 R7).
+        struct AgentSaveGuard(Option<Arc<Inner>>);
+        impl Drop for AgentSaveGuard {
+            fn drop(&mut self) {
+                if let Some(inner) = self.0.take() {
+                    inner.tools.save_ui().queued.fetch_sub(1, Ordering::SeqCst);
+                }
+            }
+        }
+        let is_save = matches!(command, Command::Edit(recto_agent::commands::Edit::Save(_)));
+        // Pin every Save command to its resolved `TabId` BEFORE draft checks, execution, and cache invalidation
+        // so a concurrent tab switch can never redirect `Save(Active)` onto a different tab (Astra M4 Round 8 #1).
+        let mut bound_save: Option<Command> = None;
+        let save_tab = if is_save {
+            let resolved = self.session.acted_tab(command);
+            if let Some(id) = resolved {
+                let mut pinned = command.clone();
+                if let Some(slot) = draft_guarded_tab_mut(&mut pinned) {
+                    *slot = recto_agent::TabRef::Id(id);
+                }
+                bound_save = Some(pinned);
+            } else if actor.is_agent() && draft_guarded_tab_mut(&mut command.clone()).is_some_and(|t| !matches!(t, recto_agent::TabRef::Id(_))) {
+                return Err(AgentError::new(
+                    Code::NO_SUCH_TAB,
+                    "That tab couldn't be resolved unambiguously for Save.",
+                    recto_agent::exit::NOT_FOUND,
+                ));
+            }
+            resolved
+        } else {
+            None
+        };
+        let command = bound_save.as_ref().unwrap_or(command);
+        let _save_guard = if is_save {
+            if let Some(inner) = self.saver.inner() {
+                inner.tools.save_ui().queued.fetch_add(1, Ordering::SeqCst);
+                let guard = AgentSaveGuard(Some(Arc::clone(&inner)));
+                if actor.is_agent()
+                    && let Some(target_tab) = save_tab
+                    && inner.tools.text_editor().draft_identity().is_some_and(|(_, t, _)| t == target_tab)
+                {
+                    return Err(AgentError::new(
+                        Code::BUSY,
+                        "A text edit is currently active in that tab, so it wasn't saved.",
+                        recto_agent::exit::BUSY,
+                    )
+                    .then("Wait until the user finishes or cancels their text edit."));
+                }
+                guard
+            } else {
+                AgentSaveGuard(None)
+            }
+        } else {
+            AgentSaveGuard(None)
+        };
         let result = self.session.run(actor, command, events);
+        // Invalidate cached pre-save page pin BEFORE dropping `_save_guard` so a click between Save and Reconcile
+        // cannot open a draft with a stale pre-save `(source, page)` origin (Astra M4 R7).
+        if is_save
+            && let Ok(ref data) = result
+            && data["written"].as_bool() == Some(true)
+            && let Some(target_tab) = save_tab
+            && let Some(inner) = self.saver.inner()
+        {
+            inner.tools.text_editor().cancel_for_tab(target_tab);
+        }
         self.core.push(CoreCall::Reconcile);
         result
     }
@@ -417,6 +577,23 @@ impl AppHost {
             )
             .then("`recto palette` lists what there is.")),
         }
+    }
+}
+
+fn draft_guarded_tab_mut(command: &mut Command) -> Option<&mut recto_agent::TabRef> {
+    use recto_agent::commands::Edit;
+    match command {
+        Command::Move(Move::Close(c)) => Some(&mut c.tab),
+        Command::Edit(Edit::Discard(c)) => Some(&mut c.tab),
+        Command::Edit(Edit::Save(c)) => Some(&mut c.tab),
+        Command::Edit(Edit::Undo(c)) => Some(&mut c.tab),
+        Command::Edit(Edit::Redo(c)) => Some(&mut c.tab),
+        Command::Edit(Edit::PageMove(c)) => Some(&mut c.tab),
+        Command::Edit(Edit::PageDelete(c)) => Some(&mut c.tab),
+        Command::Edit(Edit::PageBlank(c)) => Some(&mut c.tab),
+        Command::Edit(Edit::PageDuplicate(c)) => Some(&mut c.tab),
+        Command::Edit(Edit::PagePaste(c)) => Some(&mut c.tab),
+        _ => None,
     }
 }
 

@@ -82,9 +82,19 @@ impl Docs {
         self.shown().map(|doc| doc.drawing.heavy.clone()).unwrap_or_default()
     }
 
-    /// The files a tab it holds has.
+    /// The files a tab it holds has (including any active per-page rendering overrides).
     pub(crate) fn files_of(&self, tab: u32) -> Vec<PathBuf> {
-        self.views.get(&tab).map_or_else(Vec::new, |doc| doc.map.files.clone())
+        self.views.get(&tab).map_or_else(Vec::new, |doc| {
+            let mut files = doc.map.files.clone();
+            if let Some(overrides) = doc.drawing.overrides.as_deref() {
+                for ov in overrides.values() {
+                    if !files.contains(&ov.path) {
+                        files.push(ov.path.clone());
+                    }
+                }
+            }
+            files
+        })
     }
 
     /// Whether this tab's anything here: a view of it's held, so a sleep file has nothing to add.
@@ -95,7 +105,7 @@ impl Docs {
     /// The version of the file a page of a tab is from, as a worker last said.
     pub(super) fn version_of_page(&self, tab: u32, page: u32) -> Option<u64> {
         let doc = self.views.get(&tab)?;
-        let (file, _) = doc.map.file_of(page)?;
+        let (file, _) = doc.file_of(page)?;
         doc.drawing.versions.get(file).copied()
     }
 
@@ -110,6 +120,9 @@ impl Docs {
     /// What a file was when its pages were added to this tab, if they were. Only this tab's: the same file can be another tab's own, which goes by its version, and saving that tab mustn't stop its own pages drawing.
     pub(crate) fn expected_stamp(&self, tab: u32, file: &std::path::Path) -> Option<FileStamp> {
         let doc = self.views.get(&tab)?;
+        if let Some(ov) = doc.drawing.overrides.as_deref().and_then(|m| m.values().find(|ov| ov.path == file)) {
+            return ov.expected;
+        }
         doc.map
             .files
             .iter()
@@ -181,7 +194,10 @@ pub(super) struct DocDrawing {
     pub(super) issues: HashMap<u32, Issue>,
     pub(super) heavy: HashMap<u32, bool>,
     /// The whole file can't be drawn, in words the reader can read.
-    pub(super) problem: Option<String>,
+    pub(super) problem: Option<Box<str>>,
+    /// Per-position rendering overrides (M4 staged previews / artwork-only live backdrop), kept separate from logical `PageMap`.
+    #[allow(clippy::box_collection)] // Keeps `Option<Box<BTreeMap>>` at 8 bytes on `DocView` (≤ 680 B budget) when idle.
+    pub(super) overrides: Option<Box<std::collections::BTreeMap<u32, super::PageOverride>>>,
     pub(super) seen: HashSet<u32>,
     /// Jobs of a generation below this were about the pages as they were before the last edit, and what they found is thrown away.
     pub(super) floor: u64,
@@ -194,6 +210,19 @@ pub(super) struct DocDrawing {
 }
 
 impl DocView {
+    /// Rendering source `(file, source_page)` for `position`, preferring any active per-position override.
+    pub(super) fn file_of(&self, position: u32) -> Option<(&PathBuf, u32)> {
+        if let Some(ov) = self.drawing.overrides.as_deref().and_then(|m| m.get(&position)) {
+            return Some((&ov.path, ov.source_page));
+        }
+        self.map.file_of(position)
+    }
+
+    /// Owned rendering source `(file, source_page)` for `position`, preferring any active per-position override.
+    pub(super) fn source(&self, position: u32) -> Option<(PathBuf, u32)> {
+        self.file_of(position).map(|(file, page)| (file.clone(), page))
+    }
+
     /// A tab it's never held, or that's gone cold, as the session has it: a saved place, if there is one, held to what a page can be.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn from_saved(
@@ -244,6 +273,7 @@ impl DocView {
                 issues: HashMap::new(),
                 heavy: HashMap::new(),
                 problem: None,
+                overrides: None,
                 seen: HashSet::new(),
                 floor,
                 size_on_trust: false,

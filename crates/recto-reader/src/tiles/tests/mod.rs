@@ -513,8 +513,8 @@ fn a_change_to_the_page_order_clears_what_was_drawn() {
     reader.activate(1, 2, 0, edited.clone(), &[], None, Spread::Single);
     assert!(reader.cache.entries.is_empty());
     assert_eq!(reader.docs.shown().unwrap().layout.count(), 2);
-    assert_eq!(edited.source(0), Some((PathBuf::from("/d/a.pdf"), 1)));
-    assert_eq!(edited.source(9), None);
+    assert_eq!(edited.file_of(0), Some((&PathBuf::from("/d/a.pdf"), 1)));
+    assert_eq!(edited.file_of(9), None);
 }
 
 /// Finishes everything that isn't text, with a pretend renderer, and hands back the first text job.

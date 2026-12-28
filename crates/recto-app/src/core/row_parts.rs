@@ -117,12 +117,13 @@ impl<'a> RowParts<'a> {
 
     /// Whether Save can be chosen now, as the menu says ([`super::saving::can_save`]).
     pub fn can_save(&self) -> bool {
-        super::saving::can_save(self.published, self.life, self.core.lane())
+        super::saving::can_save(self.published, self.life, self.core.lane(), self.tools.text_editor().dirty_draft_tab())
     }
 
-    /// Whether an edit of `tab` the person asked for is still landing ([`crate::queue::lane::Lane::landing`]): a look at the lane, not the session.
+    /// Whether an edit of `tab` the person asked for is still landing ([`crate::queue::lane::Lane::landing`])
+    /// or an active dirty/committing in-place text draft belongs to `tab` (Astra M4 Round 3 B1).
     pub fn edit_landing(&self, tab: TabId) -> bool {
-        self.core.lane().landing(tab.0)
+        self.core.lane().landing(tab.0) || self.tools.text_editor().dirty_draft_tab() == Some(tab)
     }
 
     /// Whether the updates' menu item installs, rather than checks.

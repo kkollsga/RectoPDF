@@ -119,6 +119,9 @@ pub fn save_from_gate(path: &std::path::Path, known: Option<FileStamp>) -> Resul
 /// The app's side of saving that the window draws: how many saves are running, a problem waiting to be answered, and what's known of the tab showing's signatures.
 pub struct SaveUi {
     pub running: AtomicU32,
+    /// Saves queued in the person lane or actively running on their worker thread (blocks opening new
+    /// in-place text drafts during Save so origin renumbering cannot invalidate them — Astra M4 R6 #2).
+    pub queued: AtomicU32,
     problem: Mutex<Option<SaveProblem>>,
     /// What's known of the signatures of the last few files asked about, each as of a version, newest last. Looked at once a version, on a thread of its own, as it
     /// reads the whole file. At most [`SIGNATURE_LOOKS`] are kept.
@@ -165,6 +168,7 @@ impl SaveUi {
     pub fn new(step: Arc<AtomicU8>) -> Self {
         Self {
             running: AtomicU32::new(0),
+            queued: AtomicU32::new(0),
             problem: Mutex::new(None),
             signature: Arc::new(Mutex::new(Vec::new())),
             looking: Arc::new(Mutex::new(Vec::new())),

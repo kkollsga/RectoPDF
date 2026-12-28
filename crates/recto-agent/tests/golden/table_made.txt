@@ -258,17 +258,17 @@ row 64 highlight remove: 4548685a7005fedc 1985 bytes
 help highlight remove: 85ad333f841de56d 1428 bytes
 usage highlight remove: afe7d651b0d4c2f4 128 bytes
 by tag highlight_remove: 6c9814c40059b2fd 16 bytes
-row 65 text-edit blocks: 57fb49b9416b0a60 899 bytes
-help text-edit blocks: 2125aa393fdd0be0 617 bytes
+row 65 text-edit blocks: 6a932ff0df34422e 959 bytes
+help text-edit blocks: 0b6b6e72b3914396 677 bytes
 usage text-edit blocks: f4ed7a7d17e43118 50 bytes
 by tag text_edit_blocks: 93c5ed2c6f0e95a1 16 bytes
-row 66 text-edit preview: ce0649d7fa45e3af 1262 bytes
-help text-edit preview: b0dda675ce7bcff2 832 bytes
-usage text-edit preview: 1b401f0c36a7a19b 91 bytes
+row 66 text-edit preview: 01620907e48e673c 1690 bytes
+help text-edit preview: c79b1801365fbea8 1116 bytes
+usage text-edit preview: a5bb795c6cfb9dcb 141 bytes
 by tag text_edit_preview: 932d8c807fecb621 17 bytes
-row 67 text-edit replace: bc7954685cb4a660 1247 bytes
-help text-edit replace: f3c6d8ee0cc3ff8e 803 bytes
-usage text-edit replace: ac811461f4c41a63 91 bytes
+row 67 text-edit replace: 7d4f97226faaf6d7 1675 bytes
+help text-edit replace: 92fb00cf3dfb1540 1087 bytes
+usage text-edit replace: eb6c7d3e1f4bc753 141 bytes
 by tag text_edit_replace: 6b85b8a56c560411 17 bytes
 row 68 text-edit delete: dacbe2077341268f 915 bytes
 help text-edit delete: 89ddbea0b63e661b 571 bytes
@@ -782,6 +782,26 @@ row 195 qa thumb-context: bdbe3897ff3a57e9 740 bytes
 help qa thumb-context: 57e537d9c45e6d15 452 bytes
 usage qa thumb-context: 704b05d824506381 44 bytes
 by tag qa_drive: bf5885d724bc81bf 13 bytes
+row 196 qa text-edit-click: 268c9943e60f5b1a 721 bytes
+help qa text-edit-click: bca26b09755e597b 431 bytes
+usage qa text-edit-click: a7217fb0889c75b0 46 bytes
+by tag qa_drive: bf5885d724bc81bf 13 bytes
+row 197 qa text-edit-type: e3fa2b6a10f2746f 704 bytes
+help qa text-edit-type: 389ed45614507e4c 413 bytes
+usage qa text-edit-type: 6080eb862fa09a46 45 bytes
+by tag qa_drive: bf5885d724bc81bf 13 bytes
+row 198 qa text-edit-key: 7b148359c8bf46f4 806 bytes
+help qa text-edit-key: b33e4278a7cc82fe 518 bytes
+usage qa text-edit-key: 3285f8b83b930483 44 bytes
+by tag qa_drive: bf5885d724bc81bf 13 bytes
+row 199 qa text-edit-commit: 54e22171b1667bc0 638 bytes
+help qa text-edit-commit: 3516d70b28df4a5e 372 bytes
+usage qa text-edit-commit: 2e05e5a8541c6682 39 bytes
+by tag qa_drive: bf5885d724bc81bf 13 bytes
+row 200 qa text-edit-cancel: bd7448296ea31c99 632 bytes
+help qa text-edit-cancel: 68619d4217e54887 366 bytes
+usage qa text-edit-cancel: d2f7488412b5ccc5 39 bytes
+by tag qa_drive: bf5885d724bc81bf 13 bytes
 family status: cbf29ce484222325 0 bytes
 family help: cbf29ce484222325 0 bytes
 family version: cbf29ce484222325 0 bytes
@@ -847,7 +867,7 @@ family update: 62ff714e1bcf66d6 626 bytes
 family settings: cbf29ce484222325 0 bytes
 family skill: 263c8540bc3d3bc9 284 bytes
 family budget: aec822ae884cf326 558 bytes
-family qa: 6fd634867737a21b 14241 bytes
-help --json: a14dcabd16e0ecb0 170405 bytes
-SKILL.md: 7ec8c0f96d89ede6 32643 bytes
-REFERENCE.md: 00db596b5c7183ca 112274 bytes
+family qa: e0649f6e0ddfb01d 14988 bytes
+help --json: 1c66edc729ada53d 173878 bytes
+SKILL.md: bf5354ee39e5eec7 32743 bytes
+REFERENCE.md: 5ad5a8121a0e7a3c 112874 bytes

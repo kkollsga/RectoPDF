@@ -366,5 +366,85 @@ fn thumbnail_cancellation_marks_live_generation_stale_on_window_close_and_deacti
         !race_reader.running_is_wanted(),
         "closing the window before set_cancel must make running_is_wanted() return false"
     );
+    // Regression (CI run 52251488178 `everything_comes_back_after_a_quit`: `panes.panes[1].settled: false then true`):
+    // low-priority at-rest sidebar thumbnail rendering must not flip an open, settled canvas back to `settled == false`,
+    // and competing urgent work (scrolling to an undrawn page) must still cancel the thumbnail immediately.
+    let mut open_settled = reader_on(20);
+    settle(&mut open_settled);
+    assert!(open_settled.is_settled(), "open canvas must be settled before thumbnail starts");
+    let g = open_settled.work.begin_thumbnail(1, None);
+    assert!(
+        open_settled.is_settled(),
+        "at-rest thumbnail render must not mark an open settled reader unsettled"
+    );
+    assert!(open_settled.running_is_wanted(), "thumbnail stays wanted while canvas is idle");
+    open_settled.set_viewport(view(10_000.0));
+    assert!(!open_settled.is_settled(), "scrolling to undrawn pages makes canvas unsettled");
+    assert!(
+        !open_settled.running_is_wanted(),
+        "competing urgent canvas work must cancel the running thumbnail"
+    );
+    open_settled.work.end_thumbnail(g);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Failure (Astra M4 Round 1 Significant #3): substituting a staged text preview via `PageMap.slots`/`files`
+/// changed `same_pages`, resetting layout, scroll anchor, and internal links (`position_in_same_file`).
+/// Keeping rendering overrides in `PageMap.overrides` preserves identity, scroll, and links while invalidating
+/// only the overridden page's tiles.
+#[test]
+fn page_override_preserves_identity_scroll_and_links_while_invalidating_only_affected_page() {
+    let mut reader = reader_on(5);
+    settle(&mut reader);
+    reader.set_viewport(view(1200.0));
+    settle(&mut reader);
+    let before_anchor = reader.docs.shown().unwrap().place.anchor;
+    let before_link = reader.docs.shown().unwrap().position_in_same_file(1, 3);
+    assert_eq!(before_link, Some(3));
+
+    let preview_path = PathBuf::from("/tmp/recto-override-page1.pdf");
+    let mut overrides = std::collections::BTreeMap::new();
+    overrides.insert(
+        1,
+        PageOverride {
+            path: preview_path.clone(),
+            source_page: 0,
+            expected: None,
+        },
+    );
+    crate::tiles::set_page_overrides(&mut reader, 1, overrides);
+    let doc = reader.docs.shown().unwrap();
+    assert_eq!(doc.place.anchor, before_anchor, "scroll anchor must not reset on page override");
+    assert_eq!(doc.position_in_same_file(1, 3), Some(3), "internal links must stay intact");
+    assert_eq!(doc.source(1), Some((preview_path.clone(), 0)), "overridden page resolves to preview PDF");
+    assert_eq!(doc.source(2), Some((PathBuf::from("/d/a.pdf"), 2)), "untouched page keeps original source");
+    assert!(!reader.is_settled(), "overridden visible page must drop its stale tiles and redraw");
+    // B4: an in-flight job started BEFORE `set_page_overrides` must be rejected by the bumped generation floor.
+    let stale_job = JobPlan {
+        tab: 1,
+        position: 1,
+        file: PathBuf::from("/d/a.pdf"),
+        source_page: 1,
+        generation: 1,
+        asked: 0,
+        kind: crate::tiles::PlanKind::Size,
+    }
+    .ready()
+    .unwrap();
+    let before_cancelled = reader.counts.cancelled;
+    reader.finish(stale_job, Outcome::Size(letter()));
+    assert_eq!(reader.counts.cancelled, before_cancelled + 1, "stale pre-override job must be rejected");
+    // S5: internal links must read from the original multi-page PDF, NOT the single-page preview override.
+    let _ = reader.pointer.linking.at(recto_index::select::PagePoint { page: 1, x: 10.0, y: 10.0 });
+    let link_plan = reader.next_plan().expect("link plan");
+    assert!(matches!(link_plan.kind, crate::tiles::PlanKind::Links));
+    assert_eq!(link_plan.file, PathBuf::from("/d/a.pdf"), "links_plan must keep original source PDF");
+    assert_eq!(link_plan.source_page, 1);
+    let plan = reader.next_plan().expect("overridden visible page must schedule a draw plan");
+    assert_eq!(plan.position, 1);
+    assert_eq!(
+        plan.file, preview_path,
+        "page_plan must render from the override preview PDF, not the original file"
+    );
+    assert_eq!(plan.source_page, 0);
 }

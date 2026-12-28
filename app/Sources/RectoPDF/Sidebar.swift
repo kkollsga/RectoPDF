@@ -327,51 +327,6 @@ final class RevealLabel: FlippedView {
     }
 }
 
-/// The panel's items, in a compact block in the lower sidebar: a label, and a row of quiet buttons, the one showing picked out. All its words are Rust's. Built when it opens, and gone when it closes.
-final class PanelView: FlippedView {
-    private(set) var buttons: [String: NSButton] = [:]
-    private let line = NSView()
-    private static let rowHeight: CGFloat = 30
-    private static let labelHeight: CGFloat = 18
-
-    func show(_ model: PanelModel, target: AnyObject, action: Selector, width: CGFloat) -> CGFloat {
-        subviews.forEach { $0.removeFromSuperview() }
-        buttons = [:]
-        line.wantsLayer = true
-        line.layer?.backgroundColor = Theme.hairline.cg
-        line.frame = NSRect(x: 0, y: 0, width: width, height: 1)
-        addSubview(line)
-        var y: CGFloat = 8
-        let inset: CGFloat = 10
-        for section in model.sections {
-            if !section.title.isEmpty {
-                let label = TextLine()
-                label.set(section.title, font: .systemFont(ofSize: 11.5), color: Theme.textQuiet.ns)
-                let size = label.size()
-                label.frame = NSRect(x: inset + 6, y: y, width: size.width, height: size.height)
-                addSubview(label)
-                y += Self.labelHeight
-            }
-            let each = (width - inset * 2) / CGFloat(max(section.items.count, 1))
-            for (index, item) in section.items.enumerated() {
-                let button = NSButton(title: item.title, target: target, action: action)
-                button.isBordered = false
-                button.wantsLayer = true
-                button.layer?.cornerRadius = 6
-                button.layer?.backgroundColor = item.selected ? Theme.rowActive.cg : nil
-                button.identifier = NSUserInterfaceItemIdentifier(item.id)
-                button.isEnabled = item.enabled
-                button.attributedTitle = NSAttributedString(string: item.title, attributes: [.foregroundColor: (item.selected ? Theme.accent : item.enabled ? Theme.textBody : Theme.textQuiet).ns, .font: NSFont.systemFont(ofSize: 12.5, weight: item.selected ? .semibold : .regular)])
-                button.frame = NSRect(x: inset + CGFloat(index) * each, y: y, width: each, height: Self.rowHeight - 2)
-                addSubview(button)
-                buttons[item.id] = button
-            }
-            y += Self.rowHeight + 2
-        }
-        return y + 2
-    }
-}
-
 /// The tabs, with the active tab's contents under it in a scrolling area of their own, whose height Rust decides. Both are tables with reused rows, and contents rows are fetched for what's on screen, so a thousand tabs or a 10,000-entry outline cost what fills the sidebar.
 /// The tabs' table. A control-click on a Mac is a right-click unless something takes it, and AppKit can turn it into one before the table's action: here it's the owner's way to compare (2026-11-08: "Ctrl clicking more then one pdf should enable comparison view"), so it's taken first and said by row.
 final class TabTable: NSTableView {
@@ -434,9 +389,11 @@ final class ContentsTable: NSTableView {
     let modeSwitch = SidebarModeSwitch(frame: .zero)
     let thumbnails: PageThumbnailsPane
     private(set) var panel: PanelView?
-    private var panelModel = PanelModel(open: false, buttonTooltip: "", sections: [])
+    private var panelModel = PanelModel(open: false, buttonTooltip: "", compactWidth: 236, sections: [])
     private var panelHeight: CGFloat = 0
+    private var lastTextFormat: TextFormatModel?
     var performAction: ((String) -> Void)?
+    var onTextFormatAction: ((String, String, UInt32) -> Void)?
     var canPerformAction: ((String) -> Bool)?
     var beforePaste: (() -> Void)?
     private let core: AppCore
@@ -990,6 +947,13 @@ final class ContentsTable: NSTableView {
         performAction?(id)
     }
 
+    /// Syncs the Text Tool formatting controls inside the sidebar card from Rust's `TextEditorOverlayModel.format`.
+    func updateTextFormat(_ format: TextFormatModel?) {
+        lastTextFormat = format
+        panel?.onTextFormatAction = onTextFormatAction
+        panel?.updateTextFormat(format)
+    }
+
     /// The panel as Rust has it. It docks above the bottom bar in room taken from the list, so the height rule goes by what's left. Built only when it's opened or changed.
     private func updatePanel() {
         let next = core.panel()
@@ -1005,7 +969,9 @@ final class ContentsTable: NSTableView {
                 view.addSubview(block)
                 block.wantsLayer = true
             }
+            block.onTextFormatAction = onTextFormatAction
             height = block.show(next, target: self, action: #selector(panelItemClicked(_:)), width: view.bounds.width)
+            block.updateTextFormat(lastTextFormat)
         } else {
             panel?.removeFromSuperview()
             panel = nil

@@ -90,6 +90,8 @@ pub enum UiAction {
     ThumbContext { page: u32, id: String },
     /// Clears the person's page clipboard token when `NSPasteboard` ownership changes externally.
     ClearPageClipboard,
+    /// In-place text editor interaction (Edit Mode M4).
+    TextEdit { op: String, text: String, x: f64, y: f64, flags: u32 },
 }
 
 /// What came of an action for the host: what's left for it to do, and whether the action was something to act on (a typed page or zoom that's understood).

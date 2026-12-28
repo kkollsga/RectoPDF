@@ -59,9 +59,9 @@ pub(super) fn merge_imported_overlay(
     }
     let remapped_contents = if out.len() == 1 { out.pop().expect("one") } else { Object::Array(out) };
     dict.set("Contents", remapped_contents);
-    let Some((res_name, font_id)) = overlay.fallback_font else {
+    if overlay.added_fonts.is_empty() {
         return Ok(());
-    };
+    }
     // Resolve `/Resources` and `/Font` directly from the original `src_dict` on `source` (using full `(num, gen)`
     // ObjectIds BEFORE `share` ever replaced them), then remap every nested reference copy-on-write; fail closed on error.
     let src_resources = match src_dict.get(b"Resources").ok() {
@@ -90,7 +90,9 @@ pub(super) fn merge_imported_overlay(
         Some(Object::Dictionary(d)) => d,
         _ => return Err(SaveError::TextEdit("couldn't remap imported page fonts".into())),
     };
-    fonts.set(res_name, Object::Reference(font_id));
+    for (res_name, font_id) in overlay.added_fonts {
+        fonts.set(res_name, Object::Reference(font_id));
+    }
     resources.set("Font", Object::Dictionary(fonts));
     dict.set("Resources", Object::Dictionary(resources));
     Ok(())

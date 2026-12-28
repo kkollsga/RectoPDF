@@ -25,12 +25,12 @@ pub mod tools;
 pub mod updates;
 
 mod answer_parts;
-mod closing;
+pub(crate) mod closing;
 pub(crate) mod command_kinds;
 mod comparison;
 mod contents;
 pub mod controls;
-mod editing;
+pub mod editing;
 #[cfg(test)]
 mod headless;
 pub(crate) mod keeper;

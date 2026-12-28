@@ -160,6 +160,20 @@ pub fn fold_action_name(is_contents: bool, expandable: bool, expanded: bool) -> 
     (is_contents && expandable).then(|| if expanded { "Fold Section" } else { "Unfold Section" }.to_string())
 }
 
+/// Resolves a sidebar fold key against the published contents snapshot (moved out of `recto-ffi`).
+#[must_use]
+pub fn fold_key_in_published(published: &Mutex<crate::core::Published>, folds: &Folds, key: &str) -> Option<u32> {
+    let key = FoldKey::from_name(key)?;
+    let guard = lock(published);
+    if !guard.sidebar.toc_open {
+        return None;
+    }
+    let (contents, current) = (std::sync::Arc::clone(&guard.contents), guard.sidebar.contents_current);
+    drop(guard);
+    let target = folds.key_target(key, &contents, current)?;
+    Some(u32::try_from(target).unwrap_or(u32::MAX))
+}
+
 impl Folds {
     /// A contents row's fold action was taken on the row as published, by its tab, its entry and whether it was open: a fold is kept for → to open again.
     pub fn acted(&self, row: Option<(u32, u32, bool)>) {

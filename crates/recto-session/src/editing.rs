@@ -52,10 +52,17 @@ impl crate::parts::PartMut<'_, PageEdits> {
         self.0.mark(change)
     }
 
-    /// [`crate::edit::text::replace_block`]: stages a verified in-place text replacement (`Some(text)`) or restores
-    /// the original PDF text (`None`, clearing any staged override).
-    pub fn replace_text_block(&mut self, position: u32, block_id: String, original_hash: [u8; 8], new_text: Option<String>) -> Result<bool, EditError> {
-        crate::edit::text::replace_block(self.0, position, block_id, original_hash, new_text)
+    /// [`crate::edit::text::replace_block_with_style`]: stages a verified in-place text replacement (`Some(text)`)
+    /// with optional style overrides, or restores the original PDF text (`None`, clearing any staged override).
+    pub fn replace_text_block(
+        &mut self,
+        position: u32,
+        block_id: String,
+        original_hash: [u8; 8],
+        new_text: Option<String>,
+        style: recto_core::text_edit::TextStyleOverride,
+    ) -> Result<bool, EditError> {
+        crate::edit::text::replace_block_with_style(self.0, position, block_id, original_hash, new_text, style)
     }
 
     /// Which page is at a position, by what it is (`source`, page there): what a highlight is held by.

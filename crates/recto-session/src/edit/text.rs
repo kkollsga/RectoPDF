@@ -7,7 +7,7 @@
 use super::instances::{self, MAX_INSTANCE_ID, PageInstanceId};
 use super::{EditError, PageEdits, Step};
 use crate::record::{AddedRecord, AuthorName, JournalOp};
-use recto_core::text_edit::{MAX_EDIT_TEXT_BYTES, TextReplacement, format_hash_hex, parse_hash_hex};
+use recto_core::text_edit::{MAX_EDIT_TEXT_BYTES, TextReplacement, TextStyleOverride, format_hash_hex, parse_hash_hex};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
 
@@ -27,6 +27,7 @@ pub struct TextEntry {
     pub block_id: String,
     pub original_hash: [u8; 8],
     pub new_text: String,
+    pub style: TextStyleOverride,
 }
 
 /// Boxed per-document text-edit store held as `Option<Box<TextEdits>>` on [`PageEdits`].
@@ -48,16 +49,16 @@ impl TextEdits {
 
     pub(super) fn set(&mut self, entry: TextEntry) {
         let key = (entry.instance, entry.block_id.clone());
-        let added = entry.new_text.len();
+        let added = entry.new_text.len() + entry.style.heap_bytes();
         if let Some(old) = self.entries.insert(key, entry) {
-            self.total_bytes = self.total_bytes.saturating_sub(old.new_text.len());
+            self.total_bytes = self.total_bytes.saturating_sub(old.new_text.len() + old.style.heap_bytes());
         }
         self.total_bytes = self.total_bytes.saturating_add(added);
     }
 
     pub(super) fn remove(&mut self, instance: PageInstanceId, block_id: &str) -> Option<TextEntry> {
         let removed = self.entries.remove(&(instance, block_id.to_owned()))?;
-        self.total_bytes = self.total_bytes.saturating_sub(removed.new_text.len());
+        self.total_bytes = self.total_bytes.saturating_sub(removed.new_text.len() + removed.style.heap_bytes());
         Some(removed)
     }
 
@@ -80,11 +81,18 @@ pub(super) struct TextStep {
     pub(super) original_hash: [u8; 8],
     pub(super) before: Option<String>,
     pub(super) after: Option<String>,
+    pub(super) before_style: TextStyleOverride,
+    pub(super) after_style: TextStyleOverride,
 }
 
 impl TextStep {
     pub(super) fn held_bytes(&self) -> usize {
-        size_of::<Self>() + self.block_id.len() + self.before.as_ref().map_or(0, String::len) + self.after.as_ref().map_or(0, String::len)
+        size_of::<Self>()
+            + self.block_id.len()
+            + self.before.as_ref().map_or(0, String::len)
+            + self.after.as_ref().map_or(0, String::len)
+            + self.before_style.heap_bytes()
+            + self.after_style.heap_bytes()
     }
 
     pub(super) fn uses_source(&self, source: u16) -> bool {
@@ -100,6 +108,12 @@ impl TextStep {
             original_hash: format_hash_hex(self.original_hash),
             before: self.before.clone(),
             after: self.after.clone(),
+            before_font: self.before_style.font.clone(),
+            before_font_size_tenths: self.before_style.font_size_tenths,
+            before_color_rgb: self.before_style.color_rgb,
+            after_font: self.after_style.font.clone(),
+            after_font_size_tenths: self.after_style.font_size_tenths,
+            after_color_rgb: self.after_style.color_rgb,
         }
     }
 
@@ -112,6 +126,8 @@ impl TextStep {
             original_hash: parse_hash_hex(&rec.original_hash).unwrap_or([0; 8]),
             before: rec.before.clone(),
             after: rec.after.clone(),
+            before_style: rec.before_style(),
+            after_style: rec.after_style(),
         }
     }
 }
@@ -125,6 +141,23 @@ pub struct TextEditRecord {
     pub block_id: String,
     pub original_hash: String,
     pub new_text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub font: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub font_size_tenths: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color_rgb: Option<u32>,
+}
+
+impl TextEditRecord {
+    #[must_use]
+    pub fn style(&self) -> TextStyleOverride {
+        TextStyleOverride {
+            font: self.font.clone(),
+            font_size_tenths: self.font_size_tenths,
+            color_rgb: self.color_rgb,
+        }
+    }
 }
 
 /// Serialized reversible text-edit step stored in v5 checkpoints (`StepRecord::Text`).
@@ -139,6 +172,38 @@ pub struct TextStepRecord {
     pub before: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub after: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub before_font: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub before_font_size_tenths: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub before_color_rgb: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after_font: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after_font_size_tenths: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after_color_rgb: Option<u32>,
+}
+
+impl TextStepRecord {
+    #[must_use]
+    pub fn before_style(&self) -> TextStyleOverride {
+        TextStyleOverride {
+            font: self.before_font.clone(),
+            font_size_tenths: self.before_font_size_tenths,
+            color_rgb: self.before_color_rgb,
+        }
+    }
+
+    #[must_use]
+    pub fn after_style(&self) -> TextStyleOverride {
+        TextStyleOverride {
+            font: self.after_font.clone(),
+            font_size_tenths: self.after_font_size_tenths,
+            color_rgb: self.after_color_rgb,
+        }
+    }
 }
 
 /// Forward journal operation for a logical text replacement/deletion/clear (`JournalOp::Text`).
@@ -150,6 +215,12 @@ pub enum TextOp {
         block_id: String,
         original_hash: String,
         new_text: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        font: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        font_size_tenths: Option<u16>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        color_rgb: Option<u32>,
         by: AuthorName,
     },
     /// Restores a block back to its original PDF text by removing its staged override.
@@ -165,7 +236,20 @@ pub enum TextOp {
 /// text (`None`, clearing any staged override) on `position` (0-based active page index), recording an undoable
 /// `Step::Text` and v5 journal op. Returns `Ok(false)` without mutating when the state would not change.
 pub fn replace_block(edits: &mut PageEdits, position: u32, block_id: String, original_hash: [u8; 8], new_text: Option<String>) -> Result<bool, EditError> {
-    if block_id.is_empty() || block_id.len() > MAX_BLOCK_ID_BYTES || new_text.as_deref().is_some_and(|s| s.len() > MAX_EDIT_TEXT_BYTES) {
+    replace_block_with_style(edits, position, block_id, original_hash, new_text, TextStyleOverride::default())
+}
+
+/// Styled variant of [`replace_block`] carrying optional font, size, and colour overrides.
+pub fn replace_block_with_style(
+    edits: &mut PageEdits,
+    position: u32,
+    block_id: String,
+    original_hash: [u8; 8],
+    new_text: Option<String>,
+    style: TextStyleOverride,
+) -> Result<bool, EditError> {
+    let style = if new_text.is_some() { style } else { TextStyleOverride::default() };
+    if block_id.is_empty() || block_id.len() > MAX_BLOCK_ID_BYTES || new_text.as_deref().is_some_and(|s| s.len() > MAX_EDIT_TEXT_BYTES) || !style.is_valid() {
         return Err(EditError::OutOfRange);
     }
     let pos = usize::try_from(position).map_err(|_| EditError::OutOfRange)?;
@@ -188,19 +272,22 @@ pub fn replace_block(edits: &mut PageEdits, position: u32, block_id: String, ori
     {
         return Err(EditError::OutOfRange);
     }
-    let before = edits.text.as_deref().and_then(|t| t.get(instance, &block_id)).map(|e| e.new_text.clone());
-    if before == new_text {
+    let existing = edits.text.as_deref().and_then(|t| t.get(instance, &block_id));
+    let before = existing.map(|e| e.new_text.clone());
+    let before_style = existing.map(|e| e.style.clone()).unwrap_or_default();
+    if before == new_text && before_style == style {
         return Ok(false);
     }
     // Enforce live entry count and total byte budgets before mutating.
     if let Some(ref next_text) = new_text {
-        let existing_len = before.as_ref().map_or(0, String::len);
+        let existing_len = before.as_ref().map_or(0, String::len) + before_style.heap_bytes();
+        let next_len = next_text.len() + style.heap_bytes();
         let current_count = edits.text.as_deref().map_or(0, |t| t.entries.len());
         let current_bytes = edits.text.as_deref().map_or(0, |t| t.total_bytes);
         if before.is_none() && current_count >= MAX_TEXT_EDITS {
             return Err(EditError::HistoryFull);
         }
-        if current_bytes.saturating_sub(existing_len).saturating_add(next_text.len()) > MAX_TOTAL_TEXT_EDIT_BYTES {
+        if current_bytes.saturating_sub(existing_len).saturating_add(next_len) > MAX_TOTAL_TEXT_EDIT_BYTES {
             return Err(EditError::HistoryFull);
         }
     }
@@ -213,6 +300,8 @@ pub fn replace_block(edits: &mut PageEdits, position: u32, block_id: String, ori
         original_hash,
         before,
         after: new_text,
+        before_style,
+        after_style: style,
     };
     edits.commit(Step::Text(Box::new(step)), None)?;
     Ok(true)
@@ -230,8 +319,9 @@ pub(super) fn can_apply(edits: &PageEdits, step: &TextStep) -> bool {
     if existing.is_none() && current_count >= MAX_TEXT_EDITS {
         return false;
     }
-    let existing_len = existing.map_or(0, |e| e.new_text.len());
-    current_bytes.saturating_sub(existing_len).saturating_add(after.len()) <= MAX_TOTAL_TEXT_EDIT_BYTES
+    let existing_len = existing.map_or(0, |e| e.new_text.len() + e.style.heap_bytes());
+    let after_len = after.len() + step.after_style.heap_bytes();
+    current_bytes.saturating_sub(existing_len).saturating_add(after_len) <= MAX_TOTAL_TEXT_EDIT_BYTES
 }
 
 /// Builds the forward v5 [`JournalOp`] for a newly committed [`TextStep`].
@@ -244,6 +334,9 @@ pub(super) fn journal_op(edits: &PageEdits, step: &TextStep, by: AuthorName) -> 
             block_id: step.block_id.clone(),
             original_hash,
             new_text: new_text.clone(),
+            font: step.after_style.font.clone(),
+            font_size_tenths: step.after_style.font_size_tenths,
+            color_rgb: step.after_style.color_rgb,
             by,
         })),
         None => Some(JournalOp::Text(TextOp::Clear {
@@ -255,7 +348,7 @@ pub(super) fn journal_op(edits: &PageEdits, step: &TextStep, by: AuthorName) -> 
     }
 }
 
-/// Mixes active staged text edits into `hash` so `order_mark` changes whenever visible page text changes.
+/// Mixes active staged text edits into `hash` so `order_mark` changes whenever visible page text or style changes.
 pub(super) fn hash_active(edits: &PageEdits, hash: &mut crc32fast::Hasher) {
     let Some(store) = edits.text.as_deref() else {
         return;
@@ -273,6 +366,15 @@ pub(super) fn hash_active(edits: &PageEdits, hash: &mut crc32fast::Hasher) {
             hash.update(&entry.original_hash);
             hash.update(&(entry.new_text.len() as u64).to_le_bytes());
             hash.update(entry.new_text.as_bytes());
+            if let Some(ref font) = entry.style.font {
+                hash.update(&[1]);
+                hash.update(&(font.len() as u32).to_le_bytes());
+                hash.update(font.as_bytes());
+            } else {
+                hash.update(&[0]);
+            }
+            hash.update(&entry.style.font_size_tenths.unwrap_or(0).to_le_bytes());
+            hash.update(&entry.style.color_rgb.unwrap_or(u32::MAX).to_le_bytes());
         }
     }
 }
@@ -289,6 +391,7 @@ pub(super) fn apply(edits: &mut PageEdits, step: TextStep) -> TextStep {
                 block_id: step.block_id.clone(),
                 original_hash: step.original_hash,
                 new_text: new_text.clone(),
+                style: step.after_style.clone(),
             });
         }
         None => {
@@ -308,6 +411,8 @@ pub(super) fn apply(edits: &mut PageEdits, step: TextStep) -> TextStep {
         original_hash: step.original_hash,
         before: step.after,
         after: step.before,
+        before_style: step.after_style,
+        after_style: step.before_style,
     }
 }
 
@@ -319,15 +424,23 @@ pub(super) fn apply_op(edits: &mut PageEdits, op: &TextOp) -> bool {
             block_id,
             original_hash,
             new_text,
+            font,
+            font_size_tenths,
+            color_rgb,
             by,
         } => {
             let Some(hash) = parse_hash_hex(original_hash) else {
                 return false;
             };
+            let style = TextStyleOverride {
+                font: font.clone(),
+                font_size_tenths: *font_size_tenths,
+                color_rgb: *color_rgb,
+            };
             edits.acting = (*by).into();
             edits.may_push_owner = true;
             // SF2: Reject forged no-op Replace ops (live edits never journal a no-op).
-            replace_block(edits, *position, block_id.clone(), hash, Some(new_text.clone())) == Ok(true)
+            replace_block_with_style(edits, *position, block_id.clone(), hash, Some(new_text.clone()), style) == Ok(true)
         }
         TextOp::Clear {
             position,
@@ -390,6 +503,15 @@ pub(crate) fn redacted_record(edits: &PageEdits) -> crate::record::EditsRecord {
 /// Returns all staged `(block_id, new_text)` overrides on active page `position` (0-based) in O(log E + K).
 #[must_use]
 pub fn staged_for_position(edits: &PageEdits, position: u32) -> Vec<(String, String)> {
+    staged_for_position_styled(edits, position)
+        .into_iter()
+        .map(|(id, text, _)| (id, text))
+        .collect()
+}
+
+/// Returns all staged `(block_id, new_text, style)` overrides on active page `position` (0-based) in O(log E + K).
+#[must_use]
+pub fn staged_for_position_styled(edits: &PageEdits, position: u32) -> Vec<(String, String, TextStyleOverride)> {
     let Some(store) = edits.text.as_deref() else {
         return Vec::new();
     };
@@ -400,7 +522,7 @@ pub fn staged_for_position(edits: &PageEdits, position: u32) -> Vec<(String, Str
         .entries
         .range((inst, String::new())..)
         .take_while(|((k, _), _)| *k == inst)
-        .map(|(_, e)| (e.block_id.clone(), e.new_text.clone()))
+        .map(|(_, e)| (e.block_id.clone(), e.new_text.clone(), e.style.clone()))
         .collect()
 }
 
@@ -426,6 +548,7 @@ pub fn for_save(edits: &PageEdits) -> Vec<(u32, Vec<TextReplacement>)> {
                 block_id: e.block_id.clone(),
                 original_hash: e.original_hash,
                 new_text: e.new_text.clone(),
+                style: e.style.clone(),
             })
             .collect();
         if !repls.is_empty() {
@@ -460,6 +583,7 @@ pub fn for_selected_positions(edits: &PageEdits, selected_positions: &[u32]) -> 
                 block_id: e.block_id.clone(),
                 original_hash: e.original_hash,
                 new_text: e.new_text.clone(),
+                style: e.style.clone(),
             })
             .collect();
         if !repls.is_empty() {
@@ -477,7 +601,7 @@ pub(super) fn prune_unreachable(edits: &mut PageEdits, reachable: &HashSet<PageI
     let before = store.entries.len();
     store.entries.retain(|(inst, _), _| reachable.contains(inst));
     if store.entries.len() != before {
-        store.total_bytes = store.entries.values().map(|e| e.new_text.len()).sum();
+        store.total_bytes = store.entries.values().map(|e| e.new_text.len() + e.style.heap_bytes()).sum();
         if store.is_empty() {
             edits.text = None;
         }
@@ -547,12 +671,12 @@ pub(super) fn saved(edits: &mut PageEdits, own_pages_at: Option<(u16, Option<&[u
             if let Some(&new_pos) = active_pos.get(&entry.instance) {
                 entry.source = 0;
                 entry.page = new_pos;
-                total_bytes = total_bytes.saturating_add(entry.new_text.len());
+                total_bytes = total_bytes.saturating_add(entry.new_text.len() + entry.style.heap_bytes());
                 keep.insert(key, entry);
             } else if let Some((new_src, new_page)) = remap_deleted(entry.source, entry.page) {
                 entry.source = new_src;
                 entry.page = new_page;
-                total_bytes = total_bytes.saturating_add(entry.new_text.len());
+                total_bytes = total_bytes.saturating_add(entry.new_text.len() + entry.style.heap_bytes());
                 keep.insert(key, entry);
             }
         }
@@ -623,6 +747,9 @@ pub(super) fn to_records(edits: &PageEdits) -> Vec<TextEditRecord> {
             block_id: e.block_id.clone(),
             original_hash: format_hash_hex(e.original_hash),
             new_text: e.new_text.clone(),
+            font: e.style.font.clone(),
+            font_size_tenths: e.style.font_size_tenths,
+            color_rgb: e.style.color_rgb,
         })
         .collect()
 }
@@ -641,6 +768,7 @@ pub(super) fn from_records(records: &[TextEditRecord]) -> Option<Box<TextEdits>>
             block_id: rec.block_id.clone(),
             original_hash: parse_hash_hex(&rec.original_hash).unwrap_or([0; 8]),
             new_text: rec.new_text.clone(),
+            style: rec.style(),
         });
     }
     Some(Box::new(store))
@@ -648,7 +776,12 @@ pub(super) fn from_records(records: &[TextEditRecord]) -> Option<Box<TextEdits>>
 
 /// Exact heap byte accounting for a serialized [`TextStepRecord`] matching `TextStep::held_bytes()`.
 pub(crate) fn step_record_held_bytes(rec: &TextStepRecord) -> u64 {
-    (size_of::<TextStep>() + rec.block_id.len() + rec.before.as_ref().map_or(0, String::len) + rec.after.as_ref().map_or(0, String::len)) as u64
+    (size_of::<TextStep>()
+        + rec.block_id.len()
+        + rec.before.as_ref().map_or(0, String::len)
+        + rec.after.as_ref().map_or(0, String::len)
+        + rec.before_font.as_ref().map_or(0, String::len)
+        + rec.after_font.as_ref().map_or(0, String::len)) as u64
 }
 
 /// Validates a [`TextStepRecord`] against file/added page bounds and byte limits.
@@ -665,6 +798,10 @@ pub(crate) fn step_record_fits(rec: &TextStepRecord, file_pages: u32, added: &[A
         && parse_hash_hex(&rec.original_hash).is_some()
         && rec.before.as_deref().is_none_or(|s| s.len() <= MAX_EDIT_TEXT_BYTES)
         && rec.after.as_deref().is_none_or(|s| s.len() <= MAX_EDIT_TEXT_BYTES)
+        && rec.before_style().is_valid()
+        && rec.after_style().is_valid()
+        && (rec.before.is_some() || rec.before_style().is_empty())
+        && (rec.after.is_some() || rec.after_style().is_empty())
 }
 
 /// Validates all live [`TextEditRecord`]s on an untrusted v5 checkpoint (bounds, uniqueness, total bytes).
@@ -680,17 +817,19 @@ pub(crate) fn records_fit(records: &[TextEditRecord], file_pages: u32, added: &[
         } else {
             added.get(usize::from(rec.source) - 1).is_some_and(|a| rec.page < a.page_count)
         };
+        let style = rec.style();
         if !page_ok
             || rec.instance.get() > MAX_INSTANCE_ID
             || rec.block_id.is_empty()
             || rec.block_id.len() > MAX_BLOCK_ID_BYTES
             || parse_hash_hex(&rec.original_hash).is_none()
             || rec.new_text.len() > MAX_EDIT_TEXT_BYTES
+            || !style.is_valid()
             || !seen.insert((rec.instance, rec.block_id.as_str()))
         {
             return false;
         }
-        total_bytes = total_bytes.saturating_add(rec.new_text.len());
+        total_bytes = total_bytes.saturating_add(rec.new_text.len() + style.heap_bytes());
         if total_bytes > MAX_TOTAL_TEXT_EDIT_BYTES {
             return false;
         }
@@ -1011,6 +1150,9 @@ mod tests {
                 block_id: "blk-a".into(),
                 original_hash: format_hash_hex(H1),
                 new_text: "v1".into(),
+                font: None,
+                font_size_tenths: None,
+                color_rgb: None,
                 by: Author::Owner.into(),
             }
         ));
@@ -1022,6 +1164,9 @@ mod tests {
                     block_id: "blk-a".into(),
                     original_hash: format_hash_hex(H2),
                     new_text: "v2".into(),
+                    font: None,
+                    font_size_tenths: None,
+                    color_rgb: None,
                     by: Author::Owner.into(),
                 }
             ),
@@ -1044,11 +1189,43 @@ mod tests {
                     block_id: "blk-a".into(),
                     original_hash: format_hash_hex(H2),
                     new_text: "v2".into(),
+                    font: None,
+                    font_size_tenths: None,
+                    color_rgb: None,
                     by: Author::Owner.into(),
                 }
             ),
             "mismatched hash after Clear with H1 still in undo must be rejected"
         );
         assert!(validate_edits(&h_edits.to_record()).is_ok());
+
+        // 13. Style override round-trip (font, size, colour) through undo/redo, v5 journal replay, and bounds checks.
+        let mut s_edits = PageEdits::new(1);
+        s_edits.journal_from_now();
+        let st1 = TextStyleOverride {
+            font: Some("F2".into()),
+            font_size_tenths: Some(165),
+            color_rgb: Some(0xDC_26_26),
+        };
+        assert_eq!(
+            replace_block_with_style(&mut s_edits, 0, "blk-s".into(), H1, Some("Styled".into()), st1.clone()),
+            Ok(true)
+        );
+        let ops = s_edits.journal_waiting().unwrap().1.to_vec();
+        let rec = s_edits.to_record();
+        validate_edits(&rec).expect("styled v5 checkpoint validates");
+        let (replayed, _) = PageEdits::replay(1, None, &ops).unwrap();
+        assert_eq!(replayed.to_record(), rec);
+        let for_save_items = for_save(&replayed);
+        assert_eq!(for_save_items[0].1[0].style, st1);
+        // Out-of-bounds style values fail closed.
+        let bad_sz = TextStyleOverride {
+            font_size_tenths: Some(10),
+            ..TextStyleOverride::default()
+        };
+        assert_eq!(
+            replace_block_with_style(&mut s_edits, 0, "blk-s".into(), H1, Some("X".into()), bad_sz),
+            Err(EditError::OutOfRange)
+        );
     }
 }

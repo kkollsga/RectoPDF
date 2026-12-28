@@ -29,7 +29,7 @@ pub(crate) fn stand_in_plan(reader: &mut Reader, file: &Path, source_page: u32) 
     }
     let position = reader
         .visible_pages(doc)
-        .find(|&position| doc.map.file_of(position).is_some_and(|(of, page)| of == file && page == source_page))?;
+        .find(|&position| doc.file_of(position).is_some_and(|(of, page)| of == file && page == source_page))?;
     let (preview_scale, rect) = reader.preview_rect(doc, position, scale)?;
     let paper = reader.paper;
     let generation = reader.work.fresh_generation();

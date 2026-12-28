@@ -21,8 +21,9 @@ impl Inner {
         }
     }
 
-    /// Ends the socket, on the way out. Returns at once.
+    /// Ends the socket and cleans up transient text-editor previews on the way out. Returns at once.
     pub fn shutdown(&self) {
+        self.tools.text_editor().shutdown();
         if let Some(stopper) = lock(&self.serving.stopper).take() {
             stopper.stop();
         }
@@ -116,8 +117,9 @@ impl Inner {
                     super::running::ended(&flushing.core);
                 });
                 let outcome = within_patience(&inner.life, &inner.core, &receiver);
-                let written = matches!(outcome, Some(Ok(_))) || !inner.saver.store.holds_the_record();
-                let unsaved_tabs = inner.host.session.unsaved_tabs().len();
+                let has_dirty_draft = inner.tools.text_editor().has_dirty_draft();
+                let written = (matches!(outcome, Some(Ok(_))) || !inner.saver.store.holds_the_record()) && !has_dirty_draft;
+                let unsaved_tabs = inner.host.session.unsaved_tabs().len().max(usize::from(has_dirty_draft));
                 let out = inner.life.step(Event::QuitWritten { written, unsaved_tabs });
                 inner.carry_out(out);
             })

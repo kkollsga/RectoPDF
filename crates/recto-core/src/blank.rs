@@ -11,6 +11,7 @@ use recto_platform::FileStamp;
 use std::collections::HashMap;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 /// Minimum valid PDF page dimension in points.
@@ -271,8 +272,10 @@ pub fn ensure_blank_file(dir: &Path, width_pt: f32, height_pt: f32) -> std::io::
     {
         return Ok(path);
     }
+    static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+    let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
     let tmp = dir.join(format!(
-        ".tmp-blank-{}-{}.tmp",
+        ".tmp-blank-{}-{seq}-{}.tmp",
         std::process::id(),
         std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos())
     ));
@@ -421,5 +424,29 @@ mod tests {
         }
         let sources = HashMap::new();
         assert_eq!(median_for_slots(&slots, &sources), [700.0, 700.0]);
+    }
+
+    /// Failure: concurrent same-process calls to `ensure_blank_file` within the same microsecond collided on
+    /// `.tmp-blank-{pid}-{nanos}.tmp` and failed with `EEXIST` (`policy_guards` parallel walk).
+    #[test]
+    fn ensure_blank_file_handles_concurrent_same_process_materialization() {
+        let dir = recto_platform::fresh::create_process_exit_dir(&std::env::temp_dir(), "recto-blank-race-", "").unwrap();
+        let barrier = std::sync::Barrier::new(16);
+        std::thread::scope(|s| {
+            let mut handles = Vec::new();
+            for _ in 0..16 {
+                let d = dir.as_path();
+                let b = &barrier;
+                handles.push(s.spawn(move || {
+                    b.wait();
+                    ensure_blank_file(d, 612.0, 792.0)
+                }));
+            }
+            for h in handles {
+                let path = h.join().unwrap().expect("concurrent ensure_blank_file must never collide on temp filename");
+                assert!(path.is_file());
+            }
+        });
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

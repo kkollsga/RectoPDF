@@ -2277,7 +2277,7 @@ null
 {"cmd":"page_duplicate"}
   refused cmd=unknown code=bad_command
 {"cmd":"text_edit_blocks","page":1}
-  reply {"cmd":"text_edit_blocks","data":{"blocks":[],"count":0,"page":1,"tab":"#4"},"ok":true,"v":1}
+  reply {"cmd":"text_edit_blocks","data":{"addable_fonts":[],"blocks":[],"count":0,"page":1,"tab":"#4","untrusted":{"available_fonts":[]}},"ok":true,"v":1}
   events 
   words "Page 1: 0 text block(s) (0 editable)."
 {"cmd":"text_edit_blocks","tab":"#2","page":3}

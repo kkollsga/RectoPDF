@@ -723,6 +723,128 @@ pub(crate) const ROWS: &[Spec] = &[
         client_wait_s: 35,
         ..BASE
     },
+    Spec {
+        name: "qa text-edit-click",
+        tag: "qa_drive",
+        group: GROUP_QA,
+        access: Access::At(Level::Full),
+        summary: "Clicks a text block by anchor ID (`blk-...`) in Edit Text mode, as the person on a test's own files.",
+        args: &[
+            Arg {
+                key: "value",
+                flag: None,
+                kind: Kind::Text,
+                required: true,
+                help: "Block anchor ID (`blk-...`).",
+            },
+            Arg {
+                key: "tab",
+                flag: Some("--tab"),
+                kind: Kind::Tab,
+                required: false,
+                help: "The tab you mean it for. Refused if the window shows another.",
+            },
+        ],
+        fixed: &[("verb", "text_edit_click")],
+        data: "`qa state`'s `app`, with `text_editor` and `acted_on_tab`.",
+        examples: &["recto qa text-edit-click blk-0123456789abcdef"],
+        client_wait_s: 35,
+        ..BASE
+    },
+    Spec {
+        name: "qa text-edit-type",
+        tag: "qa_drive",
+        group: GROUP_QA,
+        access: Access::At(Level::Full),
+        summary: "Types text into the active in-place text draft, as the person on a test's own files.",
+        args: &[
+            Arg {
+                key: "value",
+                flag: None,
+                kind: Kind::Text,
+                required: true,
+                help: "UTF-8 text to insert at the caret.",
+            },
+            Arg {
+                key: "tab",
+                flag: Some("--tab"),
+                kind: Kind::Tab,
+                required: false,
+                help: "The tab you mean it for. Refused if the window shows another.",
+            },
+        ],
+        fixed: &[("verb", "text_edit_type")],
+        data: "`qa state`'s `app`, with `text_editor` and `acted_on_tab`.",
+        examples: &["recto qa text-edit-type \"Updated text\""],
+        client_wait_s: 35,
+        ..BASE
+    },
+    Spec {
+        name: "qa text-edit-key",
+        tag: "qa_drive",
+        group: GROUP_QA,
+        access: Access::At(Level::Full),
+        summary: "Presses a key (`left`, `right`, `up`, `down`, `backspace`, `delete`, `return`, `escape`, `select_all`, `undo`, `redo`) in the active text draft, as the person on a test's own files.",
+        args: &[
+            Arg {
+                key: "value",
+                flag: None,
+                kind: Kind::Text,
+                required: true,
+                help: "Key name with optional `:shift`, `:cmd`, `:alt`.",
+            },
+            Arg {
+                key: "tab",
+                flag: Some("--tab"),
+                kind: Kind::Tab,
+                required: false,
+                help: "The tab you mean it for. Refused if the window shows another.",
+            },
+        ],
+        fixed: &[("verb", "text_edit_key")],
+        data: "`qa state`'s `app`, with `text_editor` and `acted_on_tab`.",
+        examples: &["recto qa text-edit-key select_all"],
+        client_wait_s: 35,
+        ..BASE
+    },
+    Spec {
+        name: "qa text-edit-commit",
+        tag: "qa_drive",
+        group: GROUP_QA,
+        access: Access::At(Level::Full),
+        summary: "Commits the active in-place text draft through the shared text-edit executor, as the person on a test's own files.",
+        args: &[Arg {
+            key: "tab",
+            flag: Some("--tab"),
+            kind: Kind::Tab,
+            required: false,
+            help: "The tab you mean it for. Refused if the window shows another.",
+        }],
+        fixed: &[("verb", "text_edit_commit"), ("value", "commit")],
+        data: "`qa state`'s `app`, with `text_editor` and `acted_on_tab`.",
+        examples: &["recto qa text-edit-commit"],
+        client_wait_s: 35,
+        ..BASE
+    },
+    Spec {
+        name: "qa text-edit-cancel",
+        tag: "qa_drive",
+        group: GROUP_QA,
+        access: Access::At(Level::Full),
+        summary: "Cancels the active in-place text draft without creating a history step, as the person on a test's own files.",
+        args: &[Arg {
+            key: "tab",
+            flag: Some("--tab"),
+            kind: Kind::Tab,
+            required: false,
+            help: "The tab you mean it for. Refused if the window shows another.",
+        }],
+        fixed: &[("verb", "text_edit_cancel"), ("value", "cancel")],
+        data: "`qa state`'s `app`, with `text_editor` and `acted_on_tab`.",
+        examples: &["recto qa text-edit-cancel"],
+        client_wait_s: 35,
+        ..BASE
+    },
 ];
 
 /// These rows' verbs in the table ([`super::verbs`]): what kind each is, and the host's area that answers it.
@@ -769,4 +891,9 @@ pub(super) const VERBS: &[QaVerb] = &[
     verb("thumb_drop_pdf", Person, Some(Sidebar)),
     verb("thumb_key", Person, Some(Sidebar)),
     verb("thumb_context", Person, Some(Sidebar)),
+    verb("text_edit_click", Person, Some(Pointer)),
+    verb("text_edit_type", Person, Some(Pointer)),
+    verb("text_edit_key", Person, Some(Pointer)),
+    verb("text_edit_commit", Person, Some(Pointer)),
+    verb("text_edit_cancel", Person, Some(Pointer)),
 ];

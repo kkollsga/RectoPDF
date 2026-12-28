@@ -29,6 +29,18 @@ impl Inner {
         if !updates::takes_input_now(self.life.window_interactive(), &id) {
             return HostAction::None;
         }
+        // Single Rust decision point for Menu, Panel, Keyboard shortcuts, AND Palette (Astra M4 Blocking #2):
+        // commits or warns on any active text draft before transitioning out of Edit Text / Edit Mode, deferring exit until commit succeeds.
+        if super::controls::handle_text_outcome(
+            &self.window,
+            &self.core,
+            &*self.listener,
+            super::person::Person::of(self),
+            self.tools.text_editor(),
+            crate::text_editor::commit_before_menu(self.tools.text_editor(), &id),
+        ) {
+            return HostAction::None;
+        }
         let parts = super::row_parts::RowParts::of(self);
         super::menu_rows::row_in(&parts, &id).map_or(HostAction::None, |row| super::menu_rows::by_person(&parts, row))
     }
@@ -75,7 +87,7 @@ impl Inner {
 
     /// Whether Save does anything now: the tab showing has unsaved edits and isn't being saved.
     pub fn can_save(&self) -> bool {
-        super::saving::can_save(&self.published, &self.life, self.core.lane())
+        super::saving::can_save(&self.published, &self.life, self.core.lane(), self.tools.text_editor().dirty_draft_tab())
     }
 
     /// The menu bar as it stands, as recto-app's lists: what `AppCore::menu_bar` converts, and the palette lists.

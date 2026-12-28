@@ -234,9 +234,13 @@ fn blocks_lists_running_headers_and_body_and_wraps_text_in_untrusted() {
     assert_eq!(header["kind"], "header");
     assert_eq!(header["editable"], true);
     assert_eq!(header["staged"], false);
-    // Top-level block fields must not duplicate text outside `untrusted`.
+    // Top-level block fields must not duplicate PDF-derived text or font names outside `untrusted` (Rule 6 / M4 S7).
     assert!(header.get("text").is_none());
     assert!(header.get("original_text").is_none());
+    assert!(header.get("font").is_none());
+    assert!(header["untrusted"]["font"].is_string());
+    assert!(res.get("available_fonts").is_none());
+    assert!(res["untrusted"]["available_fonts"].is_array());
 }
 
 /// Failure: preview/replace allow overflowing text, fail `--chars` editing, or mutate on overflow refusal.

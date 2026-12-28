@@ -90,6 +90,8 @@ pub(super) fn check_drive_value(verb: &str, value: &str) -> Result<(), AgentErro
             value == "toggle"
                 || value == "edit_mode.enter"
                 || value == "edit_mode.done"
+                || value == "edit_tool.pages"
+                || value == "edit_tool.text"
                 || value.starts_with("pages.")
                 || value.starts_with("paper.")
                 || value.starts_with("view.")
@@ -109,6 +111,35 @@ pub(super) fn check_drive_value(verb: &str, value: &str) -> Result<(), AgentErro
             let mut parts = value.split(':');
             parts.next().is_some_and(|k| matches!(k, "up" | "down" | "delete" | "escape")) && parts.all(|m| m == "shift")
         }
+        "text_edit_click" => value
+            .strip_prefix("blk-")
+            .is_some_and(|hex| hex.len() == 16 && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))),
+        "text_edit_type" => value.len() <= 4096,
+        "text_edit_key" => {
+            let mut parts = value.split(':');
+            parts.next().is_some_and(|k| {
+                matches!(
+                    k,
+                    "left"
+                        | "right"
+                        | "up"
+                        | "down"
+                        | "backspace"
+                        | "delete"
+                        | "return"
+                        | "escape"
+                        | "home"
+                        | "end"
+                        | "undo"
+                        | "redo"
+                        | "select_all"
+                        | "cut"
+                        | "copy"
+                )
+            }) && parts.all(|m| matches!(m, "shift" | "cmd" | "alt"))
+        }
+        "text_edit_commit" => value == "commit",
+        "text_edit_cancel" => value == "cancel",
         "thumb_context" => value.split_once(':').is_some_and(|(page, id)| {
             page.parse::<u32>().is_ok()
                 && matches!(

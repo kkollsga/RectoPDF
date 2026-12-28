@@ -25,7 +25,7 @@ pub(crate) fn pages_on_show(reader: &mut Reader) -> Option<(Vec<(std::path::Path
     if doc.drawing.problem.is_some() || reader.viewport.height <= 0.0 {
         return None;
     }
-    let pages: Vec<(std::path::PathBuf, u32)> = reader.visible_pages(doc).filter_map(|page| doc.map.source(page)).collect();
+    let pages: Vec<(std::path::PathBuf, u32)> = reader.visible_pages(doc).filter_map(|page| doc.source(page)).collect();
     (!pages.is_empty()).then(|| (pages, reader.work.fresh_generation()))
 }
 
@@ -132,7 +132,7 @@ pub(super) fn plan(reader: &mut Reader, tab: u32, urgency: Urgency) -> Option<Jo
         }
     };
     let (page, kind) = kind;
-    let (file, source_page) = reader.docs.views.get(&tab)?.map.source(page)?;
+    let (file, source_page) = reader.docs.views.get(&tab)?.source(page)?;
     let generation = reader.work.fresh_generation();
     Some(JobPlan {
         tab,

@@ -1,7 +1,7 @@
 //! **The snapshot tool's place in the menu bar and the panel.** What the tool does is `recto-ffi`'s `snapshot_tool` for now; its items are here, with the rest of the menus, so the
 //! menu bar is whole in one place.
 
-use crate::menus::{MenuEntry, MenuModel, PanelItem, PanelModel, PanelSection};
+use crate::menus::{MenuEntry, MenuModel, PanelItem, PanelModel, PanelSection, panel_style};
 
 /// The menu's and the panel's id for the tool.
 pub const TOGGLE_ID: &str = "tools.snapshot";
@@ -52,14 +52,30 @@ pub fn tools_menu(snapshot_on: bool) -> MenuModel {
 
 /// The panel's tools, above its view options. The panel holds tools while reading (owner, 2026-11-07: "The sidebar menu is more for tools, like edit mode etc."), and commands are in the menu bar too (decision 17).
 pub fn tools_section(snapshot_on: bool) -> PanelSection {
+    tools_section_for(snapshot_on, false)
+}
+
+/// Snapshot's panel section, styled as a leading reading action or a trailing edit-mode utility toggle (Astra 2026-12-28).
+pub fn tools_section_for(snapshot_on: bool, edit_mode: bool) -> PanelSection {
     PanelSection {
         title: "Tools".into(),
+        compact_title: "Tools".into(),
         items: vec![PanelItem {
             id: TOGGLE_ID.into(),
             title: SNAPSHOT_TITLE.into(),
+            compact_title: SNAPSHOT_TITLE.into(),
             selected: snapshot_on,
             enabled: true,
+            symbol: if snapshot_on { "camera.fill" } else { "camera" }.into(),
+            help: "Toggle Snapshot (⇧⌘A)".into(),
+            destructive: false,
         }],
+        style: if edit_mode {
+            panel_style::UTILITY_TOGGLE
+        } else {
+            panel_style::LEADING_ACTION
+        }
+        .into(),
     }
 }
 
@@ -67,7 +83,7 @@ pub fn tools_section(snapshot_on: bool) -> PanelSection {
 pub fn add_to_panel(panel: &mut PanelModel, snapshot_on: bool, edit_mode: bool) {
     if panel.open {
         let at = usize::from(edit_mode).min(panel.sections.len());
-        panel.sections.insert(at, tools_section(snapshot_on));
+        panel.sections.insert(at, tools_section_for(snapshot_on, edit_mode));
     }
 }
 

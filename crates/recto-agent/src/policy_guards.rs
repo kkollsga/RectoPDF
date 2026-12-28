@@ -470,6 +470,9 @@ pub(crate) fn every_command() -> Vec<Command> {
             page: 1,
             text: "Hello".into(),
             chars: None,
+            font: None,
+            size: None,
+            color: None,
         }),
         Command::from(crate::commands::text_edit::TextEditReplace {
             tab: tab(),
@@ -477,11 +480,16 @@ pub(crate) fn every_command() -> Vec<Command> {
             page: 1,
             text: "Hello".into(),
             chars: None,
+            font: None,
+            size: None,
+            color: None,
+            expected_instance: None,
         }),
         Command::from(crate::commands::text_edit::TextEditDelete {
             tab: tab(),
             block: "blk-0123456789abcdef".into(),
             page: 1,
+            expected_instance: None,
         }),
         Command::from(crate::commands::contents::ContentsFold { entry: 0, tab: tab() }),
         Command::from(crate::commands::contents::ContentsShow {

@@ -71,10 +71,8 @@ pub fn page_editor_view(core: &Arc<AppCore>) -> PageEditorView {
 
 #[uniffi::export]
 pub fn page_editor_thumbs(core: &Arc<AppCore>, first: u32, count: u32, max_edge: u16) -> Vec<PageThumbRow> {
-    core.inner
-        .tools
-        .page_editor()
-        .thumbs_for_engine(&core.inner.panes.reading_engine(&core.inner.engine), first, count, max_edge)
+    let eng = core.inner.panes.reading_engine(&core.inner.engine);
+    core.inner.tools.page_editor().thumbs_for_engine(&eng, first, count, max_edge)
 }
 
 #[uniffi::export]
@@ -85,4 +83,19 @@ pub fn page_editor_context_menu(core: &Arc<AppCore>, page: u32) -> Vec<MenuEntry
 #[uniffi::export]
 pub fn page_editor_take_clipboard_offer(core: &Arc<AppCore>) -> Option<PageClipboardOffer> {
     core.inner.tools.page_editor().take_clipboard_offer()
+}
+
+#[uniffi::export]
+pub fn text_editor_overlay_json(core: &Arc<AppCore>) -> String {
+    core.inner.tools.text_editor().overlay_json()
+}
+
+#[uniffi::export]
+pub fn text_editor_take_clipboard(core: &Arc<AppCore>) -> Option<String> {
+    core.inner.tools.text_editor().take_clipboard_text()
+}
+
+#[uniffi::export]
+pub fn text_editor_font_bytes(core: &Arc<AppCore>, font_key: String) -> Option<Vec<u8>> {
+    core.inner.tools.text_editor().font_bytes(&font_key)
 }

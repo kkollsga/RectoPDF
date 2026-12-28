@@ -56,6 +56,32 @@ extension QAChannel {
         case "hover":
             controller?.sidebar.setHover(value == "none" ? nil : Int(value))
             return true
+        case "text_edit_click":
+            _ = delegate.core.act(action: .textEdit(op: "click_block", text: value, x: 0, y: 0, flags: 0))
+            controller?.readingPane.syncTextEditorOverlay(forceRedraw: true)
+            return true
+        case "text_edit_type":
+            _ = delegate.core.act(action: .textEdit(op: "insert", text: value, x: -1, y: -1, flags: 0))
+            controller?.readingPane.syncTextEditorOverlay(forceRedraw: true)
+            return true
+        case "text_edit_key":
+            let parts = value.split(separator: ":")
+            let key = String(parts.first ?? "")
+            var flags: UInt32 = 0
+            if parts.contains("shift") { flags |= 1 }
+            if parts.contains("cmd") { flags |= 2 }
+            if parts.contains("alt") { flags |= 4 }
+            _ = delegate.core.act(action: .textEdit(op: "key", text: key, x: 0, y: 0, flags: flags))
+            controller?.readingPane.syncTextEditorOverlay(forceRedraw: true)
+            return true
+        case "text_edit_commit":
+            _ = delegate.core.act(action: .textEdit(op: "commit", text: "", x: 0, y: 0, flags: 0))
+            controller?.readingPane.syncTextEditorOverlay(forceRedraw: true)
+            return true
+        case "text_edit_cancel":
+            _ = delegate.core.act(action: .textEdit(op: "cancel", text: "", x: 0, y: 0, flags: 0))
+            controller?.readingPane.syncTextEditorOverlay(forceRedraw: true)
+            return true
         default:
             return nil
         }

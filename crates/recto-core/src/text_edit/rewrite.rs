@@ -5,13 +5,14 @@ use super::fonts::FallbackFontSubset;
 use super::inspect::{
     DecodedPage, SavedTextState, compute_saved_states_at, inspect_decoded_page, inspect_decoded_page_with_obstacles, page_resources_and_fonts_checked,
 };
-use super::model::{EditableBlock, OpSpan, PdfRect, ReflowLayout, TextColor, TextEditError, TextReplacement};
-use super::reflow::reflow_block;
+use super::model::{EditableBlock, OpSpan, PdfRect, ReflowLayout, TextColor, TextEditError, TextReplacement, TextStyle};
+use super::reflow::reflow_block_with_style;
+use super::style_fonts::{ResolvedFont, alloc_fresh_font_name, can_allocate_new_fonts, resolve_override_font, write_standard_14_font_dict};
 use flate2::Compression;
 use flate2::write::ZlibEncoder;
 use lopdf::content::{Content, Operation};
 use lopdf::{Dictionary, IndexedReader, Object, ObjectId, Stream, StringFormat};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io::Write as _;
 
 /// Result of applying verified text replacements to one page: updated copy-on-write page dictionary.
@@ -30,16 +31,17 @@ pub enum ContentStreamRef {
 }
 
 /// Overlay produced by applying verified text replacements to a page: provenance-tagged `/Contents` entries
-/// and an optional newly embedded fallback font resource `(name, type0_object_id)`.
+/// and any newly allocated font resources `(resource_name, font_object_id)` (fallback subset and/or explicitly
+/// added Standard 14 Type1 fonts). Empty when reusing existing PDF fonts.
 pub struct TextOverlay {
     pub streams: Vec<ContentStreamRef>,
-    pub fallback_font: Option<(Vec<u8>, ObjectId)>,
+    pub added_fonts: Vec<(Vec<u8>, ObjectId)>,
 }
 
 impl TextOverlay {
     /// Converts `streams` into an own-file `/Contents` `Object` (without remapping).
     #[must_use]
-    pub fn into_own_contents(mut self) -> (Object, Option<(Vec<u8>, ObjectId)>) {
+    pub fn into_own_contents(mut self) -> (Object, Vec<(Vec<u8>, ObjectId)>) {
         let mut refs: Vec<Object> = self
             .streams
             .drain(..)
@@ -49,7 +51,7 @@ impl TextOverlay {
             })
             .collect();
         let contents = if refs.len() == 1 { refs.pop().expect("one") } else { Object::Array(refs) };
-        (contents, self.fallback_font)
+        (contents, self.added_fonts)
     }
 }
 
@@ -67,10 +69,11 @@ pub(crate) fn apply_replacements_overlay<E>(
         by_id.insert(b.id.as_str(), b);
     }
 
-    // Validate EVERY replacement and reflow BEFORE mutating any stream or allocating any PDF object.
+    // Validate EVERY replacement, style override, and reflow BEFORE mutating any stream or allocating any PDF object.
     let mut seen_ids: HashSet<&str> = HashSet::with_capacity(replacements.len());
-    let mut planned: Vec<(&EditableBlock, ReflowLayout)> = Vec::with_capacity(replacements.len());
+    let mut planned: Vec<(&EditableBlock, ReflowLayout, TextStyle, Option<String>)> = Vec::with_capacity(replacements.len());
     let mut fallback_chars: HashSet<char> = HashSet::new();
+    let mut needed_std14: BTreeSet<String> = BTreeSet::new();
 
     for repl in replacements {
         if !seen_ids.insert(repl.block_id.as_str()) {
@@ -85,14 +88,32 @@ pub(crate) fn apply_replacements_overlay<E>(
                 block.refusal.unwrap_or(super::model::EditRefusal::ComplexContentStructure),
             ));
         }
-        let font = page.fonts.fonts.get(&block.style.font_name);
-        let layout = reflow_block(block, font, &repl.new_text)?;
+        let resolved = resolve_override_font(&page.fonts, block, &repl.style)?;
+        let layout = reflow_block_with_style(block, resolved.font_info(), resolved.force_fallback(), &repl.style, &repl.new_text)?;
         if layout.overflow {
             return Err(TextEditError::Overflow {
                 overflow_lines: layout.overflow_lines,
                 overflow_chars: layout.overflow_chars,
             });
         }
+        let mut eff_style = repl.style.effective_style(&block.style);
+        let std14_base = match &resolved {
+            ResolvedFont::ExistingPage { res_name, .. } => {
+                eff_style.font_name = res_name.clone();
+                None
+            }
+            ResolvedFont::AddedStandard14 { base_font, .. } => {
+                // Only allocate the Standard 14 font if at least one non-fallback run uses it.
+                let uses_primary = layout.lines.iter().any(|l| l.runs.iter().any(|r| !r.use_fallback));
+                if uses_primary {
+                    needed_std14.insert(base_font.clone());
+                    Some(base_font.clone())
+                } else {
+                    None
+                }
+            }
+            ResolvedFont::BundledFallback => None,
+        };
         if layout.uses_fallback_font {
             for line in &layout.lines {
                 for run in &line.runs {
@@ -102,28 +123,49 @@ pub(crate) fn apply_replacements_overlay<E>(
                 }
             }
         }
-        planned.push((block, layout));
+        planned.push((block, layout, eff_style, std14_base));
     }
 
     // B9: Verify no planned replacement overlaps another planned replacement, any untouched block, or any obstacle.
-    verify_no_overlap(&planned, &blocks, &seen_ids, &obstacles)?;
+    let overlap_view: Vec<(&EditableBlock, ReflowLayout)> = planned.iter().map(|(b, l, _, _)| (*b, l.clone())).collect();
+    verify_no_overlap(&overlap_view, &blocks, &seen_ids, &obstacles)?;
+
+    let total_new_fonts = needed_std14.len() + usize::from(!fallback_chars.is_empty());
+    if !can_allocate_new_fonts(&page.fonts, total_new_fonts) {
+        return Err(TextEditError::TooComplex("too many font resources to allocate a collision-free font name"));
+    }
+
+    let mut claimed_names: HashSet<Vec<u8>> = HashSet::new();
+    let mut added_fonts: Vec<(Vec<u8>, ObjectId)> = Vec::with_capacity(total_new_fonts);
+    let mut std14_names: HashMap<String, Vec<u8>> = HashMap::with_capacity(needed_std14.len());
+    for base_font in needed_std14 {
+        let res_name = alloc_fresh_font_name(&page.fonts, "RectoS", &mut claimed_names)
+            .ok_or(TextEditError::TooComplex("too many font resources to allocate a collision-free font name"))?;
+        let font_id = write_standard_14_font_dict(&base_font, &mut add_obj).map_err(&mut map_err)?;
+        added_fonts.push((res_name.clone(), font_id));
+        std14_names.insert(base_font, res_name);
+    }
 
     let fallback_font = if !fallback_chars.is_empty() {
         let seed = page.page_id.0;
         let subset = FallbackFontSubset::build(&fallback_chars, seed)?;
-        let res_name = page
-            .fonts
-            .fresh_resource_name()
+        let res_name = alloc_fresh_font_name(&page.fonts, "RectoF", &mut claimed_names)
             .ok_or(TextEditError::TooComplex("too many font resources to allocate a collision-free fallback name"))?;
         let font_id = subset.write_objects(&mut add_obj).map_err(&mut map_err)?;
-        Some((res_name, font_id, subset))
+        added_fonts.push((res_name.clone(), font_id));
+        Some((res_name, subset))
     } else {
         None
     };
 
     let mut stream_edits: HashMap<usize, Vec<(OpSpan, Vec<Operation>)>> = HashMap::new();
-    for (block, layout) in &planned {
-        let emitted = emit_layout_ops(block, layout, fallback_font.as_ref().map(|(n, _, s)| (n.as_slice(), s)));
+    for (block, layout, mut eff_style, std14_base) in planned {
+        if let Some(base) = std14_base
+            && let Some(res_name) = std14_names.get(&base)
+        {
+            eff_style.font_name = res_name.clone();
+        }
+        let emitted = emit_layout_ops(block, &eff_style, &layout, fallback_font.as_ref().map(|(n, s)| (n.as_slice(), s)));
         for (span_idx, span) in block.op_spans.iter().enumerate() {
             let ops = if span_idx == 0 { emitted.clone() } else { Vec::new() };
             stream_edits.entry(span.stream_index).or_default().push((span.clone(), ops));
@@ -163,10 +205,7 @@ pub(crate) fn apply_replacements_overlay<E>(
             return Err(TextEditError::UnreadablePage);
         }
     }
-    Ok(TextOverlay {
-        streams,
-        fallback_font: fallback_font.map(|(n, id, _)| (n, id)),
-    })
+    Ok(TextOverlay { streams, added_fonts })
 }
 
 pub(crate) fn rects_overlap(a: PdfRect, b: PdfRect) -> bool {
@@ -243,9 +282,9 @@ pub fn merge_overlay_into_page_dict(
     page_dict: &mut Dictionary,
     overlay: TextOverlay,
 ) -> Result<(), TextEditError> {
-    let (contents, fallback_font) = overlay.into_own_contents();
+    let (contents, added_fonts) = overlay.into_own_contents();
     page_dict.set("Contents", contents);
-    if let Some((res_name, font_id)) = fallback_font {
+    if !added_fonts.is_empty() {
         let (mut resources, mut fonts) = if let Some((r, orig)) = reader_and_orig {
             page_resources_and_fonts_checked(r, orig)?
         } else {
@@ -253,7 +292,9 @@ pub fn merge_overlay_into_page_dict(
             let f = res.get(b"Font").ok().and_then(|o| o.as_dict().ok()).cloned().unwrap_or_default();
             (res, f)
         };
-        fonts.set(res_name, Object::Reference(font_id));
+        for (res_name, font_id) in added_fonts {
+            fonts.set(res_name, Object::Reference(font_id));
+        }
         resources.set("Font", Object::Dictionary(fonts));
         page_dict.set("Resources", Object::Dictionary(resources));
     }
@@ -391,11 +432,10 @@ fn persistent_state_delta_ops(pre: &SavedTextState, post: &SavedTextState) -> Ve
     ops
 }
 
-fn emit_layout_ops(block: &EditableBlock, layout: &ReflowLayout, fallback: Option<(&[u8], &FallbackFontSubset)>) -> Vec<Operation> {
+fn emit_layout_ops(block: &EditableBlock, style: &TextStyle, layout: &ReflowLayout, fallback: Option<(&[u8], &FallbackFontSubset)>) -> Vec<Operation> {
     if layout.lines.is_empty() {
         return Vec::new();
     }
-    let style = &block.style;
     // B3: Map page-space coordinates & font size back to the active CTM's local coordinate system so
     // translated/scaled CTMs never double-transform the emitted replacement.
     let s = block.geometry.ctm[0].max(1e-4);

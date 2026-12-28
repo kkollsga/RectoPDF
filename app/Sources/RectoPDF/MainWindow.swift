@@ -1092,10 +1092,19 @@ final class BookMark: NSView {
         syncPaneAreas()
         sidebar.update(delegate.core.sidebar())
         home.isHidden = !reader.home
+        sidebar.onTextFormatAction = { [weak self] op, text, flags in
+            guard let self else { return }
+            _ = self.delegate.core.act(action: .textEdit(op: op, text: text, x: 0, y: 0, flags: flags))
+            self.readingPane.syncTextEditorOverlay()
+        }
         for area in paneAreas {
             area.scrollView.isHidden = reader.home
             area.setTint(reader.pageTint)
             area.setHighlightLook(darkColour: reader.highlightDarkColour, lighten: reader.highlightLighten, active: window.isKeyWindow || delegate.isQuiet)
+            area.onTextFormatChanged = { [weak self] fmt in
+                self?.sidebar.updateTextFormat(fmt)
+            }
+            area.syncTextEditorOverlay()
         }
         for edge in paneEdges { edge.isHidden = reader.home }
         fadeNoticeIfItSaysTo()
@@ -1118,7 +1127,10 @@ final class BookMark: NSView {
         Theme.dark = Theme.isDark(root)
         delegate.core.setDarkAppearance(dark: Theme.dark)
         root.layer?.backgroundColor = Theme.margin.cg
-        for area in paneAreas { area.scrollView.backgroundColor = Theme.margin.ns }
+        for area in paneAreas {
+            area.scrollView.backgroundColor = Theme.margin.ns
+            area.syncTextEditorOverlay(forceRedraw: true)
+        }
         for edge in paneEdges { edge.layer?.backgroundColor = Theme.hairline.cg }
         home.layer?.backgroundColor = Theme.margin.cg
         sidebarEdge.layer?.backgroundColor = Theme.hairline.cg

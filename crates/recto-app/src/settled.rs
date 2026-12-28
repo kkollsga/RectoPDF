@@ -307,6 +307,10 @@ fn off_the_session_thread(inner: &Watched<'_>, busy: &mut Vec<String>) {
     if inner.life.update_facts.telling() > 0 {
         busy.push("the updater being told of the launch".to_string());
     }
+    // Off-thread M4 text-edit inspection and unprotected preview materialization workers (Astra M4 Round 2 S8).
+    if inner.tools.text_editor().is_busy() {
+        busy.push("text editing inspection or preview running".to_string());
+    }
     // Its thread goes once it's said how its last query ended, which the session thread takes as Find's news.
     if let Some((run, progress)) = inner.host.session.finder().looking() {
         busy.push(format!("Find looking (run {run}, page {} of {})", progress.pages_done, progress.pages));

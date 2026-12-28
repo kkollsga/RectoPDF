@@ -97,6 +97,8 @@ pub enum UiAction {
     ThumbContext { page: u32, id: String },
     /// Clears the person's page clipboard token when the system pasteboard no longer holds it.
     ClearPageClipboard,
+    /// In-place text editor interaction (`op`: hover, click, click_block, insert, marked, unmark, key, commit, cancel; M4).
+    TextEdit { op: String, text: String, x: f64, y: f64, flags: u32 },
 }
 
 impl UiAction {
@@ -139,6 +141,7 @@ impl UiAction {
             Self::ThumbDropPdf { .. } => "ThumbDropPdf",
             Self::ThumbContext { .. } => "ThumbContext",
             Self::ClearPageClipboard => "ClearPageClipboard",
+            Self::TextEdit { .. } => "TextEdit",
         }
     }
 }
@@ -271,35 +274,21 @@ impl Inner {
                     to_file,
                     serial,
                 };
-                // Nothing to print, a print asked for already, or a command not taken as the app hands off: an answer not understood, which the host
-                // keeps nothing for.
-                let Some(print) = super::printing::chosen(&self.panes.reading_engine(&self.engine), self.tools.printing(), panel) else {
-                    self.core.push(super::CoreCall::Reconcile);
-                    return Acted::NOT_UNDERSTOOD;
-                };
-                self.core.push(super::CoreCall::Reconcile);
-                if !self.tools.printing().taken(super::person::submit(self, print)) {
-                    return Acted::NOT_UNDERSTOOD;
-                }
-                return Acted::DONE;
+                return act_print(
+                    &self.panes.reading_engine(&self.engine),
+                    self.tools.printing(),
+                    &self.core,
+                    super::person::Person::of(self),
+                    panel,
+                );
             }
-            UiAction::SidebarTab { pages } => {
-                if self.tools.page_editor().set_sidebar_tab(pages) {
-                    self.listener.model_changed();
-                }
-                return Acted::DONE;
-            }
+            UiAction::SidebarTab { pages } => return notify_if(self.tools.page_editor().set_sidebar_tab(pages), &*self.listener),
             UiAction::ThumbClick { page, shift, cmd } => {
                 let goto = self.tools.page_editor().click(page, shift, cmd);
                 self.listener.model_changed();
                 goto
             }
-            UiAction::ThumbFocus { focused } => {
-                if self.tools.page_editor().set_focused(focused) {
-                    self.listener.model_changed();
-                }
-                return Acted::DONE;
-            }
+            UiAction::ThumbFocus { focused } => return notify_if(self.tools.page_editor().set_focused(focused), &*self.listener),
             UiAction::ThumbKey { key, shift } => {
                 let (cmd, changed) = crate::page_editor::handle_thumb_key(self.tools.page_editor(), &key, shift);
                 if changed {
@@ -310,10 +299,18 @@ impl Inner {
             UiAction::ThumbDragMove { tab, map_version, gap } => self.tools.page_editor().drag_move_command_checked(tab, map_version, gap),
             UiAction::ThumbDropPdf { path, gap } => self.tools.page_editor().drop_pdf_command(PathBuf::from(path), gap),
             UiAction::ThumbContext { page, id } => crate::page_editor::handle_thumb_context(self.tools.page_editor(), page, &id),
-            UiAction::ClearPageClipboard => {
-                if self.tools.page_editor().clear_person_clipboard() {
-                    self.listener.model_changed();
-                }
+            UiAction::ClearPageClipboard => return notify_if(self.tools.page_editor().clear_person_clipboard(), &*self.listener),
+            UiAction::TextEdit { op, text, x, y, flags } => {
+                let reading = self.panes.reading_engine(&self.engine);
+                let out = crate::text_editor::dispatch_ui_action(self.tools.text_editor(), &reading, self.tools.save_ui(), &op, &text, x, y, flags);
+                let _ = handle_text_outcome(
+                    &self.window,
+                    &self.core,
+                    &*self.listener,
+                    super::person::Person::of(self),
+                    self.tools.text_editor(),
+                    out,
+                );
                 return Acted::DONE;
             }
         };
@@ -321,5 +318,63 @@ impl Inner {
             super::person::submit(self, command);
         }
         Acted::DONE
+    }
+}
+
+fn notify_if(changed: bool, listener: &dyn crate::Listener) -> Acted {
+    if changed {
+        listener.model_changed();
+    }
+    Acted::DONE
+}
+
+fn act_print(
+    reading: &recto_reader::Engine,
+    printing: &super::printing::Printing,
+    core: &Arc<super::CoreQueue>,
+    person: super::person::Person<'_>,
+    panel: super::printing::Panel,
+) -> Acted {
+    let Some(print) = super::printing::chosen(reading, printing, panel) else {
+        core.push(super::CoreCall::Reconcile);
+        return Acted::NOT_UNDERSTOOD;
+    };
+    core.push(super::CoreCall::Reconcile);
+    if !printing.taken(person.submit(print)) {
+        return Acted::NOT_UNDERSTOOD;
+    }
+    Acted::DONE
+}
+
+/// Applies a [`crate::text_editor::TextActionOutcome`], returning `true` if a commit or blocking notice handled the transition.
+pub(super) fn handle_text_outcome(
+    window: &super::Window,
+    core: &Arc<super::CoreQueue>,
+    listener: &dyn crate::Listener,
+    person: super::person::Person<'_>,
+    editor: &crate::text_editor::TextEditor,
+    outcome: crate::text_editor::TextActionOutcome,
+) -> bool {
+    match outcome {
+        crate::text_editor::TextActionOutcome::None => false,
+        crate::text_editor::TextActionOutcome::Changed | crate::text_editor::TextActionOutcome::CopyText(_) => {
+            if editor.take_needs_reconcile() {
+                core.push(super::CoreCall::Reconcile);
+            }
+            listener.model_changed();
+            false
+        }
+        crate::text_editor::TextActionOutcome::Notice(words) => {
+            super::person::say(window.notices(), core, words);
+            listener.model_changed();
+            true
+        }
+        crate::text_editor::TextActionOutcome::Command(cmd) => {
+            if !person.submit(cmd) {
+                editor.cancel_pending_commit();
+            }
+            listener.model_changed();
+            true
+        }
     }
 }

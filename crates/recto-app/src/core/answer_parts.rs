@@ -148,4 +148,43 @@ impl<'a> AnswerParts<'a> {
     pub fn page_editor_select_after(&self, tab: recto_session::TabId, start: u32, count: u32) {
         self.tools.page_editor().select_range_after_insert(tab, start, count);
     }
+
+    /// Acknowledges a person-submitted in-place text commit (clearing & executing deferred transitions on success,
+    /// or preserving the user's draft and reporting the error on failure — Astra M4 Blocking #2 & Significant #4).
+    pub fn text_edit_answered(
+        &self,
+        tab: recto_session::TabId,
+        page: u32,
+        block_id: &str,
+        text: Option<&str>,
+        style: Option<&recto_core::text_edit::TextStyleOverride>,
+        error: Option<&str>,
+    ) {
+        let (deferred, notice) = self
+            .tools
+            .text_editor()
+            .on_commit_answered(tab, page, block_id, text, style, error, Some(self.tools.save_ui()));
+        if let Some(words) = notice {
+            self.say(words);
+        } else {
+            self.take_notice();
+        }
+        match deferred {
+            Some(crate::text_editor::DeferredAfterCommit::Command(cmd)) => {
+                let _ = self.person.submit(cmd);
+            }
+            Some(crate::text_editor::DeferredAfterCommit::Save {
+                tab: save_tab,
+                out,
+                close_after,
+                answered,
+            }) => {
+                if let Some(inner) = self.saver.inner() {
+                    super::saving::start_save(&inner, save_tab, out, close_after, Some(answered));
+                }
+            }
+            None => {}
+        }
+        self.listener.model_changed();
+    }
 }

@@ -68,13 +68,14 @@ fn the_apps_state_and_its_parts_stay_within_their_budgets() {
 /// dozen bytes allocated once per app, at launch, for a mutex, a queue that holds at most 8 times and a flag; the coordinator chose it over 56 inline). One of
 /// each per app. And Clear Leftovers out (simple removal S2a): Tools 1,448 to 1,232 and Inner 4,504 to 4,288, 216 each (the five fields that went: the confirmation store, the clearing flag, the hold, `world` and `limit_ms`, and the sheet slot).
 // Edit Mode M2 (2026-12-28): Tools 1,232 to 1,240 and Inner 4,288 to 4,304 (one `Arc<PageEditor>`, 8 bytes + 8 bytes alignment, 1 per app, 0 bytes per tab).
+// Edit Mode M4 (2026-12-28): Tools 1,240 to 1,248 and Inner 4,304 to 4,312 (one `Arc<TextEditor>`, 8 bytes, 1 per app, 0 bytes per tab).
 const BUDGETS: [(&str, usize); 14] = [
-    ("Inner", 4304),
+    ("Inner", 4312),
     ("Lifecycle", 344),
     ("Serving", 1040),
     ("Window", 472),
     ("Notices", 80),
-    ("Tools", 1240),
+    ("Tools", 1248),
     ("Published", 824),
     ("AppState", 248),
     ("Sleeper", 608),
@@ -141,6 +142,7 @@ AnswerParts::pub fn print_answered(&self, said: impl FnOnce(&super::printing::Pr
 AnswerParts::pub fn say(&self, words: String)
 AnswerParts::pub fn snapshot_answered(&self, said: impl FnOnce(&super::snapshot_tool::Tool) -> bool)
 AnswerParts::pub fn take_notice(&self)
+AnswerParts::pub fn text_edit_answered(&self, tab: recto_session::TabId, page: u32, block_id: &str, text: Option<&str>, style: Option<&recto_core::text_edit::TextStyleOverride>, error: Option<&str>)
 AnswerParts::pub fn unmark_update_menu(&self)
 AnswerParts::pub fn update_menu_marked(&self) -> bool
 AnswerParts::pub fn write_soon(&self)
@@ -379,6 +381,7 @@ Tools::pub fn page_editor(&self) -> &Arc<crate::page_editor::PageEditor>
 Tools::pub fn printing(&self) -> &printing::Printing
 Tools::pub fn prompts(&self) -> &crate::prompts::Prompts
 Tools::pub fn removal(&self) -> &super::removal::Removal
+Tools::pub fn text_editor(&self) -> &Arc<crate::text_editor::TextEditor>
 Tools::pub fn tool(&self) -> &snapshot_tool::Tool
 Tools::pub(crate) fn find_field(&self) -> &Mutex<crate::find::Field>
 Tools::pub(crate) fn page_ids(&self) -> &Arc<super::page_ids::PageIds>

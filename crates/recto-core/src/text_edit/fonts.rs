@@ -15,6 +15,12 @@ use std::sync::OnceLock;
 /// Bundled public-domain proportional TrueType fallback font (`Tuffy.ttf`, 168 KiB, read-only static slice).
 const FALLBACK_TTF: &[u8] = include_bytes!("../../assets/fonts/Tuffy.ttf");
 
+/// Read-only bytes of the bundled public-domain fallback TrueType font (`Tuffy.ttf`).
+#[must_use]
+pub fn bundled_fallback_ttf() -> &'static [u8] {
+    FALLBACK_TTF
+}
+
 /// Cached parsed metrics of the bundled fallback font (allocated lazily on first fallback use).
 struct FallbackFont {
     units_per_em: f32,
@@ -299,6 +305,8 @@ pub(crate) struct PdfFontInfo {
     pub(crate) char_to_code: HashMap<char, u16>,
     /// Standard 14 font base name if recognized (used for exact widths & lossless ASCII/WinAnsi encoding).
     pub(crate) is_standard_14: bool,
+    /// Raw `/BaseFont` name (subset prefix stripped if present) for Standard 14 font identification.
+    pub(crate) base_font: String,
     /// True when this font is a verified RectoPDF Tuffy fallback subset (`/RectoF*` + `<TAG>+RectoTuffy` Type0
     /// whose embedded `/FontFile2` outlines and `/ToUnicode` mapping match bundled `Tuffy.ttf` glyph-for-glyph).
     pub(crate) is_recto_fallback: bool,
@@ -368,10 +376,10 @@ pub(crate) struct PageFonts {
     pub(crate) fonts: HashMap<Vec<u8>, PdfFontInfo>,
     /// All `/Font` resource keys on the page (up to `MAX_ALL_FONT_KEYS`), so newly allocated fallback names
     /// never collide with uninspected fonts beyond `MAX_FONTS_PER_PAGE`.
-    all_font_names: HashSet<Vec<u8>>,
+    pub(super) all_font_names: HashSet<Vec<u8>>,
     /// Exact total entry count of the page's `/Font` dictionary (including entries with oversized names).
-    font_dict_len: usize,
-    font_dict_truncated: bool,
+    pub(super) font_dict_len: usize,
+    pub(super) font_dict_truncated: bool,
 }
 
 const MAX_ALL_FONT_KEYS: usize = 4_096;
@@ -411,23 +419,6 @@ impl PageFonts {
         }
         out
     }
-
-    /// Allocates a collision-free font resource name (`/RectoF0`, `/RectoF1`, ...) not present in this page.
-    /// Returns `None` if adding another font would exceed `MAX_FONTS_PER_PAGE` (so newly emitted fallbacks are
-    /// always inspectable on reopen) or if the `/Font` dictionary exceeded `MAX_ALL_FONT_KEYS`.
-    #[must_use]
-    pub(crate) fn fresh_resource_name(&self) -> Option<Vec<u8>> {
-        if self.font_dict_truncated || self.font_dict_len >= MAX_FONTS_PER_PAGE {
-            return None;
-        }
-        for i in 0u32..10_000 {
-            let candidate = format!("RectoF{i}").into_bytes();
-            if !self.all_font_names.contains(&candidate) && !self.fonts.contains_key(&candidate) {
-                return Some(candidate);
-            }
-        }
-        None
-    }
 }
 
 pub(crate) fn resolve_resources(reader: &IndexedReader, page_dict: &Dictionary) -> Option<Dictionary> {
@@ -453,6 +444,61 @@ pub(crate) fn resolve_resources(reader: &IndexedReader, page_dict: &Dictionary) 
         cur = parent;
     }
     None
+}
+
+/// Extracts bounded (≤ 512 KiB) decompressed `/FontFile2` or `/FontFile3` bytes for a font on `page_dict`
+/// when present and valid TrueType/OpenType (`ttf_parser::Face::parse` header check only; no outline traversal).
+pub(crate) fn extract_embedded_font_bytes(reader: &IndexedReader, page_dict: &Dictionary, font_name: &[u8]) -> Option<Vec<u8>> {
+    const MAX_EMBEDDED_FONT_BYTES: usize = 512 * 1024;
+    let resources = resolve_resources(reader, page_dict)?;
+    let font_dict = resources.get(b"Font").ok().and_then(|o| resolve_dict(reader, o))?;
+    let fd = font_dict.get(font_name).ok().and_then(|o| resolve_dict(reader, o))?;
+    let subtype = fd.get(b"Subtype").ok().and_then(|o| o.as_name().ok()).unwrap_or(b"");
+    let desc = if subtype == b"Type0" {
+        let df_obj = fd.get(b"DescendantFonts").ok()?;
+        let first = match df_obj {
+            Object::Array(a) => a.first().cloned()?,
+            Object::Reference(id) => match reader.resolve_object(*id).ok()? {
+                Object::Array(a) => a.first().cloned()?,
+                _ => return None,
+            },
+            _ => return None,
+        };
+        let cid = resolve_dict(reader, &first)?;
+        cid.get(b"FontDescriptor").ok().and_then(|o| resolve_dict(reader, o))?
+    } else {
+        fd.get(b"FontDescriptor").ok().and_then(|o| resolve_dict(reader, o))?
+    };
+    let stream_obj = desc.get(b"FontFile2").ok().or_else(|| desc.get(b"FontFile3").ok())?;
+    let stream = resolve_stream(reader, stream_obj)?;
+    let bytes = decompress_bounded(&stream, MAX_EMBEDDED_FONT_BYTES)?;
+    if bytes.len() > MAX_EMBEDDED_FONT_BYTES {
+        return None;
+    }
+    // Header-only validation so hostile streams never reach CoreGraphics CGFont.
+    let _ = ttf_parser::Face::parse(&bytes, 0).ok()?;
+    Some(bytes)
+}
+
+/// Canonical PostScript name for Standard 14 Latin fonts (returns `None` for non-Base14 fonts).
+#[must_use]
+pub(crate) fn standard_14_postscript_name(base_font: &str) -> Option<&'static str> {
+    let stripped = base_font.split_once('+').map_or(base_font, |(_, rest)| rest);
+    match stripped {
+        "Helvetica" | "Arial" | "ArialMT" => Some("Helvetica"),
+        "Helvetica-Bold" | "Arial-BoldMT" => Some("Helvetica-Bold"),
+        "Helvetica-Oblique" | "Arial-ItalicMT" => Some("Helvetica-Oblique"),
+        "Helvetica-BoldOblique" | "Arial-BoldItalicMT" => Some("Helvetica-BoldOblique"),
+        "Times-Roman" | "TimesNewRoman" | "TimesNewRomanPSMT" => Some("Times-Roman"),
+        "Times-Bold" | "TimesNewRomanPS-BoldMT" => Some("Times-Bold"),
+        "Times-Italic" | "TimesNewRomanPS-ItalicMT" => Some("Times-Italic"),
+        "Times-BoldItalic" | "TimesNewRomanPS-BoldItalicMT" => Some("Times-BoldItalic"),
+        "Courier" | "CourierNew" | "CourierNewPSMT" => Some("Courier"),
+        "Courier-Bold" | "CourierNewPS-BoldMT" => Some("Courier-Bold"),
+        "Courier-Oblique" | "CourierNewPS-ItalicMT" => Some("Courier-Oblique"),
+        "Courier-BoldOblique" | "CourierNewPS-BoldItalicMT" => Some("Courier-BoldOblique"),
+        _ => None,
+    }
 }
 
 pub(crate) fn resolve_dict(reader: &IndexedReader, obj: &Object) -> Option<Dictionary> {
@@ -709,6 +755,7 @@ fn inspect_font_dict(
         code_to_unicode: HashMap::new(),
         char_to_code: HashMap::new(),
         is_standard_14,
+        base_font: String::from_utf8_lossy(base_font).into_owned(),
         is_recto_fallback: false,
         ascent_1000,
         descent_1000,
@@ -808,6 +855,14 @@ fn populate_simple_widths(reader: &IndexedReader, fd: &Dictionary, base_font: &[
     if is_standard_14_latin_name(base_font) {
         for b in 32u8..=126 {
             info.widths.insert(u16::from(b), standard_14_width(base_font, b));
+        }
+        // Standard-14 fonts with plain `/Encoding /WinAnsiEncoding` also have exact Adobe Core 14 AFM widths
+        // for all 46 WinAnsi high-byte glyphs (Astra M4 Round 3 #7).
+        if matches!(fd.get(b"Encoding").ok(), Some(Object::Name(n)) if n.as_slice() == b"WinAnsiEncoding") {
+            for &(code, _) in WIN_ANSI_HIGH {
+                info.widths
+                    .insert(u16::from(code), crate::text_edit::style_fonts::standard_14_high_width(base_font, code));
+            }
         }
     }
     let first = fd.get(b"FirstChar").ok().and_then(|o| o.as_i64().ok()).unwrap_or(0);
@@ -1242,7 +1297,7 @@ pub(crate) fn obj_as_f32(obj: &Object) -> Option<f32> {
 }
 
 /// Latin Standard 14 fonts (excluding `Symbol` and `ZapfDingbats`, which are symbolic and never WinAnsi Latin).
-fn is_standard_14_latin_name(name: &[u8]) -> bool {
+pub(super) fn is_standard_14_latin_name(name: &[u8]) -> bool {
     matches!(
         name,
         b"Helvetica"
@@ -1260,12 +1315,12 @@ fn is_standard_14_latin_name(name: &[u8]) -> bool {
     )
 }
 
-fn default_width_for_base(name: &[u8]) -> f32 {
+pub(super) fn default_width_for_base(name: &[u8]) -> f32 {
     if name.starts_with(b"Courier") { 600.0 } else { 556.0 }
 }
 
 /// Exact official Adobe Core 14 AFM glyph widths for every Latin Standard 14 font variant (printable ASCII 32..=126).
-fn standard_14_width(base_font: &[u8], byte: u8) -> f32 {
+pub(super) fn standard_14_width(base_font: &[u8], byte: u8) -> f32 {
     if base_font.starts_with(b"Courier") {
         return 600.0;
     }
@@ -1322,7 +1377,7 @@ const TIMES_BOLD_ITALIC_ASCII_WIDTHS: [u16; 95] = [
     348, 570,
 ];
 
-const WIN_ANSI_HIGH: &[(u8, char)] = &[
+pub(super) const WIN_ANSI_HIGH: &[(u8, char)] = &[
     (0x80, '\u{20AC}'),
     (0x85, '\u{2026}'),
     (0x91, '\u{2018}'),

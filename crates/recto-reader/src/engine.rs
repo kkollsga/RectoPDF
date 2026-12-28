@@ -22,6 +22,13 @@ mod selection;
 mod waking;
 mod workers;
 
+/// Updates per-position rendering overrides for `tab` without disturbing logical identity, layout, scroll, or links.
+pub fn set_page_overrides(engine: &Engine, tab: u32, overrides: std::collections::BTreeMap<u32, crate::tiles::PageOverride>) {
+    let mut reader = lock(&engine.shared.reader);
+    crate::tiles::set_page_overrides(&mut reader, tab, overrides);
+    engine.after(reader);
+}
+
 pub use keys::{FileIdentity, Keyring, MAX_KEYS};
 pub use links::Links;
 pub use points::Points;

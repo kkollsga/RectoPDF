@@ -734,7 +734,10 @@ dependencies = [
  "recto-svg",
  "recto-testpdf",
  "recto-update",
+ "serde",
  "serde_json",
+ "sha2",
+ "unicode-segmentation",
 ]
 
 [[package]]

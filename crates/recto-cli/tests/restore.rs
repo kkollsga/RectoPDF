@@ -90,6 +90,7 @@ const KNOWN_PATHS: &[(&str, &str)] = &[
     ("reader", include_str!("restore/known/reader.txt")),
     ("session", include_str!("restore/known/session.txt")),
     ("snapshot", include_str!("restore/known/snapshot.txt")),
+    ("text_editor", include_str!("restore/known/text_editor.txt")),
 ];
 
 fn known_paths() -> Vec<&'static str> {

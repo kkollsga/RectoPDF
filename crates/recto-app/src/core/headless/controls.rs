@@ -46,8 +46,9 @@ fn place(action: &UiAction) -> (usize, usize) {
         UiAction::ThumbDropPdf { .. } => 33,
         UiAction::ThumbContext { .. } => 34,
         UiAction::ClearPageClipboard => 35,
+        UiAction::TextEdit { .. } => 36,
     };
-    (place, 36)
+    (place, 37)
 }
 
 /// An app with two files open, and one of every kind of control on it, every menu item among them.
@@ -195,7 +196,7 @@ fn every_kind_of_control() -> (crate::testkit::headless::HeadlessApp, Vec<UiActi
     (app, actions)
 }
 
-fn page_editor_controls(pdf_path: String) -> [UiAction; 8] {
+fn page_editor_controls(pdf_path: String) -> [UiAction; 9] {
     [
         UiAction::SidebarTab { pages: true },
         UiAction::ThumbClick {
@@ -219,6 +220,13 @@ fn page_editor_controls(pdf_path: String) -> [UiAction; 8] {
             id: "thumb.copy".into(),
         },
         UiAction::ClearPageClipboard,
+        UiAction::TextEdit {
+            op: "cancel".into(),
+            text: String::new(),
+            x: 0.0,
+            y: 0.0,
+            flags: 0,
+        },
     ]
 }
 

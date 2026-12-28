@@ -35,6 +35,7 @@ pub mod sleeper;
 pub mod snapshot_menu;
 #[cfg(any(test, feature = "testkit"))]
 pub mod testkit;
+pub mod text_editor;
 pub mod watchdog;
 
 pub use listener::Listener;

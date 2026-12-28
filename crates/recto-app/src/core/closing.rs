@@ -29,8 +29,12 @@ pub fn answered(parts: &super::answer_parts::AnswerParts<'_>, ran: &person::Ran<
 }
 
 /// The close after the prompt's Save, once the save's done: the end of something already under way, so a hand-off's freeze lets it through, or a quit that
-/// stays would leave the saved tab open.
+/// stays would leave the saved tab open. Refuses to close if a newer dirty in-place text draft opened while Save was writing (Astra M4 Round 5 #3).
 pub fn after_save(inner: &Inner, tab: TabId) {
+    if inner.tools.text_editor().dirty_draft_tab() == Some(tab) {
+        person::say(inner.window.notices(), &inner.core, SAVED_NOT_CLOSED.to_string());
+        return;
+    }
     inner.core.push(CoreCall::Run(Box::new(PersonCommand::finishing(close(tab), None))));
 }
 
@@ -79,8 +83,11 @@ impl Inner {
         let tab = TabId(tab);
         match choice {
             CloseChoice::SaveAs => return HostAction::ShowSavePanel,
-            CloseChoice::Save if !self.core.frozen.load(Ordering::SeqCst) => super::saving::start_save(self, tab, None, true),
+            CloseChoice::Save if !self.core.frozen.load(Ordering::SeqCst) => {
+                super::saving::start_save(self, tab, None, true, None);
+            }
             CloseChoice::DontSave => {
+                self.tools.text_editor().cancel_for_tab(tab);
                 person::submit(self, Discard { tab: TabRef::Id(tab) }.into());
                 person::submit(self, close(tab));
             }

@@ -1229,7 +1229,7 @@ impl Plan {
                 let orig_dict = page_dict(reader, id)?;
                 let mut dict = orig_dict.clone();
                 let text_overlay = page_text.map(|r| apply_text_overlay(reader, page.page as usize, r, writer)).transpose()?;
-                let owns_resources = text_overlay.as_ref().is_some_and(|o| o.fallback_font.is_some());
+                let owns_resources = text_overlay.as_ref().is_some_and(|o| !o.added_fonts.is_empty());
                 let inherited = entry.inherited();
                 for (key, owner) in [
                     (&b"Resources"[..], inherited.resources()),
@@ -1284,7 +1284,7 @@ impl Plan {
                     Some(replacements) => Some(apply_text_overlay(source, page.page as usize, replacements, writer)?),
                     None => None,
                 };
-                let owns_resources = text_overlay.as_ref().is_some_and(|o| o.fallback_font.is_some());
+                let owns_resources = text_overlay.as_ref().is_some_and(|o| !o.added_fonts.is_empty());
                 share_inherited_page_values(writer, &mut shared, at + 1, entry, &mut dict, owns_resources)?;
                 if let Some(tree) = self.new_tree {
                     dict.set("Parent", Object::Reference(tree));

@@ -24,7 +24,10 @@ recto-reader.workspace = true
 recto-render-service.workspace = true
 recto-session.workspace = true
 recto-update.workspace = true
+serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
+sha2.workspace = true
+unicode-segmentation.workspace = true
 # The headless app's test files, with `testkit` only.
 recto-testpdf = { workspace = true, optional = true }
 

@@ -2,7 +2,7 @@
 
 use recto_reader::tiles::Zoom;
 use recto_session::record::Spread;
-use recto_session::{Paper, ViewSettings};
+use recto_session::{EditTool, Paper, ViewSettings};
 
 /// One item of a menu. An empty `id` is a line between items.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -95,6 +95,8 @@ pub enum Action {
     EnterEditMode,
     /// Toggle Edit Mode (`⌘E`, Pages menu).
     ToggleEditMode,
+    /// Switch active Edit Mode tool (`Pages` vs `Text`, Edit Mode M4).
+    EditTool(EditTool),
     /// Paste copied pages (`⌘V`, `paste:` system selector).
     Paste,
     /// Insert a median-size blank page after the active page.
@@ -283,7 +285,7 @@ pub fn enable_rule(id: &str) -> Option<Enable> {
         "edit.paste" => Enable::Paste,
         "go.back" => Enable::Back,
         "go.forward" => Enable::Forward,
-        "edit_mode.enter" | "edit_mode.toggle" | "rotate.left" | "rotate.right" => Enable::EditPages,
+        "edit_mode.enter" | "edit_mode.toggle" | "edit_tool.pages" | "edit_tool.text" | "rotate.left" | "rotate.right" => Enable::EditPages,
         "pages.blank" | "pages.duplicate" => Enable::EditModePages,
         "pages.delete" => Enable::PageDelete,
         "pages.move_up" => Enable::PageMoveUp,
@@ -409,6 +411,8 @@ pub fn menu_bar_with(view: ViewSettings, shown: Option<Spread>, update_title: &s
             title: "Pages".into(),
             entries: vec![
                 entry("edit_mode.toggle", "Edit PDF", "e"),
+                entry("edit_tool.pages", "Edit Pages", ""),
+                entry("edit_tool.text", "Edit Text", ""),
                 line(),
                 entry("pages.blank", "Insert Blank Page", "N"),
                 entry("pages.duplicate", "Duplicate Pages", "d"),
@@ -492,6 +496,18 @@ pub fn zoom_label(magnification: f64, fit: f64) -> ZoomLabel {
     }
 }
 
+/// Rust-decided presentation styles for [`PanelSection`]; Swift draws each style without branching on command IDs.
+pub mod panel_style {
+    pub const LEADING_ACTION: &str = "leading_action";
+    pub const TRAILING_ACTION: &str = "trailing_action";
+    pub const PRIMARY: &str = "primary";
+    pub const SEGMENTS: &str = "segments";
+    pub const ACTION_STRIP: &str = "action_strip";
+    pub const TEXT_FORMAT: &str = "text_format";
+    pub const ROTATION: &str = "rotation";
+    pub const UTILITY_TOGGLE: &str = "utility_toggle";
+}
+
 /// What's in the sidebar's panel, for now: one tab's worth.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PanelItem {
@@ -500,66 +516,199 @@ pub struct PanelItem {
     pub selected: bool,
     /// Greyed out when it can't do anything now.
     pub enabled: bool,
+    /// SF Symbol name decided by Rust (empty for text-only controls).
+    pub symbol: String,
+    /// Full tooltip and accessibility label decided by Rust.
+    pub help: String,
+    /// Visual destructive hint (e.g. turns red on hover/press).
+    pub destructive: bool,
+    /// Compact label chosen by Rust when the sidebar is narrow (`width < PanelModel::compact_width`).
+    pub compact_title: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PanelSection {
     pub title: String,
+    pub compact_title: String,
     pub items: Vec<PanelItem>,
+    pub style: String,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct PanelModel {
     pub open: bool,
     pub button_tooltip: String,
+    /// Sidebar width threshold (pt) below which Swift uses Rust's `compact_title` (zero layout heuristics in Swift).
+    pub compact_width: f32,
     pub sections: Vec<PanelSection>,
 }
 
 /// The panel: tools. Owner, 2026-11-07: "The sidebar menu is more for tools, like edit mode etc." Paper is in View > Paper, by the owner's default of 2026-11-08. So Rotate is here: every page together outside edit mode, and the page being read in it. **In edit mode the panel is open on its tools** (SPEC §4: "The panel changes to the edit tools when you enter … and Done returns to reading"), with Done first, whatever the panel button last did: the mode's state is what's drawn.
 pub fn panel(open: bool, edit_mode: bool, can_rotate: bool, can_delete: bool) -> PanelModel {
-    let item = |id: &str, title: &str, selected: bool| PanelItem {
+    panel_with_tool_and_scope(open, edit_mode, EditTool::Pages, can_rotate, can_delete, false)
+}
+
+/// Like [`panel`], showing the active Edit Mode tool switch (`Pages` | `Text`) when Edit Mode is active (M4).
+pub fn panel_with_tool(open: bool, edit_mode: bool, edit_tool: EditTool, can_rotate: bool, can_delete: bool) -> PanelModel {
+    panel_with_tool_and_scope(open, edit_mode, edit_tool, can_rotate, can_delete, false)
+}
+
+/// Complete window panel composer (moved out of `recto-ffi`), combining Edit/Reading tools, Snapshot, and selection-aware rotation scope.
+pub fn window_panel(
+    open: bool,
+    edit_mode: bool,
+    edit_tool: EditTool,
+    can_rotate: bool,
+    can_delete: bool,
+    multi_selected: bool,
+    snapshot_on: bool,
+) -> PanelModel {
+    let mut panel = panel_with_tool_and_scope(open, edit_mode, edit_tool, can_rotate, can_delete, multi_selected);
+    crate::snapshot_menu::add_to_panel(&mut panel, snapshot_on, edit_mode);
+    panel
+}
+
+/// Builds the compact rounded tool card model (Astra 2026-12-28 sidebar menu redesign).
+pub fn panel_with_tool_and_scope(open: bool, edit_mode: bool, edit_tool: EditTool, can_rotate: bool, can_delete: bool, multi_selected: bool) -> PanelModel {
+    let item = |id: &str, title: &str, compact_title: &str, symbol: &str, help: &str, selected: bool, enabled: bool, destructive: bool| PanelItem {
         id: id.into(),
         title: title.into(),
+        compact_title: compact_title.into(),
         selected,
-        enabled: true,
-    };
-    let rotate = |id: &str, title: &str| PanelItem {
-        enabled: can_rotate,
-        ..item(id, title, false)
+        enabled,
+        symbol: symbol.into(),
+        help: help.into(),
+        destructive,
     };
     let open = open || edit_mode;
     let mut sections = Vec::new();
     if edit_mode {
         sections.push(PanelSection {
             title: "Editing".into(),
-            items: vec![item("edit_mode.done", "Done", false)],
+            compact_title: "Editing".into(),
+            items: vec![item(
+                "edit_mode.done",
+                "Done",
+                "Done",
+                "",
+                "Finish editing and return to reading",
+                false,
+                true,
+                false,
+            )],
+            style: panel_style::PRIMARY.into(),
         });
+        let (guidance, compact_guidance) = match edit_tool {
+            EditTool::Pages => ("Drag pages to reorder", "Drag to reorder"),
+            EditTool::Text => ("Click a text block to edit", "Click text to edit"),
+        };
         sections.push(PanelSection {
-            title: "Pages".into(),
+            title: guidance.into(),
+            compact_title: compact_guidance.into(),
             items: vec![
-                rotate("pages.blank", "Blank Page"),
-                rotate("pages.duplicate", "Duplicate"),
-                PanelItem {
-                    enabled: can_delete,
-                    ..item("pages.delete", "Delete", false)
-                },
+                item(
+                    "edit_tool.pages",
+                    "Pages",
+                    "Pages",
+                    "",
+                    "Organize pages",
+                    edit_tool == EditTool::Pages,
+                    can_rotate,
+                    false,
+                ),
+                item(
+                    "edit_tool.text",
+                    "Text",
+                    "Text",
+                    "",
+                    "Edit text on the page",
+                    edit_tool == EditTool::Text,
+                    can_rotate,
+                    false,
+                ),
             ],
+            style: panel_style::SEGMENTS.into(),
         });
+        match edit_tool {
+            EditTool::Pages => {
+                sections.push(PanelSection {
+                    title: "Pages".into(),
+                    compact_title: "Pages".into(),
+                    items: vec![
+                        item(
+                            "pages.blank",
+                            "Blank page",
+                            "Blank",
+                            "doc.badge.plus",
+                            "Insert a blank page after the active page",
+                            false,
+                            can_rotate,
+                            false,
+                        ),
+                        item(
+                            "pages.duplicate",
+                            "Duplicate",
+                            "Copy",
+                            "doc.on.doc",
+                            "Duplicate selected pages",
+                            false,
+                            can_rotate,
+                            false,
+                        ),
+                        item("pages.delete", "Delete", "Delete", "trash", "Delete selected pages", false, can_delete, true),
+                    ],
+                    style: panel_style::ACTION_STRIP.into(),
+                });
+            }
+            EditTool::Text => {
+                // Owner (2026-12-28): hide Pages actions when Text tool is active; show Text formatting controls instead.
+                sections.push(PanelSection {
+                    title: "Text format".into(),
+                    compact_title: "Text".into(),
+                    items: Vec::new(),
+                    style: panel_style::TEXT_FORMAT.into(),
+                });
+            }
+        }
     } else if open {
         sections.push(PanelSection {
             title: "Editing".into(),
-            items: vec![rotate("edit_mode.enter", "Edit PDF")],
+            compact_title: "Editing".into(),
+            items: vec![item(
+                "edit_mode.enter",
+                "Edit PDF",
+                "Edit",
+                "square.and.pencil",
+                "Edit PDF (⌘E)",
+                false,
+                can_rotate,
+                false,
+            )],
+            style: panel_style::TRAILING_ACTION.into(),
         });
     }
     if open {
+        let (scope, compact_scope, left_help, right_help) = if !edit_mode {
+            ("Rotate all pages", "Rotate all", "Rotate all pages left", "Rotate all pages right")
+        } else if multi_selected {
+            ("Rotate selection", "Rotate", "Rotate selected pages left", "Rotate selected pages right")
+        } else {
+            ("Rotate this page", "Rotate", "Rotate this page left", "Rotate this page right")
+        };
         sections.push(PanelSection {
-            title: if edit_mode { "Rotate this page" } else { "Rotate all pages" }.into(),
-            items: vec![rotate("rotate.left", "Rotate left"), rotate("rotate.right", "Rotate right")],
+            title: scope.into(),
+            compact_title: compact_scope.into(),
+            items: vec![
+                item("rotate.left", "Rotate left", "Left", "rotate.left", left_help, false, can_rotate, false),
+                item("rotate.right", "Rotate right", "Right", "rotate.right", right_help, false, can_rotate, false),
+            ],
+            style: panel_style::ROTATION.into(),
         });
     }
     PanelModel {
         open,
         button_tooltip: "Tools".into(),
+        compact_width: 236.0,
         sections,
     }
 }
@@ -621,6 +770,8 @@ pub fn action(id: &str) -> Option<Action> {
         "edit_mode.done" => Action::LeaveEditMode,
         "edit_mode.enter" => Action::EnterEditMode,
         "edit_mode.toggle" => Action::ToggleEditMode,
+        "edit_tool.pages" => Action::EditTool(EditTool::Pages),
+        "edit_tool.text" => Action::EditTool(EditTool::Text),
         "pages.blank" => Action::PageBlank,
         "pages.duplicate" => Action::PageDuplicate,
         "pages.delete" => Action::PageDelete,
@@ -716,8 +867,9 @@ mod tests {
         assert!(!panel(false, false, true, true).open);
         // Single-page / Select-All docs disable panel Delete even when can_rotate is true (Astra M2 Round 3).
         let no_del = panel(false, true, true, false);
+        let pages_sec = no_del.sections.iter().find(|s| s.title == "Pages").unwrap();
         assert!(
-            !no_del.sections[1].items.iter().find(|i| i.id == "pages.delete").unwrap().enabled,
+            !pages_sec.items.iter().find(|i| i.id == "pages.delete").unwrap().enabled,
             "panel Delete must reflect can_delete"
         );
         let edit = menu_bar(ViewSettings::default(), None, "Check for Updates…")
@@ -729,6 +881,56 @@ mod tests {
             (key("find.open"), key("find.next"), key("find.previous")),
             ("f".to_string(), "g".to_string(), "G".to_string())
         );
+
+        // Compact tool card contract (Astra 2026-12-28): styles, unique IDs, tool guidance, multi-select scope, Snapshot placement.
+        let read = window_panel(true, false, EditTool::Pages, true, true, false, true);
+        let read_styles: Vec<&str> = read.sections.iter().map(|s| s.style.as_str()).collect();
+        assert_eq!(
+            read_styles,
+            vec![panel_style::LEADING_ACTION, panel_style::TRAILING_ACTION, panel_style::ROTATION]
+        );
+        assert_eq!(read.sections[0].items[0].symbol, "camera.fill");
+        assert_eq!(read.sections[2].title, "Rotate all pages");
+
+        let edit_pages = window_panel(false, true, EditTool::Pages, true, true, true, false);
+        let edit_pages_styles: Vec<&str> = edit_pages.sections.iter().map(|s| s.style.as_str()).collect();
+        assert_eq!(
+            edit_pages_styles,
+            vec![
+                panel_style::PRIMARY,
+                panel_style::UTILITY_TOGGLE,
+                panel_style::SEGMENTS,
+                panel_style::ACTION_STRIP,
+                panel_style::ROTATION,
+            ]
+        );
+        assert!(edit_pages.sections[3].items[2].destructive);
+        assert_eq!(edit_pages.sections[4].title, "Rotate selection");
+
+        let edit_text = window_panel(false, true, EditTool::Text, true, true, true, false);
+        let edit_styles: Vec<&str> = edit_text.sections.iter().map(|s| s.style.as_str()).collect();
+        assert_eq!(
+            edit_styles,
+            vec![
+                panel_style::PRIMARY,
+                panel_style::UTILITY_TOGGLE,
+                panel_style::SEGMENTS,
+                panel_style::TEXT_FORMAT,
+                panel_style::ROTATION,
+            ]
+        );
+        assert!(
+            !edit_text.sections.iter().flat_map(|s| &s.items).any(|i| i.id.starts_with("pages.")),
+            "Text tool must hide all Pages actions (owner, 2026-12-28)"
+        );
+        assert_eq!(edit_text.sections[1].items[0].symbol, "camera");
+        assert_eq!(edit_text.sections[2].title, "Click a text block to edit");
+        assert!(edit_text.sections[2].items[1].selected && !edit_text.sections[2].items[0].selected);
+        assert_eq!(edit_text.sections[4].title, "Rotate selection");
+        let ids: Vec<&str> = edit_text.sections.iter().flat_map(|s| &s.items).map(|i| i.id.as_str()).collect();
+        let uniq: std::collections::HashSet<&str> = ids.iter().copied().collect();
+        assert_eq!(ids.len(), uniq.len(), "every panel item id is unique");
+        assert!(edit_text.sections.iter().flat_map(|s| &s.items).all(|i| !i.help.is_empty()));
         assert!(!enabled("find.open", false, false), "nothing to find in with nothing open");
     }
 

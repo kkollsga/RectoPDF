@@ -34,7 +34,7 @@ pub use recto_app::reader_view::ReaderView;
 pub use recto_app::records::{HighlightRect, MarkPage, ReaderOp, ScreenInfo};
 pub use recto_app::{PaneView, RecentFile, RowKind, SelectionNotice, SidebarRow, SidebarView, lock};
 use recto_reader::tiles::Viewport;
-use recto_session::record::{self, SettingsWindow};
+use recto_session::record::SettingsWindow;
 use recto_session::{ContentsRowChange, ContentsView, FollowMove, TabId, row_full_text};
 use serde_json::json;
 use std::io::Write;
@@ -712,11 +712,10 @@ impl AppCore {
 
     /// What's waiting for a pane's layers, at most a few tiles at a time. If there's more, `ops_ready` comes again.
     pub fn drain_ops(&self, pane: u32) -> Vec<ReaderOp> {
-        self.inner
-            .panes
-            .engine(&self.inner.engine, pane as usize)
-            .map(|engine| engine.drain().into_iter().map(ReaderOp::from).collect())
-            .unwrap_or_default()
+        let Some(engine) = self.inner.panes.engine(&self.inner.engine, pane as usize) else {
+            return Vec::new();
+        };
+        engine.drain().into_iter().map(ReaderOp::from).collect()
     }
 
     /// A pane's layers have what they were given, so what's off them can go.
@@ -756,11 +755,7 @@ impl AppCore {
 
     /// The sidebar's panel as it stands.
     pub fn panel(&self) -> PanelModel {
-        let reader = lock(&self.inner.published).reader.clone();
-        let can_delete = self.inner.tools.page_editor().view().caps.can_delete;
-        let mut panel = menus::panel(self.inner.window.panel_open(), reader.edit_mode, reader.can_rotate, can_delete);
-        recto_app::snapshot_menu::add_to_panel(&mut panel, self.inner.tools.tool().is_on(), reader.edit_mode);
-        panel
+        recto_app::core::editing::panel_model(&self.inner.window, &self.inner.published, &self.inner.tools)
     }
 
     /// Everything ⌘K's palette draws: its rows, ranked, worded and with their keys, all Rust's. Short locks, never the session's.
@@ -810,11 +805,7 @@ impl AppCore {
 
     /// What a right-click on a pane offers: its own layout ticked, so a pane that isn't being read shows its own.
     pub fn context_menu(&self, pane: u32) -> Vec<MenuEntry> {
-        let reader = lock(&self.inner.published).reader.clone();
-        let layout = reader.panes.get(pane as usize).map_or(reader.layout.as_str(), |view| view.layout.as_str());
-        menus::context_menu(record::Spread::from_name(layout), (!reader.panes.is_empty()).then_some(reader.compare_synced))
-            .into_iter()
-            .collect()
+        recto_app::core::editing::pane_context_menu(&self.inner.published, pane)
     }
 
     /// The mouse went down on a page, in the document view's coordinates, the same at any zoom. Apply what comes back in the same transaction. It looks through text already here and never waits for any.

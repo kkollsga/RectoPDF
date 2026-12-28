@@ -74,29 +74,17 @@ impl AppCore {
 
     /// A contents row's fold action, as VoiceOver calls it: what a click on its fold does, and a fold is kept for → to open again.
     pub fn fold_action(&self, first: u32) {
-        let entry = lock(&self.inner.published)
-            .contents
-            .get(first as usize)
-            .map(|entry| (entry.tab, entry.entry, entry.expanded));
+        let entry = lock(&self.inner.published).contents.get(first as usize).map(|e| (e.tab, e.entry, e.expanded));
         self.inner.tools.folds().acted(entry);
         self.act(crate::controls::UiAction::Chevron { first });
     }
 
-    /// A key with the sidebar's list holding the keyboard: `left` folds the section being read, `right` opens it. Says whether it did anything, so the key goes on to whatever else takes it if not.
+    /// A key with the sidebar's list holding the keyboard: `left` folds the section being read, `right` opens it.
     pub fn contents_fold_key(&self, key: String) -> bool {
-        let Some(key) = app::FoldKey::from_name(&key) else { return false };
-        let published = lock(&self.inner.published);
-        if !published.sidebar.toc_open {
-            return false;
-        }
-        let (contents, current) = (std::sync::Arc::clone(&published.contents), published.sidebar.contents_current);
-        drop(published);
-        let Some(target) = self.inner.tools.folds().key_target(key, &contents, current) else {
+        let Some(first) = app::fold_key_in_published(&self.inner.published, self.inner.tools.folds(), &key) else {
             return false;
         };
-        self.act(crate::controls::UiAction::Chevron {
-            first: u32::try_from(target).unwrap_or(u32::MAX),
-        });
+        self.act(crate::controls::UiAction::Chevron { first });
         true
     }
 }

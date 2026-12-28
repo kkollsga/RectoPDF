@@ -1,7 +1,7 @@
 //! The menu bar's and the panel's records, as the host draws them. The lists, what each item does and when it's enabled are `recto_app::menus`'s.
 
+pub(crate) use recto_app::menus::zoom_label;
 pub use recto_app::menus::{HostAction, MenuEntry, MenuModel, PanelItem, PanelModel, PanelSection, ZoomLabel};
-pub(crate) use recto_app::menus::{context_menu, panel, zoom_label};
 
 /// One item of a menu. An empty `id` is a line between items.
 #[uniffi::remote(Record)]
@@ -66,20 +66,26 @@ pub struct ZoomLabel {
 pub struct PanelItem {
     pub id: String,
     pub title: String,
+    pub compact_title: String,
     pub selected: bool,
-    /// Greyed out when it can't do anything now.
     pub enabled: bool,
+    pub symbol: String,
+    pub help: String,
+    pub destructive: bool,
 }
 
 #[uniffi::remote(Record)]
 pub struct PanelSection {
     pub title: String,
+    pub compact_title: String,
     pub items: Vec<PanelItem>,
+    pub style: String,
 }
 
 #[uniffi::remote(Record)]
 pub struct PanelModel {
     pub open: bool,
     pub button_tooltip: String,
+    pub compact_width: f32,
     pub sections: Vec<PanelSection>,
 }

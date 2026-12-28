@@ -497,11 +497,13 @@ fn golden_lines(controls: &[(String, Did)], recent: &str) -> Vec<String> {
         .map(|(name, did)| {
             let name = name.replace(recent, "<recent>");
             let sent = did.sent.iter().map(|wire| wire.replace(recent, "<recent>")).collect::<Vec<_>>().join(" ; ");
-            // A save's steps, a Find query's hits and a print's pages arrive in changes the session thread's look finds together or apart: see [`heard_line`].
-            let saves = did
-                .sent
-                .iter()
-                .any(|wire| wire.starts_with(r#"{"cmd":"save","#) || wire.starts_with(r#"{"cmd":"find","query":""#) || wire.starts_with(r#"{"cmd":"print","#));
+            // A save's steps, a Find query's hits, a print's pages, and Edit Text's off-thread page inspection arrive in changes the session thread's look finds together or apart: see [`heard_line`].
+            let saves = did.sent.iter().any(|wire| {
+                wire.starts_with(r#"{"cmd":"save","#)
+                    || wire.starts_with(r#"{"cmd":"find","query":""#)
+                    || wire.starts_with(r#"{"cmd":"print","#)
+                    || wire.starts_with(r#"{"cmd":"edit_tool","tool":"text""#)
+            });
             let snapshot = did.sent.iter().any(|wire| wire.starts_with(r#"{"cmd":"snapshot","#));
             format!(
                 "{name} | sent [{sent}] | host {:?} understood {} | heard {}",

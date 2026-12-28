@@ -1,0 +1,922 @@
+import AppKit
+import CoreText
+import QuartzCore
+
+/// One font entry from Rust's embedded-only PDF font list or "Add Font to PDF…" submenu.
+struct TextFontOption: Decodable, Equatable {
+    let id: String
+    let label: String
+    let inPdf: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case id, label
+        case inPdf = "in_pdf"
+    }
+}
+
+/// One colour swatch decided by Rust for the Text Tool sidebar menu.
+struct TextColorSwatch: Decodable, Equatable {
+    let rgb: UInt32
+    let hex: String
+    let label: String
+    let selected: Bool
+}
+
+/// Complete Rust-decided formatting state for the Text Tool sidebar card.
+struct TextFormatModel: Decodable, Equatable {
+    let enabled: Bool
+    let hasDraft: Bool
+    let selectedFont: String
+    let selectedFontLabel: String
+    let fontSize: Float
+    let sizeLabel: String
+    let canShrink: Bool
+    let canGrow: Bool
+    let colorRgb: UInt32
+    let colorHex: String
+    let availableFonts: [TextFontOption]
+    let addableFonts: [TextFontOption]
+    let swatches: [TextColorSwatch]
+    let fontMenuLabel: String
+    let addFontLabel: String
+    let sizeDownHelp: String
+    let sizeUpHelp: String
+
+    enum CodingKeys: String, CodingKey {
+        case enabled, swatches
+        case hasDraft = "has_draft"
+        case selectedFont = "selected_font"
+        case selectedFontLabel = "selected_font_label"
+        case fontSize = "font_size"
+        case sizeLabel = "size_label"
+        case canShrink = "can_shrink"
+        case canGrow = "can_grow"
+        case colorRgb = "color_rgb"
+        case colorHex = "color_hex"
+        case availableFonts = "available_fonts"
+        case addableFonts = "addable_fonts"
+        case fontMenuLabel = "font_menu_label"
+        case addFontLabel = "add_font_label"
+        case sizeDownHelp = "size_down_help"
+        case sizeUpHelp = "size_up_help"
+    }
+}
+
+/// Decoded Rust overlay payload from `textEditorOverlayJson(core:)` — zero policy or wording lives in Swift (AGENTS.md Rule 2).
+struct TextEditorOverlayModel: Decodable {
+    let version: UInt64
+    let editMode: Bool
+    let editTool: String
+    let active: Bool
+    let acceptsPointer: Bool
+    let maxBitmapBytes: UInt64
+    let tabId: UInt32
+    let page: UInt32
+    let loading: Bool
+    let blocks: [TextOverlayBlock]
+    let draft: TextOverlayDraft?
+    let committedOverlays: [TextCommittedOverlay]
+    let format: TextFormatModel?
+
+    enum CodingKeys: String, CodingKey {
+        case version
+        case editMode = "edit_mode"
+        case editTool = "edit_tool"
+        case active
+        case acceptsPointer = "accepts_pointer"
+        case maxBitmapBytes = "max_bitmap_bytes"
+        case tabId = "tab_id"
+        case page
+        case loading
+        case blocks
+        case draft
+        case committedOverlays = "committed_overlays"
+        case format
+    }
+}
+
+struct TextOverlayBlock: Decodable {
+    let id: String
+    let kind: String
+    let editable: Bool
+    let hovered: Bool
+    let active: Bool
+    let rect: [Float]
+}
+
+struct TextOverlayGlyphRun: Decodable {
+    let fontKey: String
+    let text: String
+    let xOffsets: [Float]
+    let fallback: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case text, fallback
+        case fontKey = "font_key"
+        case xOffsets = "x_offsets"
+    }
+}
+
+struct TextOverlayLine: Decodable {
+    let text: String
+    let x: Float
+    let y: Float
+    let baselineY: Float
+    let baselineOrigin: [Float]
+    let advanceDir: [Float]
+    let upDir: [Float]
+    let width: Float
+    let height: Float
+    let fallback: Bool
+    let runs: [TextOverlayGlyphRun]
+
+    enum CodingKeys: String, CodingKey {
+        case text, x, y, width, height, fallback, runs
+        case baselineY = "baseline_y"
+        case baselineOrigin = "baseline_origin"
+        case advanceDir = "advance_dir"
+        case upDir = "up_dir"
+    }
+}
+
+struct TextOverlayDraft: Decodable {
+    let blockId: String
+    let rect: [Float]
+    let maskRect: [Float]
+    let paperRgb: UInt32
+    let nativeTurns: UInt8
+    let fontSize: Float
+    let horizScale: Float
+    let colorRgb: UInt32
+    let lines: [TextOverlayLine]
+    let selectionRects: [[Float]]
+    let markedRects: [[Float]]
+    let caretRect: [Float]?
+    let text: String
+    let selUtf16: [UInt32]
+    let markedUtf16: [UInt32]?
+    let dirty: Bool
+    let overflow: Bool
+    let overflowBanner: String?
+    let overflowBannerRect: [Float]?
+    let maskNeeded: Bool
+    let canCommit: Bool
+    let copyRestricted: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case rect, lines, text, dirty, overflow
+        case blockId = "block_id"
+        case maskRect = "mask_rect"
+        case paperRgb = "paper_rgb"
+        case nativeTurns = "native_turns"
+        case fontSize = "font_size"
+        case horizScale = "horiz_scale"
+        case colorRgb = "color_rgb"
+        case selectionRects = "selection_rects"
+        case markedRects = "marked_rects"
+        case caretRect = "caret_rect"
+        case selUtf16 = "sel_utf16"
+        case markedUtf16 = "marked_utf16"
+        case overflowBanner = "overflow_banner"
+        case overflowBannerRect = "overflow_banner_rect"
+        case maskNeeded = "mask_needed"
+        case canCommit = "can_commit"
+        case copyRestricted = "copy_restricted"
+    }
+}
+
+struct TextCommittedOverlay: Decodable {
+    let page: UInt32
+    let blockId: String
+    let rect: [Float]
+    let maskRect: [Float]
+    let paperRgb: UInt32
+    let nativeTurns: UInt8
+    let fontSize: Float
+    let horizScale: Float
+    let colorRgb: UInt32
+    let lines: [TextOverlayLine]
+
+    enum CodingKeys: String, CodingKey {
+        case page, rect, lines
+        case blockId = "block_id"
+        case maskRect = "mask_rect"
+        case paperRgb = "paper_rgb"
+        case nativeTurns = "native_turns"
+        case fontSize = "font_size"
+        case horizScale = "horiz_scale"
+        case colorRgb = "color_rgb"
+    }
+}
+
+/// Bounded cache of `CGFont`s loaded directly from Rust-supplied embedded PDF bytes or bundled `Tuffy.ttf`.
+/// Never falls back to arbitrary installed system fonts (docs/design/edit-mode.md §3, Astra M4 Blocking #4).
+@MainActor final class TextEditorFontVault {
+    private var cgFonts: [String: CGFont] = [:]
+    private var order: [String] = []
+    private static let maxFonts = 16
+
+    func clear() {
+        cgFonts.removeAll()
+        order.removeAll()
+    }
+
+    func ctFont(core: AppCore, fontKey: String, size: CGFloat) -> CTFont {
+        let ptSize = max(size, 0.5)
+        if fontKey.hasPrefix("base14:") {
+            let psName = String(fontKey.dropFirst("base14:".count))
+            return CTFontCreateWithName(psName as CFString, ptSize, nil)
+        }
+        if let cg = loadCGFont(core: core, fontKey: fontKey) {
+            return CTFontCreateWithGraphicsFont(cg, ptSize, nil, nil)
+        }
+        if fontKey != "tuffy", let tuffy = loadCGFont(core: core, fontKey: "tuffy") {
+            return CTFontCreateWithGraphicsFont(tuffy, ptSize, nil, nil)
+        }
+        return CTFontCreateWithName("Helvetica" as CFString, ptSize, nil)
+    }
+
+    private func loadCGFont(core: AppCore, fontKey: String) -> CGFont? {
+        if let existing = cgFonts[fontKey] { return existing }
+        guard let bytes = textEditorFontBytes(core: core, fontKey: fontKey), !bytes.isEmpty else { return nil }
+        let data = Data(bytes) as CFData
+        guard let provider = CGDataProvider(data: data), let font = CGFont(provider) else { return nil }
+        if cgFonts.count >= Self.maxFonts, let oldest = order.first {
+            order.removeFirst()
+            cgFonts.removeValue(forKey: oldest)
+        }
+        cgFonts[fontKey] = font
+        order.append(fontKey)
+        return font
+    }
+}
+
+/// CoreGraphics layer that paints Rust's exact block outlines, Rust-shaped & positioned glyph runs
+/// (with exact native rotations, embedded/bundled fonts, and artwork-only backdrop when ready),
+/// selection, IME underlines, caret, Rust-placed overflow banner, and protected-tab committed overlays.
+/// Strictly bounded to the visible viewport intersection and hard-capped at `maxBitmapBytes` (8 MiB).
+final class TextEditorCanvasLayer: CALayer {
+    var blocks: [TextOverlayBlock] = []
+    var draft: TextOverlayDraft?
+    var committed: [TextCommittedOverlay] = []
+    var resolvedFonts: [String: CTFont] = [:]
+    var originOffset: CGPoint = .zero
+    var invScale: CGFloat = 1.0
+    var accentColor: CGColor = NSColor(srgbRed: 0.0, green: 0.48, blue: 1.0, alpha: 1.0).cgColor
+
+    override init() {
+        super.init()
+        anchorPoint = .zero
+        zPosition = 8
+        isOpaque = false
+        needsDisplayOnBoundsChange = true
+    }
+
+    override init(layer: Any) {
+        super.init(layer: layer)
+        if let other = layer as? TextEditorCanvasLayer {
+            blocks = other.blocks
+            draft = other.draft
+            committed = other.committed
+            resolvedFonts = other.resolvedFonts
+            originOffset = other.originOffset
+            invScale = other.invScale
+            accentColor = other.accentColor
+        }
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    static func cgRect(_ r: [Float]) -> CGRect {
+        guard r.count == 4 else { return .zero }
+        return CGRect(x: CGFloat(r[0]), y: CGFloat(r[1]), width: CGFloat(r[2]), height: CGFloat(r[3]))
+    }
+
+    override func draw(in ctx: CGContext) {
+        ctx.saveGState()
+        // Translate into page-shown coordinates (layer is clipped to visible overlay rect for <= 8 MiB bitmap cap).
+        ctx.translateBy(x: -originOffset.x, y: -originOffset.y)
+
+        // 1. Committed in-memory overlays (ONLY populated for protected tabs so zero plaintext touches disk).
+        // Skip the block currently open as an active draft so shortening an expanded edit never exposes stale glyphs (R3 #8).
+        for ov in committed where ov.blockId != draft?.blockId {
+            drawPaperMask(ctx: ctx, maskRect: Self.cgRect(ov.maskRect), paperRgb: ov.paperRgb)
+            drawLines(ctx: ctx, fontSize: CGFloat(ov.fontSize), horizScale: ov.horizScale, colorRgb: ov.colorRgb, lines: ov.lines)
+        }
+
+        let accent = accentColor
+
+        // 2. Owner (2026-12-28): zero markers on inactive text — show a clean dotted field outline ONLY on hover.
+        for blk in blocks where !blk.active && blk.hovered && blk.editable {
+            let rect = Self.cgRect(blk.rect).insetBy(dx: -2.5, dy: -1.5)
+            guard rect.width > 0, rect.height > 0 else { continue }
+            let path = CGPath(roundedRect: rect, cornerWidth: 3 * invScale, cornerHeight: 3 * invScale, transform: nil)
+            ctx.addPath(path)
+            ctx.setFillColor(accent.copy(alpha: 0.05) ?? accent)
+            ctx.fillPath()
+            ctx.addPath(path)
+            ctx.setStrokeColor(accent.copy(alpha: 0.82) ?? accent)
+            ctx.setLineWidth(1.0 * invScale)
+            ctx.setLineCap(.round)
+            ctx.setLineDash(phase: 0, lengths: [2.5 * invScale, 2.5 * invScale])
+            ctx.strokePath()
+            ctx.setLineDash(phase: 0, lengths: [])
+        }
+
+        // 3. Active live draft: artwork-only backdrop (zero mask when ready!) + Rust-shaped glyphs + selection + caret + overflow banner.
+        if let draft {
+            if draft.maskNeeded {
+                drawPaperMask(ctx: ctx, maskRect: Self.cgRect(draft.maskRect), paperRgb: draft.paperRgb)
+            }
+
+            // Selection highlights.
+            let selColor = (NSColor.selectedTextBackgroundColor.usingColorSpace(.sRGB) ?? .systemBlue)
+                .withAlphaComponent(0.35)
+                .cgColor
+            ctx.setFillColor(selColor)
+            for sr in draft.selectionRects {
+                ctx.fill(Self.cgRect(sr))
+            }
+
+            // Rust-positioned glyph runs (exact font, exact native rotation, exact Tz horizontal scaling & scalar X offsets).
+            drawLines(ctx: ctx, fontSize: CGFloat(draft.fontSize), horizScale: draft.horizScale, colorRgb: draft.colorRgb, lines: draft.lines)
+
+            // IME marked text underlines.
+            ctx.setFillColor(accent)
+            for mr in draft.markedRects {
+                ctx.fill(Self.cgRect(mr))
+            }
+
+            // Active block border (minimal rounded accent blue when fitting, crisp red when overflowing).
+            let boxRect = Self.cgRect(draft.rect).insetBy(dx: -3, dy: -2)
+            let boxPath = CGPath(roundedRect: boxRect, cornerWidth: 3.5 * invScale, cornerHeight: 3.5 * invScale, transform: nil)
+            let borderColor = draft.overflow
+                ? (NSColor.systemRed.usingColorSpace(.sRGB) ?? .systemRed).cgColor
+                : accent
+            if draft.overflow {
+                ctx.addPath(boxPath)
+                ctx.setFillColor(borderColor.copy(alpha: 0.07) ?? borderColor)
+                ctx.fillPath()
+            }
+            ctx.addPath(boxPath)
+            ctx.setStrokeColor(borderColor)
+            ctx.setLineWidth(1.25 * invScale)
+            ctx.strokePath()
+
+            // Caret bar.
+            if let caret = draft.caretRect {
+                var cr = Self.cgRect(caret)
+                cr.size.width = max(cr.size.width, 1.5 * invScale)
+                ctx.setFillColor(borderColor)
+                ctx.fill(cr)
+            }
+
+            // Overflow banner pill at Rust's exact computed rect and wording.
+            if draft.overflow, let banner = draft.overflowBanner, !banner.isEmpty, let br = draft.overflowBannerRect {
+                drawOverflowBanner(ctx: ctx, text: banner, rect: Self.cgRect(br), redColor: borderColor)
+            }
+        }
+
+        ctx.restoreGState()
+    }
+
+    private func drawPaperMask(ctx: CGContext, maskRect: CGRect, paperRgb: UInt32) {
+        let mask = maskRect.insetBy(dx: -1.5, dy: -1.0)
+        ctx.setFillColor(Theme.rgb(paperRgb).cgColor)
+        ctx.fill(mask)
+    }
+
+    private func drawLines(ctx: CGContext, fontSize: CGFloat, horizScale: Float, colorRgb: UInt32, lines: [TextOverlayLine]) {
+        let textColor = Theme.rgb(colorRgb).cgColor
+        // Apply PDF horizontal scaling (`Tz` %) along advanceDir so live rendering matches Save (Astra M4 Round 2 B6).
+        let tz = CGFloat(max(horizScale, 1.0) / 100.0)
+        for line in lines {
+            guard line.baselineOrigin.count == 2, line.advanceDir.count == 2, line.upDir.count == 2 else { continue }
+            let ox = CGFloat(line.baselineOrigin[0])
+            let oy = CGFloat(line.baselineOrigin[1])
+            let advX = CGFloat(line.advanceDir[0])
+            let advY = CGFloat(line.advanceDir[1])
+            let upX = CGFloat(line.upDir[0])
+            let upY = CGFloat(line.upDir[1])
+
+            for run in line.runs {
+                let cacheKey = "\(run.fontKey)|\(fontSize)"
+                let ctFont = resolvedFonts[cacheKey]
+                    ?? resolvedFonts["tuffy|\(fontSize)"]
+                    ?? CTFontCreateWithName("Helvetica" as CFString, max(fontSize, 0.5), nil)
+                let attrs: [NSAttributedString.Key: Any] = [
+                    NSAttributedString.Key(kCTFontAttributeName as String): ctFont,
+                    NSAttributedString.Key(kCTForegroundColorAttributeName as String): textColor,
+                ]
+                var idx = 0
+                // Iterate Unicode scalars to stay 1:1 with Rust's `text.chars()` glyph offset array (Astra M4 Round 2 B6).
+                for scalar in run.text.unicodeScalars {
+                    let xOff = idx < run.xOffsets.count ? CGFloat(run.xOffsets[idx]) : 0
+                    idx += 1
+                    let px = ox + advX * xOff
+                    let py = oy + advY * xOff
+                    let astr = NSAttributedString(string: String(scalar), attributes: attrs)
+                    let ctLine = CTLineCreateWithAttributedString(astr)
+                    ctx.saveGState()
+                    // Exact 2x3 text matrix aligning glyph +x to Rust's advanceDir * (Tz/100) and glyph +y to Rust's upDir.
+                    ctx.textMatrix = CGAffineTransform(a: advX * tz, b: advY * tz, c: upX, d: upY, tx: px, ty: py)
+                    CTLineDraw(ctLine, ctx)
+                    ctx.restoreGState()
+                }
+            }
+        }
+    }
+
+    private func drawOverflowBanner(ctx: CGContext, text: String, rect: CGRect, redColor: CGColor) {
+        let font = CTFontCreateWithName("Helvetica-Bold" as CFString, 10.0, nil)
+        let attrs: [NSAttributedString.Key: Any] = [
+            NSAttributedString.Key(kCTFontAttributeName as String): font,
+            NSAttributedString.Key(kCTForegroundColorAttributeName as String): NSColor.white.cgColor,
+        ]
+        let ctLine = CTLineCreateWithAttributedString(NSAttributedString(string: text, attributes: attrs))
+        let lineBounds = CTLineGetBoundsWithOptions(ctLine, [])
+        let pillW = max(rect.width, lineBounds.width + 16)
+        let pillH = max(rect.height, 20)
+        let pill = CGRect(x: rect.minX, y: rect.minY, width: pillW, height: pillH)
+
+        let path = CGPath(roundedRect: pill, cornerWidth: 5, cornerHeight: 5, transform: nil)
+        ctx.addPath(path)
+        ctx.setFillColor(redColor.copy(alpha: 0.94) ?? redColor)
+        ctx.fillPath()
+
+        ctx.saveGState()
+        let tx = pill.minX + 8
+        let ty = pill.minY + (pillH + lineBounds.height) * 0.5 - 2.0
+        ctx.textMatrix = CGAffineTransform(a: 1, b: 0, c: 0, d: -1, tx: tx, ty: ty)
+        CTLineDraw(ctLine, ctx)
+        ctx.restoreGState()
+    }
+}
+
+/// Invisible `NSTextInputClient` first-responder host forwarding keyboard, IME composition (with explicit
+/// replacementRange for reconversion), and standard Edit menu selectors straight into Rust `UiAction::TextEdit`.
+@MainActor final class TextEditorInputView: NSView, NSTextInputClient {
+    private let core: AppCore
+    var onSync: (() -> Void)?
+    var currentDraft: (() -> TextOverlayDraft?)?
+    var caretScreenRect: (() -> NSRect)?
+
+    init(core: AppCore) {
+        self.core = core
+        super.init(frame: .zero)
+        isHidden = true
+    }
+
+    @available(*, unavailable) required init?(coder: NSCoder) { fatalError() }
+
+    override var acceptsFirstResponder: Bool { true }
+
+    private func send(_ op: String, text: String = "", x: Double = -1, y: Double = -1, flags: UInt32 = 0) {
+        _ = core.act(action: .textEdit(op: op, text: text, x: x, y: y, flags: flags))
+        if let copied = textEditorTakeClipboard(core: core) {
+            let pb = NSPasteboard.general
+            pb.clearContents()
+            pb.setString(copied, forType: .string)
+        }
+        onSync?()
+    }
+
+    private static func encodeImePayload(text: String, replacementRange: NSRange, selectedRange: NSRange) -> String {
+        let rl: Int64 = replacementRange.location == NSNotFound ? -1 : Int64(replacementRange.location)
+        let rn: Int64 = replacementRange.location == NSNotFound ? -1 : Int64(replacementRange.length)
+        let sl: Int = selectedRange.location == NSNotFound ? 0 : selectedRange.location
+        let sn: Int = selectedRange.location == NSNotFound ? 0 : selectedRange.length
+        let obj: [String: Any] = ["t": text, "rl": rl, "rn": rn, "sl": sl, "sn": sn]
+        guard let data = try? JSONSerialization.data(withJSONObject: obj),
+              let json = String(data: data, encoding: .utf8)
+        else { return text }
+        return "\u{1E}" + json
+    }
+
+    private func modifierFlags(_ event: NSEvent) -> UInt32 {
+        var f: UInt32 = 0
+        if event.modifierFlags.contains(.shift) { f |= 1 << 0 }
+        if event.modifierFlags.contains(.command) { f |= 1 << 1 }
+        if event.modifierFlags.contains(.option) { f |= 1 << 2 }
+        return f
+    }
+
+    override func keyDown(with event: NSEvent) {
+        // When an IME composition is active, let macOS input methods handle Return/arrows/deletion/Escape
+        // natively so candidate confirmation & navigation are never intercepted (Astra M4 Round 3 #10).
+        if hasMarkedText() {
+            interpretKeyEvents([event])
+            return
+        }
+        let mods = modifierFlags(event)
+        let cmd = (mods & (1 << 1)) != 0
+        let chars = event.charactersIgnoringModifiers?.lowercased() ?? ""
+        if cmd {
+            switch chars {
+            case "z":
+                send("key", text: (mods & 1) != 0 ? "redo" : "undo", flags: mods)
+                return
+            case "a":
+                send("key", text: "select_all", flags: mods)
+                return
+            case "c":
+                send("key", text: "copy", flags: mods)
+                return
+            case "x":
+                send("key", text: "cut", flags: mods)
+                return
+            case "v":
+                paste(nil)
+                return
+            default:
+                break
+            }
+            if event.keyCode == 36 || event.keyCode == 76 {
+                send("key", text: "return", flags: mods)
+                return
+            }
+            super.keyDown(with: event)
+            return
+        }
+
+        switch event.keyCode {
+        case 53: send("key", text: "escape", flags: mods); return
+        case 36, 76: send("key", text: "return", flags: mods); return
+        case 51: send("key", text: "backspace", flags: mods); return
+        case 117: send("key", text: "delete", flags: mods); return
+        case 123: send("key", text: "left", flags: mods); return
+        case 124: send("key", text: "right", flags: mods); return
+        case 126: send("key", text: "up", flags: mods); return
+        case 125: send("key", text: "down", flags: mods); return
+        case 115: send("key", text: "home", flags: mods); return
+        case 119: send("key", text: "end", flags: mods); return
+        default: break
+        }
+        interpretKeyEvents([event])
+    }
+
+    @objc func copy(_ sender: Any?) { send("key", text: "copy") }
+    @objc func cut(_ sender: Any?) { send("key", text: "cut") }
+    @objc func paste(_ sender: Any?) {
+        if let str = NSPasteboard.general.string(forType: .string), !str.isEmpty {
+            send("insert", text: str)
+        }
+    }
+    override func selectAll(_ sender: Any?) { send("key", text: "select_all") }
+    @objc func undo(_ sender: Any?) { send("key", text: "undo") }
+    @objc func redo(_ sender: Any?) { send("key", text: "redo") }
+
+    // MARK: NSTextInputClient
+
+    nonisolated func insertText(_ string: Any, replacementRange: NSRange) {
+        let str = (string as? NSAttributedString)?.string ?? (string as? String) ?? ""
+        MainActor.assumeIsolated {
+            let payload = Self.encodeImePayload(text: str, replacementRange: replacementRange, selectedRange: NSRange(location: 0, length: 0))
+            // Use dedicated `ime_insert` op so literal clipboard pastes via `insert` can never forge IME ranges (Astra M4 R4 #5).
+            self.send("ime_insert", text: payload)
+        }
+    }
+
+    nonisolated override func doCommand(by selector: Selector) {
+        MainActor.assumeIsolated {
+            switch selector {
+            case #selector(NSResponder.insertNewline(_:)): self.send("key", text: "return")
+            case #selector(NSResponder.deleteBackward(_:)): self.send("key", text: "backspace")
+            case #selector(NSResponder.deleteForward(_:)): self.send("key", text: "delete")
+            case #selector(NSResponder.deleteWordBackward(_:)): self.send("key", text: "backspace", flags: 1 << 2)
+            case #selector(NSResponder.cancelOperation(_:)): self.send("key", text: "escape")
+            case #selector(NSResponder.moveLeft(_:)): self.send("key", text: "left")
+            case #selector(NSResponder.moveRight(_:)): self.send("key", text: "right")
+            case #selector(NSResponder.moveUp(_:)): self.send("key", text: "up")
+            case #selector(NSResponder.moveDown(_:)): self.send("key", text: "down")
+            case #selector(NSResponder.moveLeftAndModifySelection(_:)): self.send("key", text: "left", flags: 1 << 0)
+            case #selector(NSResponder.moveRightAndModifySelection(_:)): self.send("key", text: "right", flags: 1 << 0)
+            case #selector(NSResponder.moveUpAndModifySelection(_:)): self.send("key", text: "up", flags: 1 << 0)
+            case #selector(NSResponder.moveDownAndModifySelection(_:)): self.send("key", text: "down", flags: 1 << 0)
+            case #selector(NSResponder.selectAll(_:)): self.send("key", text: "select_all")
+            default: break
+            }
+        }
+    }
+
+    nonisolated func setMarkedText(_ string: Any, selectedRange: NSRange, replacementRange: NSRange) {
+        let str = (string as? NSAttributedString)?.string ?? (string as? String) ?? ""
+        MainActor.assumeIsolated {
+            let payload = Self.encodeImePayload(text: str, replacementRange: replacementRange, selectedRange: selectedRange)
+            self.send("marked", text: payload)
+        }
+    }
+
+    nonisolated func unmarkText() {
+        MainActor.assumeIsolated { self.send("unmark") }
+    }
+
+    nonisolated func selectedRange() -> NSRange {
+        MainActor.assumeIsolated {
+            guard let s = self.currentDraft?()?.selUtf16, s.count == 2 else { return NSRange(location: NSNotFound, length: 0) }
+            return NSRange(location: Int(s[0]), length: Int(s[1]))
+        }
+    }
+
+    nonisolated func markedRange() -> NSRange {
+        MainActor.assumeIsolated {
+            guard let m = self.currentDraft?()?.markedUtf16, m.count == 2 else { return NSRange(location: NSNotFound, length: 0) }
+            return NSRange(location: Int(m[0]), length: Int(m[1]))
+        }
+    }
+
+    nonisolated func hasMarkedText() -> Bool { MainActor.assumeIsolated { self.currentDraft?()?.markedUtf16 != nil } }
+
+    nonisolated func attributedSubstring(forProposedRange range: NSRange, actualRange: NSRangePointer?) -> NSAttributedString? {
+        let sub: String? = MainActor.assumeIsolated {
+            guard let text = self.currentDraft?()?.text else { return nil }
+            let ns = text as NSString
+            guard range.location != NSNotFound, range.location <= ns.length else { return nil }
+            let clamped = NSRange(location: range.location, length: min(range.length, ns.length - range.location))
+            actualRange?.pointee = clamped
+            return ns.substring(with: clamped)
+        }
+        return sub.map { NSAttributedString(string: $0) }
+    }
+
+    nonisolated func validAttributesForMarkedText() -> [NSAttributedString.Key] { [] }
+
+    nonisolated func firstRect(forCharacterRange range: NSRange, actualRange: NSRangePointer?) -> NSRect {
+        MainActor.assumeIsolated {
+            actualRange?.pointee = range
+            return self.caretScreenRect?() ?? .zero
+        }
+    }
+
+    nonisolated func characterIndex(for point: NSPoint) -> Int { 0 }
+}
+
+/// Coordinates Rust's `TextEditorOverlay` with `PageArea`'s page layers and `TextEditorInputView`.
+@MainActor final class TextEditorOverlayController {
+    private let core: AppCore
+    private let fonts = TextEditorFontVault()
+    let inputView: TextEditorInputView
+    private(set) var model: TextEditorOverlayModel?
+    private var layers: [UInt32: TextEditorCanvasLayer] = [:]
+    private var lastFrames: [UInt32: CGRect] = [:]
+    private var lastVersion: UInt64 = 0
+    private var lastDraftBlockId: String?
+    private var lastTabId: UInt32 = 0
+    private var lastPage: UInt32 = 0
+
+    init(core: AppCore) {
+        self.core = core
+        self.inputView = TextEditorInputView(core: core)
+        self.inputView.currentDraft = { [weak self] in self?.model?.draft }
+    }
+
+    var isActive: Bool { model?.active == true }
+    var acceptsPointer: Bool { model?.acceptsPointer == true }
+    var hasDraft: Bool { model?.draft != nil }
+    var hasCommittedOverlays: Bool { !(model?.committedOverlays.isEmpty ?? true) }
+
+    /// Whether a pointer down at document-space `point` belongs to the text editor (active draft or hit block),
+    /// allowing Snapshot tool and ordinary drag selection outside blocks to work unobstructed (Significant #7).
+    func shouldInterceptPointer(atDocument point: NSPoint, pageLayers: [UInt32: CALayer], documentView: NSView) -> Bool {
+        guard let m = model, m.acceptsPointer else { return false }
+        if m.draft != nil { return true }
+        guard let pageLayer = pageLayers[m.page], let docLayer = documentView.layer else { return false }
+        let ptInPage = docLayer.convert(point, to: pageLayer)
+        for blk in m.blocks {
+            let r = TextEditorCanvasLayer.cgRect(blk.rect).insetBy(dx: -4, dy: -4)
+            if r.contains(ptInPage) { return true }
+        }
+        return false
+    }
+
+    func sync(
+        pageLayers: [UInt32: CALayer],
+        documentView: NSView,
+        scrollView: NSScrollView,
+        backing: Double,
+        isQuiet: Bool,
+        isReadingPane: Bool,
+        forceRedraw: Bool = false
+    ) {
+        if !isReadingPane {
+            clear()
+            model = nil
+            lastVersion = 0
+            lastDraftBlockId = nil
+            return
+        }
+        let raw = textEditorOverlayJson(core: core)
+        guard let data = raw.data(using: .utf8),
+              let next = try? JSONDecoder().decode(TextEditorOverlayModel.self, from: data)
+        else { return }
+
+        if (!next.active && next.committedOverlays.isEmpty) || next.tabId != lastTabId || next.page != lastPage {
+            fonts.clear()
+        }
+        lastTabId = next.tabId
+        lastPage = next.page
+
+        let versionChanged = next.version != lastVersion
+        let nextDraftId = next.draft?.blockId
+        let draftOpenedOrSwitched = nextDraftId != nil && nextDraftId != lastDraftBlockId
+        let draftClosed = nextDraftId == nil && lastDraftBlockId != nil
+        model = next
+        lastVersion = next.version
+        lastDraftBlockId = nextDraftId
+
+        if inputView.superview !== documentView {
+            documentView.addSubview(inputView)
+        }
+        inputView.isHidden = next.draft == nil
+
+        // Take first responder ONLY when a draft newly opens/switches — NEVER steal focus from Find or Palette on background sync (Significant #7).
+        if !isQuiet, let window = scrollView.window {
+            if draftOpenedOrSwitched {
+                if window.firstResponder !== inputView {
+                    window.makeFirstResponder(inputView)
+                }
+            } else if draftClosed && window.firstResponder === inputView {
+                window.makeFirstResponder(window.contentView)
+            }
+        }
+
+        inputView.caretScreenRect = { [weak self, weak documentView, weak scrollView] in
+            guard let self, let draft = self.model?.draft, let caret = draft.caretRect, caret.count == 4,
+                  let pageLayer = pageLayers[self.model?.page ?? 0],
+                  let doc = documentView, let docLayer = doc.layer, let win = scrollView?.window
+            else { return .zero }
+            let inPage = CGRect(x: CGFloat(caret[0]), y: CGFloat(caret[1]), width: CGFloat(caret[2]), height: CGFloat(caret[3]))
+            let inDoc = pageLayer.convert(inPage, to: docLayer)
+            let inWin = doc.convert(inDoc, to: nil)
+            return win.convertToScreen(inWin)
+        }
+
+        var neededPages: Set<UInt32> = []
+        if next.active && (!next.blocks.isEmpty || next.draft != nil) {
+            neededPages.insert(next.page)
+        }
+        var committedByPage: [UInt32: [TextCommittedOverlay]] = [:]
+        for ov in next.committedOverlays {
+            neededPages.insert(ov.page)
+            committedByPage[ov.page, default: []].append(ov)
+        }
+
+        // Remove stale layers from pages that no longer need overlays.
+        for (page, layer) in layers where !neededPages.contains(page) || pageLayers[page] == nil {
+            layer.removeFromSuperlayer()
+            layers.removeValue(forKey: page)
+            lastFrames.removeValue(forKey: page)
+        }
+
+        let mag = max(scrollView.magnification, 0.01)
+        let visibleDoc = scrollView.contentView.bounds
+        let maxPixels = Double(max(next.maxBitmapBytes, 1024 * 1024) / 4)
+
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        for page in neededPages {
+            guard let parent = pageLayers[page], let docLayer = documentView.layer else { continue }
+            let pageBlocks = (next.active && page == next.page) ? next.blocks : []
+            let pageDraft = (next.active && page == next.page) ? next.draft : nil
+            let pageCommitted = committedByPage[page] ?? []
+
+            let contentRect = computeContentBounds(blocks: pageBlocks, draft: pageDraft, committed: pageCommitted)
+                .intersection(parent.bounds)
+            let visibleInPage = parent.convert(visibleDoc, from: docLayer)
+                .insetBy(dx: -32, dy: -32)
+                .intersection(parent.bounds)
+            let targetFrame = contentRect.intersection(visibleInPage).integral
+
+            if targetFrame.isNull || targetFrame.width < 1 || targetFrame.height < 1 {
+                layers.removeValue(forKey: page)?.removeFromSuperlayer()
+                lastFrames.removeValue(forKey: page)
+                continue
+            }
+
+            let frameChanged = lastFrames[page] != targetFrame
+            if !versionChanged && !forceRedraw && !frameChanged && layers[page]?.superlayer === parent {
+                continue
+            }
+            lastFrames[page] = targetFrame
+
+            let layer = layers[page] ?? {
+                let made = TextEditorCanvasLayer()
+                parent.addSublayer(made)
+                layers[page] = made
+                return made
+            }()
+            if layer.superlayer !== parent {
+                layer.removeFromSuperlayer()
+                parent.addSublayer(layer)
+            }
+
+            // Hard integer backing-store byte cap: guarantee `ceil(w * scale) * ceil(h * scale) <= maxPixels` (Astra M4 R3 #6).
+            let pageScale = max(parent.affineTransform().a.magnitude + parent.affineTransform().b.magnitude, 0.001)
+            var scale = CGFloat(max(backing, 1.0)) * min(max(pageScale * mag, 0.05), 4.0)
+            let w = Double(targetFrame.width)
+            let h = Double(targetFrame.height)
+            let backingPixels: (CGFloat) -> Double = { s in
+                ceil(w * Double(s)) * ceil(h * Double(s))
+            }
+            if w > 0 && h > 0 && backingPixels(scale) > maxPixels {
+                var s = CGFloat(floor(sqrt(maxPixels / (w * h)) * 10000.0) / 10000.0)
+                while s > 0 && backingPixels(s) > maxPixels {
+                    s = CGFloat(floor(Double(s) * 10000.0 - 1.0) / 10000.0)
+                }
+                scale = s
+            }
+            if scale <= 0 || backingPixels(scale) > maxPixels {
+                layers.removeValue(forKey: page)?.removeFromSuperlayer()
+                lastFrames.removeValue(forKey: page)
+                continue
+            }
+
+            var resolvedFonts: [String: CTFont] = [:]
+            if let d = pageDraft {
+                collectFonts(into: &resolvedFonts, fontSize: CGFloat(d.fontSize), lines: d.lines)
+            }
+            for ov in pageCommitted {
+                collectFonts(into: &resolvedFonts, fontSize: CGFloat(ov.fontSize), lines: ov.lines)
+            }
+
+            layer.frame = targetFrame
+            layer.originOffset = targetFrame.origin
+            layer.contentsScale = scale
+            layer.invScale = 1.0 / max(pageScale * mag, 0.25)
+            layer.accentColor = Theme.accent.cg
+            layer.blocks = pageBlocks
+            layer.draft = pageDraft
+            layer.committed = pageCommitted
+            layer.resolvedFonts = resolvedFonts
+            layer.setNeedsDisplay()
+            if isQuiet {
+                layer.displayIfNeeded()
+            }
+        }
+        CATransaction.commit()
+    }
+
+    private func collectFonts(into map: inout [String: CTFont], fontSize: CGFloat, lines: [TextOverlayLine]) {
+        for line in lines {
+            for run in line.runs {
+                let key = "\(run.fontKey)|\(fontSize)"
+                if map[key] == nil {
+                    map[key] = fonts.ctFont(core: core, fontKey: run.fontKey, size: fontSize)
+                }
+            }
+        }
+    }
+
+    private func computeContentBounds(
+        blocks: [TextOverlayBlock],
+        draft: TextOverlayDraft?,
+        committed: [TextCommittedOverlay]
+    ) -> CGRect {
+        var union = CGRect.null
+        for b in blocks where !b.active && b.hovered && b.editable {
+            union = union.union(TextEditorCanvasLayer.cgRect(b.rect).insetBy(dx: -8, dy: -8))
+        }
+        if let d = draft {
+            union = union.union(TextEditorCanvasLayer.cgRect(d.rect).insetBy(dx: -12, dy: -12))
+            union = union.union(TextEditorCanvasLayer.cgRect(d.maskRect).insetBy(dx: -8, dy: -8))
+            if let br = d.overflowBannerRect {
+                union = union.union(TextEditorCanvasLayer.cgRect(br).insetBy(dx: -24, dy: -8))
+            }
+        }
+        for ov in committed where ov.blockId != draft?.blockId {
+            union = union.union(TextEditorCanvasLayer.cgRect(ov.rect).insetBy(dx: -8, dy: -8))
+            union = union.union(TextEditorCanvasLayer.cgRect(ov.maskRect).insetBy(dx: -8, dy: -8))
+        }
+        return union
+    }
+
+    func clear() {
+        for layer in layers.values { layer.removeFromSuperlayer() }
+        layers.removeAll()
+        lastFrames.removeAll()
+        lastVersion = 0
+        lastTabId = 0
+        lastPage = 0
+        fonts.clear()
+        inputView.isHidden = true
+    }
+
+    func hidePage(_ page: UInt32) {
+        layers.removeValue(forKey: page)?.removeFromSuperlayer()
+        lastFrames.removeValue(forKey: page)
+    }
+
+    var hoveredEditable: Bool {
+        guard let m = model, m.acceptsPointer else { return false }
+        return m.blocks.contains(where: { $0.hovered && $0.editable })
+    }
+
+    func handleClick(atDocument point: NSPoint, clicks: Int, shift: Bool) {
+        let flags = UInt32(max(min(clicks, 4), 1)) | (shift ? (1 << 8) : 0)
+        _ = core.act(action: .textEdit(op: "click", text: "", x: point.x, y: point.y, flags: flags))
+    }
+
+    func handleHover(atDocument point: NSPoint) {
+        _ = core.act(action: .textEdit(op: "hover", text: "", x: point.x, y: point.y, flags: 0))
+    }
+}

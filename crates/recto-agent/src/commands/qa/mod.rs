@@ -82,6 +82,11 @@ pub const ON_THE_SHOWN_TAB: &[&str] = &[
     "thumb_key",
     "thumb_context",
     "thumb_drop_pdf",
+    "text_edit_click",
+    "text_edit_type",
+    "text_edit_key",
+    "text_edit_commit",
+    "text_edit_cancel",
 ];
 
 impl Cmd for QaDrive {

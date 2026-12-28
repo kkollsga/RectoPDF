@@ -222,7 +222,7 @@ impl Reader {
     pub(super) fn update_note(&mut self) {
         let note = self.docs.shown().and_then(|doc| {
             if let Some(problem) = &doc.drawing.problem {
-                return Some(problem.clone());
+                return Some(problem.to_string());
             }
             for page in self.visible_pages(doc) {
                 if let Some(message) = doc.drawing.issues.get(&page).and_then(|issue| issue.message.as_ref()) {

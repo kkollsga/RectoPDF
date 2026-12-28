@@ -151,7 +151,10 @@ fn send_jump(engine: &Engine, shown: &PaneSnapshot) -> Option<(TabId, Stop, u64)
 /// **A page view for each pane, and no more,** each showing what the session has for it: one that's gone ends with what it held. The jumps sent are said
 /// to the session ([`places::jumps_sent`]); one not sent, as on a pane with no page view yet, waits for the next look. Says whether any pane shows another
 /// tab than it did.
-fn show_in_panes(inner: &Inner, synced: &mut Synced, panes: &[PaneSnapshot], paper: PaperKind) -> bool {
+fn show_in_panes(inner: &Inner, synced: &mut Synced, panes: &mut [PaneSnapshot], paper: PaperKind) -> bool {
+    let queue = Arc::clone(&inner.core);
+    let overrides_by_pane =
+        crate::text_editor::collect_page_overrides(inner.tools.text_editor(), &inner.host.session, panes, move || queue.push(CoreCall::Reconcile));
     let count = panes.len().max(1);
     if synced.count != count {
         let window_open = !inner.window.is_closed();
@@ -172,6 +175,9 @@ fn show_in_panes(inner: &Inner, synced: &mut Synced, panes: &[PaneSnapshot], pap
         // Each jump with the page view it was sent to, by its number (`Panes::set_count`).
         let view = u8::try_from(pane).unwrap_or(u8::MAX);
         sent.extend(show_in_pane(inner, &engine, &mut synced.panes[pane], snapshot).map(|(id, stop, stamp)| (id, stop, stamp, view)));
+        if let Some(overrides) = overrides_by_pane.get(pane) {
+            recto_reader::engine::set_page_overrides(&engine, snapshot.id.0, overrides.clone());
+        }
         #[cfg(any(test, feature = "testkit"))]
         inner.serving.place_seams.pane_shown(pane);
         super::highlight::give(&engine, &mut synced.panes[pane].marks, snapshot.id, snapshot.marks.as_ref(), paper);
@@ -241,7 +247,7 @@ pub fn reconcile(inner: &Inner, synced: &mut Synced, events: &mut Vec<Event>) {
         inner.window.follow_tab(active);
         synced.active = active;
     }
-    let panes_changed = show_in_panes(inner, synced, &facts.panes, paper);
+    let panes_changed = show_in_panes(inner, synced, &mut facts.panes, paper);
     #[cfg(any(test, feature = "testkit"))]
     inner.serving.place_seams.look_done();
     inner.panes.set_given(places::given_to_views(synced));
@@ -326,7 +332,7 @@ pub fn reconcile(inner: &Inner, synced: &mut Synced, events: &mut Vec<Event>) {
     } else {
         Vec::new()
     };
-    let editor_changed = sync_page_editor(&inner.tools, &inner.host.session, &mut facts, paper, &reading_engine, events);
+    let editor_changed = sync_page_editor(&inner.tools, &inner.host, &inner.keys, &inner.core, &mut facts, paper, &reading_engine, events);
     let model = crate::reader_view(
         &facts,
         crate::Surfaces {
@@ -400,9 +406,12 @@ pub fn reconcile(inner: &Inner, synced: &mut Synced, events: &mut Vec<Event>) {
     inner.serving.place_seams.look_ended();
 }
 
+#[allow(clippy::too_many_arguments)]
 fn sync_page_editor(
     tools: &super::tools::Tools,
-    session: &SessionHost,
+    host: &super::AppHost,
+    keys: &Arc<recto_reader::engine::Keyring>,
+    core: &Arc<CoreQueue>,
     facts: &mut crate::model::Facts,
     paper: PaperKind,
     reading_engine: &Engine,
@@ -416,7 +425,16 @@ fn sync_page_editor(
         live_tabs.extend_from_slice(&pane.warm);
     }
     tools.page_editor().retain_live_tabs(&live_tabs);
-    crate::page_editor::sync_from_reconcile(tools.page_editor(), facts, paper, reading_engine.selection().hidden_version(), session, events)
+    let page_changed = crate::page_editor::sync_from_reconcile(
+        tools.page_editor(),
+        facts,
+        paper,
+        reading_engine.selection().hidden_version(),
+        &host.session,
+        events,
+    );
+    let text_changed = crate::text_editor::sync_from_reconcile(tools.text_editor(), &host.session, keys, core, facts, paper.rgb(), tools.tool().is_on());
+    page_changed || text_changed
 }
 
 /// **What the window's Save is for the tab being read, decided by Rust.** A signed file's (SPEC decision 27): an edit a Save over it would break the signature

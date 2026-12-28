@@ -555,10 +555,11 @@ impl QaBridge {
                 }
             }
             "appearance" | "window" | "hover" | "compare_click" | "pane_focus" | "pane_scroll" | "resize" | "contents_scroll" | "contents_pointer"
-            | "corner_pointer" | "reduce_motion" | "reveal" | "scroller_style" | "button" | "zoom_type" | "page_type" | "find_type" | "find_key"
-            | "find_click" | "swipe" | "full_screen" | "minimise" | "hide_app" | "focus" | "frontmost" | "sheet" | "sheet_answer" | "sidebar_width"
-            | "accessibility" | "sidebar_tab" | "thumb_click" => check_drive_value(verb, value)?,
-            "menu" | "panel" | "key_action" | "context_menu" | "pane_context_menu" | "thumb_drag" | "thumb_key" | "thumb_context" | "thumb_drop_pdf" => {
+            | "corner_pointer" | "reduce_motion" | "reveal" | "scroller_style" | "zoom_type" | "page_type" | "find_type" | "find_key" | "find_click"
+            | "swipe" | "full_screen" | "minimise" | "hide_app" | "focus" | "frontmost" | "sheet" | "sidebar_width" | "accessibility" | "sidebar_tab"
+            | "thumb_click" => check_drive_value(verb, value)?,
+            "menu" | "panel" | "key_action" | "context_menu" | "pane_context_menu" | "button" | "sheet_answer" | "thumb_drag" | "thumb_key"
+            | "thumb_context" | "thumb_drop_pdf" | "text_edit_click" | "text_edit_type" | "text_edit_key" | "text_edit_commit" | "text_edit_cancel" => {
                 self.check_page_editor_drive(actor, verb, value)?
             }
             "palette_type" | "palette_key" => return self.drive_palette(actor, verb, value),
@@ -576,18 +577,9 @@ impl QaBridge {
                 return self.ask("copied", value);
             }
             // A place is said as an agent has it, on a page, and goes in by the document's coordinates, on the way to the window's, so it goes through what a real pointer's position does.
-            "mouse_down" | "mouse_drag" | "pointer" => {
-                let place = parse_page_place(value)?;
-                let (x, y) = self
-                    .reading_engine()
-                    .points()
-                    .document_point(place.page, place.x, place.y)
-                    .ok_or_else(|| bad("That page isn't in this document."))?;
-                self.ask(verb, &format!("{x},{y},{},{}", place.clicks, u8::from(place.shift)))?;
-                self.core.flush(ANSWER_AFTER_CLICK);
-                return self.ask("state", "");
-            }
-            "mouse_up" | "notice_button" | "zoom_escape" | "page_escape" => {}
+            "mouse_down" | "mouse_drag" | "pointer" => return self.drive_pointer(actor, verb, value),
+            "mouse_up" => self.check_text_editor_pointer_drive(actor, verb)?,
+            "notice_button" | "zoom_escape" | "page_escape" => {}
             // Where the print goes is checked by `check_print_target`.
             "print_to_pdf" => self.check_print_target(value)?,
             "scroll" => {
@@ -608,10 +600,54 @@ impl QaBridge {
         Ok(delivery::report(delivered, self.ask("state", "")?))
     }
 
+    fn drive_pointer(&self, actor: recto_agent::Actor, verb: &str, value: &str) -> Result<Value, AgentError> {
+        if verb != "pointer" {
+            self.check_text_editor_pointer_drive(actor, verb)?;
+        }
+        let place = parse_page_place(value)?;
+        let (x, y) = self
+            .reading_engine()
+            .points()
+            .document_point(place.page, place.x, place.y)
+            .ok_or_else(|| bad("That page isn't in this document."))?;
+        self.ask(verb, &format!("{x},{y},{},{}", place.clicks, u8::from(place.shift)))?;
+        self.core.flush(ANSWER_AFTER_CLICK);
+        self.ask("state", "")
+    }
+
+    fn check_text_editor_pointer_drive(&self, actor: recto_agent::Actor, verb: &str) -> Result<(), AgentError> {
+        let Some(inner) = self.inner() else {
+            return Err(bad("The app is going away."));
+        };
+        if !inner.tools.text_editor().is_text_tool_active() {
+            return Ok(());
+        }
+        refused_in_a_release_for_text_commit(recto_platform::RELEASE_BUILD, true, verb)?;
+        if !actor.may(recto_agent::Access::At(recto_agent::Level::Full)) {
+            return Err(AgentError::new(
+                Code::PERMISSION_DENIED,
+                "This QA pointer action can commit or edit text as the person and requires Full access.",
+                exit::PERMISSION,
+            ));
+        }
+        as_person::check_tests_files(&inner, &[])
+    }
+
     fn check_page_editor_drive(&self, actor: recto_agent::Actor, verb: &str, value: &str) -> Result<(), AgentError> {
         check_drive_value(verb, value)?;
-        if let Some(item) = qa_mutation_item(verb, value)
+        let inner = self.inner().ok_or_else(|| bad("The app is going away."))?;
+        let has_draft = inner.tools.text_editor().has_active_draft();
+        let commits_draft = has_draft && qa_commits_text_draft(verb, value);
+        if commits_draft {
+            refused_in_a_release_for_text_commit(recto_platform::RELEASE_BUILD, true, verb)?;
+        }
+        if matches!(verb, "button" | "sheet_answer") {
+            if !commits_draft {
+                return Ok(());
+            }
+        } else if let Some(item) = qa_mutation_item(verb, value)
             && !is_page_editor_mutation(item)
+            && !commits_draft
         {
             return Ok(());
         }
@@ -622,7 +658,6 @@ impl QaBridge {
                 exit::PERMISSION,
             ));
         }
-        let inner = self.inner().ok_or_else(|| bad("The app is going away."))?;
         if verb == "thumb_drop_pdf" {
             let (_, path) = value.split_once(':').ok_or_else(|| bad("Expected `GAP:PATH`."))?;
             if let Some(folders) = inner.host.session.confinement() {
@@ -649,8 +684,10 @@ impl QaBridge {
                 // Never forward bare `"return"` when Rust has no eligible selected row (Astra M2 Round 4 #1).
                 return self.ask("state", "");
             };
-            if is_page_editor_mutation(&row.id) {
+            let commits_draft = inner.tools.text_editor().has_active_draft() && is_text_draft_commit_item(&row.id);
+            if is_page_editor_mutation(&row.id) || commits_draft {
                 refused_in_a_release(recto_platform::RELEASE_BUILD, "menu", &row.id)?;
+                refused_in_a_release_for_text_commit(recto_platform::RELEASE_BUILD, commits_draft, &row.id)?;
                 self.check_page_editor_drive(actor, "menu", &row.id)?;
             }
             forwarded = format!("return:{}", row.id);
@@ -726,6 +763,7 @@ impl QaBridge {
             "hangs": { "startup": self.watchdog.startup_json(), "over_1s": over_note, "over_2s": over_fail, "worst_ms": worst, "note_ms": NOTE_MS, "fail_ms": FAIL_MS, "unbracketed_blocks": self.watchdog.unbracketed(), "over_budget": self.watchdog.slow_json(), "worst": self.watchdog.worst_stall().map_or(Value::Null, |stall| json!({ "wall_ms": stall.wall_ms, "cpu_ms": stall.cpu_ms, "window_ms": stall.window_ms, "state": stall.state, "waiting_looks": stall.waiting_looks, "running_looks": stall.running_looks, "verb": stall.verb, "ended": stall.ended })) },
             "printing": self.inner().map_or(Value::Null, |inner| json!({ "busy": inner.tools.printing().busy(), "notice": inner.tools.printing().notice(), "pid": std::process::id() })),
             "snapshot": self.inner().map_or(Value::Null, |inner| json!({ "on": inner.tools.tool().is_on(), "drawing": inner.tools.tool().is_drawing(), "once": inner.tools.tool().is_once(), "busy": inner.tools.tool().busy(), "notice": inner.tools.tool().notice().map(|notice| notice.text) })),
+            "text_editor": self.inner().map_or(Value::Null, |inner| inner.tools.text_editor().qa_report()),
             "slow": slow_report(),
         }))
     }
@@ -885,6 +923,34 @@ pub(crate) fn password_sheet_is_a_tests(inner: &Inner) -> Result<(), AgentError>
         .map(|ask| ask.path.clone())
         .ok_or_else(|| bad("No password sheet is open."))?;
     as_person::check_tests_files(inner, &[path.as_path()])
+}
+
+/// Whether a menu/panel/palette ID commits an active in-place text draft as the person (Astra M4 Blocking #1 + R5 #1).
+pub(crate) fn is_text_draft_commit_item(id: &str) -> bool {
+    matches!(id, "edit_mode.done" | "edit_mode.toggle" | "edit_tool.pages" | "file.save")
+}
+
+/// Whether a QA verb + value can commit or discard an active in-place text draft as the person (Astra M4 R5 #1).
+pub(crate) fn qa_commits_text_draft(verb: &str, value: &str) -> bool {
+    match verb {
+        "menu" | "panel" | "key_action" | "context_menu" => is_text_draft_commit_item(value),
+        "pane_context_menu" | "contents_context_menu" => value.split_once(':').is_some_and(|(_, item)| is_text_draft_commit_item(item)),
+        "button" => value == "save",
+        "sheet_answer" => true,
+        _ => false,
+    }
+}
+
+/// Refuses person-acting text-draft commit routes in release builds (Astra M4 Blocking #1).
+pub(crate) fn refused_in_a_release_for_text_commit(release: bool, commits_draft: bool, _route: &str) -> Result<(), AgentError> {
+    if release && commits_draft {
+        return Err(AgentError::new(
+            Code::QA_REFUSED,
+            "A release build doesn't act as the person for a test: this QA verb is only in a development build.",
+            exit::FAILED,
+        ));
+    }
+    Ok(())
 }
 
 /// Whether a menu/panel/palette/key-action ID performs a person-only page edit, history, or clipboard action

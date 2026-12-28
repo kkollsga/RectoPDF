@@ -1,0 +1,12 @@
+text_editor.active
+text_editor.blocks_editable
+text_editor.blocks_total
+text_editor.committed_overlays
+text_editor.draft
+text_editor.edit_mode
+text_editor.edit_tool
+text_editor.hovered_block
+text_editor.loading
+text_editor.page
+text_editor.protected
+text_editor.tab

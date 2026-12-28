@@ -2079,17 +2079,17 @@ null
 {"cmd":"text_edit_blocks"}
     refused {"error":{"candidates":[],"code":"bad_command","exit":1,"message":"That isn't a command RectoPDF knows.","next":"`recto help` lists every command."},"ok":false,"v":1}
 {"cmd":"text_edit_preview","block":"blk-0123456789abcdef","page":1,"text":"Hello"}
-    ok text_edit_preview TextEditPreview { tab: "active", block: "blk-0123456789abcdef", page: 1, text: "Hello", chars: None }
+    ok text_edit_preview TextEditPreview { tab: "active", block: "blk-0123456789abcdef", page: 1, text: "Hello", chars: None, font: None, size: None, color: None }
 {"cmd":"text_edit_preview","tab":"#2","block":"blk-0123456789abcdef","page":2,"text":"Hi","chars":"0-3"}
-    ok text_edit_preview TextEditPreview { tab: "#2", block: "blk-0123456789abcdef", page: 2, text: "Hi", chars: Some("0-3") }
+    ok text_edit_preview TextEditPreview { tab: "#2", block: "blk-0123456789abcdef", page: 2, text: "Hi", chars: Some("0-3"), font: None, size: None, color: None }
 {"cmd":"text_edit_preview","block":"blk-0123456789abcdef","page":1,"text":"Hello","extra":1}
     refused {"error":{"candidates":[],"code":"bad_command","exit":1,"message":"That isn't a command RectoPDF knows.","next":"`recto help` lists every command."},"ok":false,"v":1}
 {"cmd":"text_edit_preview","page":1}
     refused {"error":{"candidates":[],"code":"bad_command","exit":1,"message":"That isn't a command RectoPDF knows.","next":"`recto help` lists every command."},"ok":false,"v":1}
 {"cmd":"text_edit_replace","block":"blk-0123456789abcdef","page":1,"text":"Updated"}
-    ok text_edit_replace TextEditReplace { tab: "active", block: "blk-0123456789abcdef", page: 1, text: "Updated", chars: None }
+    ok text_edit_replace TextEditReplace { tab: "active", block: "blk-0123456789abcdef", page: 1, text: "Updated", chars: None, font: None, size: None, color: None }
 {"cmd":"text_edit_replace","tab":"#2","block":"blk-0123456789abcdef","page":2,"text":"New","chars":"0-4"}
-    ok text_edit_replace TextEditReplace { tab: "#2", block: "blk-0123456789abcdef", page: 2, text: "New", chars: Some("0-4") }
+    ok text_edit_replace TextEditReplace { tab: "#2", block: "blk-0123456789abcdef", page: 2, text: "New", chars: Some("0-4"), font: None, size: None, color: None }
 {"cmd":"text_edit_replace","block":"blk-0123456789abcdef","page":1,"text":"Updated","extra":1}
     refused {"error":{"candidates":[],"code":"bad_command","exit":1,"message":"That isn't a command RectoPDF knows.","next":"`recto help` lists every command."},"ok":false,"v":1}
 {"cmd":"text_edit_replace","page":1}

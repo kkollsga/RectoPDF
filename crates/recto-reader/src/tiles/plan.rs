@@ -119,7 +119,7 @@ impl Reader {
             .chain(around)
             .find(|page| !doc.layout.is_known(*page) && !waiting_on_issue(page))
         {
-            let (file, source_page) = doc.map.source(page)?;
+            let (file, source_page) = doc.source(page)?;
             let generation = self.work.fresh_generation();
             return Some(Some(JobPlan {
                 tab,
@@ -135,12 +135,15 @@ impl Reader {
     }
 
     /// The links under the pointer come first: they're quick, and the pointer's waiting on them for its look.
+    /// Reads from the logical source PDF (`doc.map.file_of`), NOT a single-page preview override, so cross-page
+    /// internal destinations stay intact while staged text edits are previewed (Astra M4 R2 S5).
     fn links_plan(&mut self, tab: u32) -> Option<JobPlan> {
         if let Some(page) = self.pointer.linking.next_wanted()
             && let Some(doc) = self.docs.views.get(&tab)
             && page < doc.layout.count()
-            && let Some((file, source_page)) = doc.map.source(page)
+            && let Some((file, source_page)) = doc.map.file_of(page)
         {
+            let file = file.clone();
             let generation = self.work.fresh_generation();
             return Some(JobPlan {
                 tab,
@@ -195,7 +198,7 @@ impl Reader {
         if missing.is_empty() {
             return Some(None);
         }
-        let (file, source_page) = doc.map.source(page)?;
+        let (file, source_page) = doc.source(page)?;
         // Asked once, and it loads the page, which drawing would do anyway.
         if !doc.drawing.heavy.contains_key(&page) {
             let generation = self.work.fresh_generation();
@@ -287,7 +290,7 @@ impl Reader {
         let wanted = self.pointer.selecting.wanted(urgency, &visible, doc.layout.count(), |page| {
             doc.drawing.heavy.get(&page).copied().unwrap_or(false)
         })?;
-        let (file, source_page) = doc.map.source(wanted.page)?;
+        let (file, source_page) = doc.source(wanted.page)?;
         let generation = self.work.fresh_generation();
         Some(JobPlan {
             tab,

@@ -109,6 +109,8 @@ const EXPORTS: &[(&str, Is, &[&str])] = &[
     ("fn page_editor_view", View, &[]),
     ("fn page_editor_thumbs", View, &[]),
     ("fn page_editor_context_menu", View, &[]),
+    ("fn text_editor_overlay_json", View, &[]),
+    ("fn text_editor_font_bytes", View, &[]),
     // The host telling Rust a fact. Those that move the pane being read send it as the person's `compare --reading`, through `act`.
     ("start", Input, &[]),
     ("ready", Input, &[]),
@@ -194,6 +196,7 @@ const EXPORTS: &[(&str, Is, &[&str])] = &[
     ),
     ("take_clipboard", HostOnly(CLIPBOARD), &[]),
     ("fn page_editor_take_clipboard_offer", HostOnly(CLIPBOARD), &[]),
+    ("fn text_editor_take_clipboard", HostOnly(CLIPBOARD), &[]),
     // Every advertised type is prepared by the copy; the system's callback only takes those bytes.
     ("clipboard_data", HostOnly(CLIPBOARD), &[]),
     ("clipboard_released", HostOnly(CLIPBOARD), &[]),

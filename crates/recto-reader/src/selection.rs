@@ -87,6 +87,18 @@ impl Texts for HeldTexts<'_> {
     }
 }
 
+/// Drops cached text/edges for specific overridden pages without discarding unrelated pages or active selection elsewhere.
+pub(crate) fn invalidate_pages(selecting: &mut Selecting, pages: &[u32]) {
+    if pages.is_empty() {
+        return;
+    }
+    selecting.texts.retain(|held| !pages.contains(&held.page));
+    selecting.edges.retain(|(p, _)| !pages.contains(p));
+    for &p in pages {
+        selecting.looked_at.remove(&p);
+    }
+}
+
 /// What a tab's page view knows about selecting. See the module's notes.
 #[derive(Debug, Default)]
 pub struct Selecting {

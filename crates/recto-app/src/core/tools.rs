@@ -30,6 +30,8 @@ pub struct Tools {
     removal: super::removal::Removal,
     /// Sidebar page editor state, selection, and shared ≤ 8 MiB thumbnail LRU cache (Edit Mode M2).
     page_editor: Arc<crate::page_editor::PageEditor>,
+    /// In-place text editor state and bounded unprotected-tab preview cache (Edit Mode M4).
+    text_editor: Arc<crate::text_editor::TextEditor>,
 }
 
 impl Tools {
@@ -47,12 +49,18 @@ impl Tools {
             page_ids: Arc::default(),
             removal: super::removal::Removal::default(),
             page_editor: Arc::new(crate::page_editor::PageEditor::new(thumbnails)),
+            text_editor: Arc::new(crate::text_editor::TextEditor::new()),
         }
     }
 
     /// Sidebar page editor state & thumbnail cache (Edit Mode M2).
     pub fn page_editor(&self) -> &Arc<crate::page_editor::PageEditor> {
         &self.page_editor
+    }
+
+    /// In-place text editor state & bounded preview cache (Edit Mode M4).
+    pub fn text_editor(&self) -> &Arc<crate::text_editor::TextEditor> {
+        &self.text_editor
     }
 
     /// What the app keeps of a removal.

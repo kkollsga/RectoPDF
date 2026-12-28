@@ -189,6 +189,66 @@ pub enum Op {
     },
 }
 
+/// Per-page rendering override (e.g., M4 staged text preview or artwork-only live backdrop).
+/// Kept strictly separate from logical page identity (`files`, `slots`, `same_pages`, internal links).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PageOverride {
+    pub path: PathBuf,
+    pub source_page: u32,
+    pub expected: Option<FileStamp>,
+}
+
+/// Updates per-position rendering overrides for `tab` on `reader` without changing logical `PageMap` identity,
+/// scroll anchor, layout, selection on untouched pages, or internal links. Invalidates only changed pages.
+pub(crate) fn set_page_overrides(reader: &mut Reader, tab: u32, overrides: std::collections::BTreeMap<u32, PageOverride>) {
+    let Some(doc) = reader.docs.views.get_mut(&tab) else { return };
+    let old = doc.drawing.overrides.as_deref();
+    let same = match old {
+        None => overrides.is_empty(),
+        Some(prev) => *prev == overrides,
+    };
+    if same {
+        return;
+    }
+    let mut changed_pages = Vec::new();
+    if let Some(prev) = old {
+        for (&pos, ov) in prev {
+            if overrides.get(&pos) != Some(ov) {
+                changed_pages.push(pos);
+            }
+        }
+    }
+    for (&pos, ov) in &overrides {
+        if old.and_then(|m| m.get(&pos)) != Some(ov) && !changed_pages.contains(&pos) {
+            changed_pages.push(pos);
+        }
+    }
+    let floor = reader.work.next_generation;
+    doc.drawing.overrides = if overrides.is_empty() { None } else { Some(Box::new(overrides)) };
+    if !changed_pages.is_empty() {
+        // Advance the generation floor so any in-flight draw from before the override change is rejected on finish (Astra M4 R2 B4).
+        doc.drawing.floor = floor;
+    }
+    for &pos in &changed_pages {
+        doc.drawing.issues.remove(&pos);
+        doc.drawing.seen.remove(&pos);
+    }
+    if let Some(running) = &reader.work.running
+        && running.tab == tab
+        && changed_pages.contains(&running.position)
+        && let Some(cancel) = &running.cancel
+    {
+        cancel.cancel_before(running.generation + 1);
+    }
+    reader.cache.drop_pages(tab, &changed_pages, &mut reader.host);
+    if reader.docs.hot == Some(tab) {
+        crate::selection::invalidate_pages(&mut reader.pointer.selecting, &changed_pages);
+    }
+    let warm: Vec<u32> = reader.docs.views.keys().copied().filter(|&t| Some(t) != reader.docs.hot).collect();
+    reader.recount_wanted_files(&warm);
+    reader.refresh(MAX_ATTACH_PER_TURN);
+}
+
 /// Which pages a tab's positions are, once it has been edited.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PageMap {
@@ -214,10 +274,6 @@ impl PageMap {
 }
 
 impl PageMap {
-    fn source(&self, position: u32) -> Option<(PathBuf, u32)> {
-        self.file_of(position).map(|(file, page)| (file.clone(), page))
-    }
-
     /// Which file and which page a position is, borrowed: asked on every tile put on a layer, so it copies no path.
     fn file_of(&self, position: u32) -> Option<(&PathBuf, u32)> {
         match &self.slots {
@@ -343,7 +399,9 @@ impl Reader {
             .docs
             .views
             .values()
-            .filter(|doc| doc.map.files.iter().any(|known| known == file))
+            .filter(|doc| {
+                doc.map.files.iter().any(|known| known == file) || doc.drawing.overrides.as_deref().is_some_and(|m| m.values().any(|ov| ov.path == file))
+            })
             .map(|doc| doc.tab)
             .collect();
         for tab in tabs {
@@ -853,7 +911,7 @@ impl Reader {
             (_, Outcome::LookLater) => self.note_issue(tab, position, None::<String>, true),
             (_, Outcome::DocumentFailed { message, needs_key }) => {
                 if let Some(doc) = self.docs.views.get_mut(&tab) {
-                    doc.drawing.problem = Some(message);
+                    doc.drawing.problem = Some(message.into_boxed_str());
                 }
                 if needs_key && !self.work.keyless.contains(&file) && self.work.keyless.len() < MAX_KEYLESS {
                     self.work.keyless.push(file);
@@ -883,7 +941,7 @@ impl Reader {
         if self.work.gave_up {
             return self.host.ops.is_empty() && !self.host.unapplied;
         }
-        if self.work.running.is_some() || !self.host.ops.is_empty() || self.host.unapplied || self.host.more_to_attach {
+        if self.work.running.as_ref().is_some_and(|r| !r.thumbnail) || !self.host.ops.is_empty() || self.host.unapplied || self.host.more_to_attach {
             return false;
         }
         let Some(doc) = self.docs.shown() else { return true };

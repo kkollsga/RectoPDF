@@ -16,6 +16,8 @@ edit.undo | sent [{"cmd":"undo","tab":"active"}] | host None understood true | h
 edit_mode.done | sent [{"cmd":"edit_mode","set":"off"}] | host None understood true | heard nothing
 edit_mode.enter | sent [{"cmd":"edit_mode","set":"on"}] | host None understood true | heard model_changed
 edit_mode.toggle | sent [{"cmd":"edit_mode","set":"on"}] | host None understood true | heard model_changed
+edit_tool.pages | sent [{"cmd":"edit_tool","tool":"pages"}] | host None understood true | heard nothing
+edit_tool.text | sent [{"cmd":"edit_tool","tool":"text"}] | host None understood true | heard model_changed+
 file.close | sent [{"cmd":"close","tab":"#3"}] | host None understood true | heard ops_ready model_changed
 file.close_window | sent [] | host CloseWindow understood true | heard nothing
 file.open | sent [] | host ShowOpenPanel understood true | heard nothing
@@ -71,6 +73,8 @@ palette edit.select_all | sent [] | host None understood true | heard nothing
 palette edit.undo | sent [{"cmd":"undo","tab":"active"}] | host None understood true | heard nothing
 palette edit_mode.done | sent [{"cmd":"edit_mode","set":"off"}] | host None understood true | heard nothing
 palette edit_mode.toggle | sent [{"cmd":"edit_mode","set":"on"}] | host None understood true | heard model_changed
+palette edit_tool.pages | sent [{"cmd":"edit_tool","tool":"pages"}] | host None understood true | heard nothing
+palette edit_tool.text | sent [{"cmd":"edit_tool","tool":"text"}] | host None understood true | heard model_changed+
 palette file.close | sent [{"cmd":"close","tab":"#3"}] | host None understood true | heard ops_ready model_changed
 palette file.close_window | sent [] | host CloseWindow understood true | heard nothing
 palette file.open | sent [] | host ShowOpenPanel understood true | heard nothing

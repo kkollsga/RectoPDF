@@ -355,6 +355,8 @@ pub(super) struct Running {
     pub(super) text: bool,
     /// It's drawing for a hidden-text check too, which can take seconds, and can go when there's something more wanted.
     pub(super) check: bool,
+    /// Low-priority background sidebar thumbnail render at rest: cancellable by urgent work, never unsettles an already-settled canvas.
+    pub(super) thumbnail: bool,
 }
 
 /// What a file's renderer is to have done, at the thread that draws' next turn.
@@ -448,6 +450,7 @@ impl Work {
             cancel_asked: false,
             text: true,
             check: true,
+            thumbnail: true,
         });
         generation
     }
@@ -513,6 +516,7 @@ impl Work {
             cancel_asked: false,
             text,
             check,
+            thumbnail: false,
         });
     }
 
@@ -530,6 +534,9 @@ impl Reader {
         for tab in warm.iter().copied().chain(self.docs.hot) {
             if let Some(doc) = self.docs.views.get(&tab) {
                 files.extend(doc.map.files.iter().cloned());
+                if let Some(overrides) = doc.drawing.overrides.as_deref() {
+                    files.extend(overrides.values().map(|ov| ov.path.clone()));
+                }
             }
         }
         files.sort();

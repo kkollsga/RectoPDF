@@ -449,7 +449,7 @@ pub fn copy_restricted_bytes(bytes: Arc<[u8]>) -> Result<bool, OpenError> {
     Ok(restricted_by(&open_bytes(bytes)?))
 }
 
-fn restricted_by(reader: &IndexedReader) -> bool {
+pub(crate) fn restricted_by(reader: &IndexedReader) -> bool {
     if !reader.is_encrypted() {
         return false;
     }

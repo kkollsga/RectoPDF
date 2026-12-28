@@ -87,15 +87,50 @@ impl SaveSupport for AppSaving {
 /// **Whether Save can be chosen now,** from what's published and the person's lane: never waits. With an edit of the tab showing still landing (a
 /// highlight reading its pages) it can, as the Save is ordered behind it (review of the lane, D3). Not under a sheet: the close prompt's own Save is how to
 /// save then.
-pub fn can_save(published: &std::sync::Mutex<super::Published>, life: &super::Lifecycle, lane: &crate::queue::lane::Lane) -> bool {
+pub fn can_save(
+    published: &std::sync::Mutex<super::Published>,
+    life: &super::Lifecycle,
+    lane: &crate::queue::lane::Lane,
+    dirty_draft_tab: Option<TabId>,
+) -> bool {
     let reader = super::lock(published).reader.clone();
-    !reader.home && super::person_lane::once_landed(&reader, lane).edited && reader.save_enabled && life.sheets_open() == 0
+    let has_dirty_draft = reader.shown_tab != 0 && dirty_draft_tab == Some(TabId(reader.shown_tab));
+    !reader.home && (super::person_lane::once_landed(&reader, lane).edited || has_dirty_draft) && reader.save_enabled && life.sheets_open() == 0
 }
 
 /// **A save from the window, off the UI thread,** through the same command an agent's `recto save` runs, as the person's. `out` makes it a Save As. `close_after` closes the tab once it's saved, for the close prompt's Save. A hand-off waits for it, as it's a running command.
-pub fn start_save(inner: &Arc<super::Inner>, tab: TabId, out: Option<std::path::PathBuf>, close_after: bool) {
-    // When the person answered Save As's sheet: a file made at that name after this isn't one they agreed to replace (review).
-    let answered = std::time::SystemTime::now();
+/// If an active in-place text draft exists on `tab`, commits dirty drafts first (deferring `start_save` until
+/// commit succeeds, or surfacing the overflow/IME notice without saving) and closes clean drafts so Save's
+/// page-origin renumbering never invalidates or redirects a live draft (Astra M4 Round 4 B2).
+pub fn start_save(inner: &Arc<super::Inner>, tab: TabId, out: Option<std::path::PathBuf>, close_after: bool, answered: Option<std::time::SystemTime>) {
+    // Capture the Save As approval timestamp BEFORE draft commitment so a file appearing while the draft
+    // commits is NEVER treated as approved for replacement (Astra M4 Round 5 #2).
+    let answered = answered.unwrap_or_else(std::time::SystemTime::now);
+    // Acquire `QueuedSaveGuard` BEFORE checking/committing the draft so no concurrent click can open a new
+    // draft in the gap between `commit_for_save` and `submit_save` (Astra M4 Round 10 #1).
+    struct QueuedSaveGuard(std::sync::Weak<super::Inner>);
+    impl Drop for QueuedSaveGuard {
+        fn drop(&mut self) {
+            if let Some(inner) = self.0.upgrade() {
+                inner.tools.save_ui().queued.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
+    }
+    inner.tools.save_ui().queued.fetch_add(1, Ordering::SeqCst);
+    let queued_guard = QueuedSaveGuard(Arc::downgrade(inner));
+    match inner.tools.text_editor().commit_for_save(tab, out.clone(), close_after, answered) {
+        crate::text_editor::TextActionOutcome::Command(cmd) => {
+            drop(queued_guard);
+            let _ = super::person::submit(inner, cmd);
+            return;
+        }
+        crate::text_editor::TextActionOutcome::Notice(msg) => {
+            drop(queued_guard);
+            super::person::say(inner.window.notices(), &inner.core, msg);
+            return;
+        }
+        _ => {}
+    }
     // In its place among the person's edits, so what they asked for before it is in what it writes; on a thread of its own once its turn comes, holding
     // its turn till it has begun.
     let app = Arc::downgrade(inner);
@@ -105,16 +140,20 @@ pub fn start_save(inner: &Arc<super::Inner>, tab: TabId, out: Option<std::path::
         let spawned = std::thread::Builder::new().name("recto-save-file".into()).stack_size(1024 * 1024).spawn({
             let inner = Arc::clone(&inner);
             move || {
+                let _queued = queued_guard;
                 let here = crate::queue::lane::hold_here(Some(turn));
                 #[cfg(test)]
                 inner.core.holds.at("save_starting");
-                run_save(&inner, tab, out, close_after, answered);
+                if run_save(&inner, tab, out, close_after, answered) {
+                    inner.tools.text_editor().cancel_for_tab(tab);
+                }
                 drop(here);
                 inner.tools.save_ui().step.store(0, Ordering::SeqCst);
                 inner.core.push(super::CoreCall::Reconcile);
                 // Counted running until what it came to is queued, as the app's settled goes by the count ([`crate::settled`]).
                 inner.tools.save_ui().running.fetch_sub(1, Ordering::SeqCst);
                 super::running::ended(&inner.core);
+                drop(_queued);
             }
         });
         if spawned.is_err() {
@@ -129,7 +168,7 @@ pub fn start_save(inner: &Arc<super::Inner>, tab: TabId, out: Option<std::path::
 
 /// The save of the tab the action was for, whichever is showing by now. A Save As's sheet has already asked whether to replace a file that's there, so one
 /// that's there was agreed to; it's looked at here, off the UI thread (review).
-fn run_save(inner: &super::Inner, id: TabId, out: Option<std::path::PathBuf>, close_after: bool, answered: std::time::SystemTime) {
+fn run_save(inner: &super::Inner, id: TabId, out: Option<std::path::PathBuf>, close_after: bool, answered: std::time::SystemTime) -> bool {
     let is_doclang = inner.host.session.with_session(|s| s.tabs().tab(id).is_some_and(|tab| tab.is_doclang()));
     let command = if is_doclang && let Some(out_path) = out {
         recto_agent::Command::from(recto_agent::commands::doclang::ExportPdf {
@@ -140,7 +179,7 @@ fn run_save(inner: &super::Inner, id: TabId, out: Option<std::path::PathBuf>, cl
         let replace = match out.as_deref().map(|out| replace_answered(out, answered)) {
             Some(Err(())) => {
                 inner.tools.save_ui().set_problem(Some(app::appeared_after_answer()));
-                return;
+                return false;
             }
             Some(Ok(replace)) => replace,
             None => false,
@@ -154,7 +193,7 @@ fn run_save(inner: &super::Inner, id: TabId, out: Option<std::path::PathBuf>, cl
     let mut events = Vec::new();
     super::person::sent(&inner.serving, &command);
     // It holds its turn in the person's lane, so it was asked before any freeze there is now, and goes through it.
-    match inner.host.run_for_person(&command, &mut events, crate::queue::Origin::TurnCame) {
+    let wrote = match inner.host.run_for_person(&command, &mut events, crate::queue::Origin::TurnCame) {
         Ok(data) => {
             let notes: Vec<&str> = data["notes"]
                 .as_array()
@@ -176,10 +215,15 @@ fn run_save(inner: &super::Inner, id: TabId, out: Option<std::path::PathBuf>, cl
             if close_after {
                 super::closing::after_save(inner, id);
             }
+            written
         }
-        Err(error) => inner.tools.save_ui().set_problem(Some(app::problem_for(&error))),
-    }
+        Err(error) => {
+            inner.tools.save_ui().set_problem(Some(app::problem_for(&error)));
+            false
+        }
+    };
     inner.core.push(super::CoreCall::Events(events));
+    wrote
 }
 
 /// **Saving's menu ids** ([`super::menu_rows`]): File > Save, ⌘S and the Save icon are `save`, the person's on a thread of its own with the window's progress
@@ -226,14 +270,16 @@ impl super::Inner {
         if self.core.frozen.load(Ordering::SeqCst) || tab == 0 {
             return;
         }
-        start_save(self, TabId(tab), Some(PathBuf::from(path)), false);
+        start_save(self, TabId(tab), Some(PathBuf::from(path)), false, Some(std::time::SystemTime::now()));
     }
 
-    /// What closing the document showing asks. With an edit of it still landing (a highlight reading its pages), it's asked as for an edited tab, as
-    /// the edit is one by the time a choice runs: Save and Don't Save are ordered behind it ([`crate::queue::lane::Lane::landing`]).
+    /// What closing the document showing asks. With an edit of it still landing (a highlight reading its pages)
+    /// or an active dirty in-place text draft on this tab (Astra M4 Round 4 B1), it's asked as for an edited tab,
+    /// as the edit is one by the time a choice runs: Save and Don't Save are ordered behind it.
     pub fn close_prompt(&self) -> ClosePrompt {
         let published = super::lock(&self.published);
-        let edited = super::person_lane::once_landed(&published.reader, self.core.lane()).edited;
+        let has_dirty_draft = published.reader.shown_tab != 0 && self.tools.text_editor().dirty_draft_tab() == Some(TabId(published.reader.shown_tab));
+        let edited = super::person_lane::once_landed(&published.reader, self.core.lane()).edited || has_dirty_draft;
         // Save offered only where Save works: with it off for a signed document, the way on is Save As's unsigned copy.
         let save_off = edited && !published.reader.save_enabled && !published.reader.saving;
         close_prompt(

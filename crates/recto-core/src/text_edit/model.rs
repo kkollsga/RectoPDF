@@ -22,6 +22,10 @@ pub const MAX_BLOCK_LINES: usize = 512;
 pub const MAX_FONTS_PER_PAGE: usize = 256;
 /// Maximum byte length of a single PDF font resource name accepted during inspection.
 pub const MAX_RESOURCE_NAME_BYTES: usize = 128;
+/// Minimum allowed font size override in tenths of a PDF point (`4.0 pt`).
+pub const MIN_FONT_SIZE_TENTHS: u16 = 40;
+/// Maximum allowed font size override in tenths of a PDF point (`144.0 pt`).
+pub const MAX_FONT_SIZE_TENTHS: u16 = 1_440;
 /// Maximum cumulative decoded text bytes retained across positioned runs on one page (2 MiB).
 pub const MAX_PAGE_TEXT_BYTES: usize = 2 * 1024 * 1024;
 /// Maximum decoded bytes for a single `/ToUnicode` CMap stream.
@@ -289,6 +293,91 @@ pub struct EditableBlock {
     pub op_spans: Vec<OpSpan>,
 }
 
+/// Optional style overrides applied when replacing a text block (owner, 2026-12-28).
+/// - `font`: an existing PDF page font resource name (e.g. `"F1"`), `"std14:<BaseFont>"`, or `"bundled:Tuffy"`.
+/// - `font_size_tenths`: font size in tenths of a PDF point (`40..=1440` = `4.0..=144.0 pt`), keeping exact `Eq`/`Hash`.
+/// - `color_rgb`: 24-bit `0xRRGGBB` fill colour (`0..=0xFF_FF_FF`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub struct TextStyleOverride {
+    pub font: Option<String>,
+    pub font_size_tenths: Option<u16>,
+    pub color_rgb: Option<u32>,
+}
+
+impl TextStyleOverride {
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.font.is_none() && self.font_size_tenths.is_none() && self.color_rgb.is_none()
+    }
+
+    #[must_use]
+    pub fn font_size(&self) -> Option<f32> {
+        self.font_size_tenths.map(|t| f32::from(t) / 10.0)
+    }
+
+    /// Quantizes a requested PDF point size to tenths (`4.0..=144.0 pt`), returning `None` if non-finite or out of range.
+    #[must_use]
+    pub fn quantize_font_size(pt: f32) -> Option<u16> {
+        if !pt.is_finite() {
+            return None;
+        }
+        let tenths = (pt * 10.0).round();
+        if !(f32::from(MIN_FONT_SIZE_TENTHS)..=f32::from(MAX_FONT_SIZE_TENTHS)).contains(&tenths) {
+            return None;
+        }
+        Some(tenths as u16)
+    }
+
+    /// Whether every present override field satisfies strict untrusted-input bounds.
+    #[must_use]
+    pub fn is_valid(&self) -> bool {
+        if let Some(ref f) = self.font
+            && (f.is_empty() || f.len() > MAX_RESOURCE_NAME_BYTES || f.bytes().any(|b| b < 0x20 || b == 0x7F))
+        {
+            return false;
+        }
+        if let Some(sz) = self.font_size_tenths
+            && !(MIN_FONT_SIZE_TENTHS..=MAX_FONT_SIZE_TENTHS).contains(&sz)
+        {
+            return false;
+        }
+        if let Some(rgb) = self.color_rgb
+            && rgb > 0xFF_FF_FF
+        {
+            return false;
+        }
+        true
+    }
+
+    /// Computes the effective [`TextStyle`] by applying size and colour overrides onto `base`.
+    #[must_use]
+    pub fn effective_style(&self, base: &TextStyle) -> TextStyle {
+        let mut out = base.clone();
+        if let Some(new_sz) = self.font_size() {
+            let ratio = if base.font_size > 0.1 && base.line_height.is_finite() {
+                (base.line_height / base.font_size).clamp(1.15, 2.5)
+            } else {
+                1.2
+            };
+            out.font_size = new_sz;
+            out.line_height = new_sz * ratio;
+        }
+        if let Some(rgb) = self.color_rgb {
+            let r = ((rgb >> 16) & 0xFF) as f32 / 255.0;
+            let g = ((rgb >> 8) & 0xFF) as f32 / 255.0;
+            let b = (rgb & 0xFF) as f32 / 255.0;
+            out.color = TextColor::Rgb([r, g, b]);
+        }
+        out
+    }
+
+    /// Approximate heap bytes owned by this style override (for history byte-budget accounting).
+    #[must_use]
+    pub fn heap_bytes(&self) -> usize {
+        self.font.as_ref().map_or(0, String::len)
+    }
+}
+
 /// Logical text replacement to apply to a single page during Save rewrite or preview.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TextReplacement {
@@ -298,6 +387,8 @@ pub struct TextReplacement {
     pub original_hash: [u8; 8],
     /// Replacement Unicode text (`""` deletes the block cleanly).
     pub new_text: String,
+    /// Optional font, size, and colour overrides (empty = preserve original block style).
+    pub style: TextStyleOverride,
 }
 
 /// All staged text replacements targeting one output page position during Save.

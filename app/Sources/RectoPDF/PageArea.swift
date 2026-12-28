@@ -152,6 +152,8 @@ final class CenteringClipView: NSClipView {
     private var snapshotBox: (page: UInt32, layer: CAShapeLayer)?
     /// An image picked with a click, its box where Rust says: a page's sublayer, as the snapshot tool's box is.
     private var imageBox: (page: UInt32, layer: CAShapeLayer)?
+    /// In-place text editor overlay & `NSTextInputClient` host (Edit Mode M4).
+    private let textOverlay: TextEditorOverlayController
     private var highlightDark = false
     private var highlightLighten = false
     private var windowIsActive = true
@@ -176,8 +178,10 @@ final class CenteringClipView: NSClipView {
         self.core = core
         self.isQuiet = isQuiet
         self.pane = pane
+        self.textOverlay = TextEditorOverlayController(core: core)
         delegateAutoscrollEvery = limits.autoscrollEverySeconds
         super.init()
+        textOverlay.inputView.onSync = { [weak self] in self?.syncTextEditorOverlay() }
         let clip = CenteringClipView()
         scrollView.contentView = clip
         scrollView.documentView = documentView
@@ -438,6 +442,11 @@ final class CenteringClipView: NSClipView {
         takeKeyboardFromSidebar()
         measured {
             let point = documentView.convert(place, from: nil)
+            if textOverlay.shouldInterceptPointer(atDocument: point, pageLayers: pageLayers, documentView: documentView) {
+                textOverlay.handleClick(atDocument: point, clicks: clicks, shift: shift)
+                syncTextEditorOverlay()
+                return
+            }
             dragInWindow = place
             apply(core.selectionPress(pane: pane, x: point.x, y: point.y, clicks: UInt32(max(clicks, 0)), shift: shift))
         }
@@ -445,6 +454,7 @@ final class CenteringClipView: NSClipView {
 
     func pointerDragged(atWindow place: NSPoint) {
         measured {
+            if textOverlay.acceptsPointer && textOverlay.hasDraft { return }
             dragInWindow = place
             let point = documentView.convert(place, from: nil)
             apply(core.selectionDrag(pane: pane, x: point.x, y: point.y))
@@ -454,6 +464,7 @@ final class CenteringClipView: NSClipView {
 
     func pointerUp() {
         measured {
+            if textOverlay.acceptsPointer && textOverlay.hasDraft && dragInWindow == nil { return }
             dragInWindow = nil
             autoscrollTimer?.invalidate()
             autoscrollTimer = nil
@@ -468,9 +479,36 @@ final class CenteringClipView: NSClipView {
             let inFrame = scrollView.superview?.convert(place, from: nil) ?? place
             let onPage = scrollView.hitTest(inFrame) === documentView || isQuiet
             let point = documentView.convert(place, from: nil)
+            if textOverlay.acceptsPointer && pane == core.readingPane() && onPage {
+                textOverlay.handleHover(atDocument: point)
+                syncTextEditorOverlay()
+                setCursor(textOverlay.hoveredEditable ? "ibeam" : "arrow")
+                setLinkHint(nil)
+                return
+            }
             let look = onPage ? core.pointerLook(pane: pane, x: point.x, y: point.y) : PointerLook(cursor: "arrow", hint: nil)
             setCursor(look.cursor)
             setLinkHint(look.hint)
+        }
+    }
+
+    /// Called whenever the reading pane's text editor overlay updates its formatting model.
+    var onTextFormatChanged: ((TextFormatModel?) -> Void)?
+
+    /// Synchronizes Rust's in-place text editor overlay & `NSTextInputClient` onto this pane's page layers.
+    func syncTextEditorOverlay(forceRedraw: Bool = false) {
+        let isReading = pane == core.readingPane()
+        textOverlay.sync(
+            pageLayers: pageLayers,
+            documentView: documentView,
+            scrollView: scrollView,
+            backing: backing,
+            isQuiet: isQuiet,
+            isReadingPane: isReading,
+            forceRedraw: forceRedraw
+        )
+        if isReading {
+            onTextFormatChanged?(textOverlay.model?.format)
         }
     }
 
@@ -720,6 +758,9 @@ final class CenteringClipView: NSClipView {
             zoomChanged?()
         }
         noteMarginIfChanged()
+        if textOverlay.isActive || textOverlay.hasCommittedOverlays {
+            syncTextEditorOverlay(forceRedraw: false)
+        }
     }
 
     /// There's more from Rust: tiles that have arrived, a change of tab. Called when it says so.
@@ -727,6 +768,9 @@ final class CenteringClipView: NSClipView {
         guard !closed else { return }
         apply(core.drainOps(pane: pane))
         noteMarginIfChanged()
+        if textOverlay.isActive || textOverlay.hasCommittedOverlays {
+            syncTextEditorOverlay(forceRedraw: false)
+        }
     }
 
     private func apply(_ ops: [ReaderOp]) {
@@ -749,6 +793,7 @@ final class CenteringClipView: NSClipView {
         switch op {
         case .clear:
             for layer in pageLayers.values { layer.removeFromSuperlayer() }
+            textOverlay.clear()
             tintLayers.removeAll()
             highlightLayers.removeAll()
             highlightRects.removeAll()
@@ -804,8 +849,10 @@ final class CenteringClipView: NSClipView {
             layer.backgroundColor = Theme.rgb(paperRgb).cgColor
             applyTint(to: layer, page: page)
             marks.shown(page: page, on: layer)
+            syncTextEditorOverlay(forceRedraw: true)
         case let .hidePage(page):
             pageLayers.removeValue(forKey: page)?.removeFromSuperlayer()
+            textOverlay.hidePage(page)
             tintLayers.removeValue(forKey: page)
             highlightLayers.removeValue(forKey: page)
             highlightRects.removeValue(forKey: page)
@@ -831,7 +878,13 @@ final class CenteringClipView: NSClipView {
                 layer.contents = nil
                 layer.backgroundColor = rgb.map { Theme.rgb($0).cgColor }
             }
-            if below { parent.insertSublayer(layer, at: 0) } else { parent.addSublayer(layer) }
+            if below {
+                parent.insertSublayer(layer, at: 0)
+            } else if let idx = parent.sublayers?.firstIndex(where: { $0.zPosition > 0 }) {
+                parent.insertSublayer(layer, at: UInt32(idx))
+            } else {
+                parent.addSublayer(layer)
+            }
             tiles[id] = (layer, page)
             tilesOnPage[page, default: []].append(id)
         case let .detach(id):
