@@ -230,9 +230,9 @@ row 57 page box-info: 944b3e685266f581 787 bytes
 help page box-info: 3605da8fdea3a90f 508 bytes
 usage page box-info: 4a275d263f1f0101 47 bytes
 by tag page_box_info: 16ace4f2510f83e6 13 bytes
-row 58 page box: af3c2f95dab761b1 2005 bytes
-help page box: 1a67d1d980b71576 1352 bytes
-usage page box: c134b42ce0bd1048 153 bytes
+row 58 page box: 2e6d4f453d2a27e7 2218 bytes
+help page box: ef6a9474f24fdece 1488 bytes
+usage page box: 554960a704f0953a 173 bytes
 by tag page_box: 8d42edfcedf9e0ff 8 bytes
 row 59 edits: b00ba7b55248a85a 603 bytes
 help edits: eaa145f5aea4c6af 380 bytes
@@ -266,8 +266,8 @@ row 66 edit mode: 1691a0130bb5e2cc 761 bytes
 help edit mode: 0c75882ab251b933 517 bytes
 usage edit mode: a8c61a9034813e65 21 bytes
 by tag edit_mode: 099ec519545c15ec 9 bytes
-row 67 edit tool: 443d6f23d6de65ef 771 bytes
-help edit tool: 60607b8eb3ca5eac 514 bytes
+row 67 edit tool: e4f1a12c2c880331 862 bytes
+help edit tool: 69f3bb04b04c0071 594 bytes
 usage edit tool: 32b96ec41540d736 22 bytes
 by tag edit_tool: ab31126219358d8d 9 bytes
 row 68 highlight: e9c89fca0aa69e32 2631 bytes
@@ -873,7 +873,7 @@ family redo: cbf29ce484222325 0 bytes
 family clear-history: cbf29ce484222325 0 bytes
 family save: cbf29ce484222325 0 bytes
 family save-as: cbf29ce484222325 0 bytes
-family edit: d5d996e01d8ee15b 464 bytes
+family edit: 0c20508fa171e9ec 511 bytes
 family highlight: b53a1d1e75602d90 389 bytes
 family text-edit: f6ff3fb63d7c6405 867 bytes
 family wait: 78c49918cbf51822 758 bytes
@@ -892,6 +892,6 @@ family settings: cbf29ce484222325 0 bytes
 family skill: 263c8540bc3d3bc9 284 bytes
 family budget: aec822ae884cf326 558 bytes
 family qa: e0649f6e0ddfb01d 14988 bytes
-help --json: bb1829d48e176437 179934 bytes
-SKILL.md: 05bd5ae63f38a133 34082 bytes
-REFERENCE.md: 156072b7ca20a14d 117689 bytes
+help --json: b711c81d49e7cdca 180179 bytes
+SKILL.md: ef313c4ac1632959 34147 bytes
+REFERENCE.md: e0781cb267c10793 117900 bytes

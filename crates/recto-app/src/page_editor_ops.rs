@@ -37,6 +37,16 @@ pub(crate) fn toggle_crop_apply_all(editor: &PageEditor) -> bool {
     s.mode.crop_apply_all
 }
 
+pub(crate) fn request_place_box(editor: &PageEditor, origin_tab: TabId) {
+    let mut s = editor.lock();
+    s.mode.pending_place_box = Some(origin_tab);
+}
+
+pub(crate) fn take_place_box_request(editor: &PageEditor) -> Option<TabId> {
+    let mut s = editor.lock();
+    s.mode.pending_place_box.take()
+}
+
 /// Rust-owned pending file-panel request (Insert Image / Extract Pages) pinned to the originating tab,
 /// selection/context page, and map revision until the async file panel completes or cancels (Astra M5 B9).
 #[derive(Clone, Debug)]

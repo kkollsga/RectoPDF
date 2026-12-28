@@ -29,6 +29,13 @@ pub fn set_page_overrides(engine: &Engine, tab: u32, overrides: std::collections
     engine.after(reader);
 }
 
+/// Returns whether `page` of `tab` currently has complete visible tile coverage delivered to the host (Astra Round 5 S1).
+#[must_use]
+pub fn is_page_covered(engine: &Engine, tab: u32, page: u32) -> bool {
+    let reader = lock(&engine.shared.reader);
+    crate::tiles::is_page_covered(&reader, tab, page)
+}
+
 pub use keys::{FileIdentity, Keyring, MAX_KEYS};
 pub use links::Links;
 pub use points::Points;

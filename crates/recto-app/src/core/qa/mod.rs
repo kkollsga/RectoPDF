@@ -931,9 +931,10 @@ pub(crate) fn password_sheet_is_a_tests(inner: &Inner) -> Result<(), AgentError>
 pub(crate) fn is_text_draft_commit_item(id: &str) -> bool {
     matches!(
         id,
-        "edit_mode.done" | "edit_mode.toggle" | "edit_tool.pages" | "edit_tool.crop" | "file.save" | "view.page_grid"
+        "edit_mode.done" | "edit_mode.toggle" | "edit_tool.pages" | "edit_tool.crop" | "edit_tool.insert" | "file.save" | "view.page_grid"
     ) || id.starts_with("pages.")
         || id.starts_with("crop.")
+        || id.starts_with("insert.")
         || id.starts_with("thumb.")
 }
 
@@ -965,6 +966,7 @@ pub(crate) fn refused_in_a_release_for_text_commit(release: bool, commits_draft:
 fn is_page_editor_mutation(id: &str) -> bool {
     id.starts_with("pages.")
         || id.starts_with("crop.")
+        || id.starts_with("insert.")
         || matches!(
             id,
             "edit.copy" | "edit.paste" | "edit.undo" | "edit.redo" | "edit.clear_history" | "rotate.left" | "rotate.right" | "undo" | "redo" | "paste" | "copy"

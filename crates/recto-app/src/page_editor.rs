@@ -16,8 +16,8 @@
 use crate::menus::MenuEntry;
 pub(crate) use crate::page_editor_ops::{
     PendingDialogRequest, ack_dialog, clamp_runs, clear_dialog, count_before_gap, crop_apply_all, extract_command, insert_image_command, is_page_grid,
-    peek_dialog, range_run, request_dialog, runs_contains, runs_count, runs_first, runs_format, runs_insert, runs_last_end, runs_remove, set_page_overrides,
-    toggle_crop_apply_all, transfer_command,
+    peek_dialog, range_run, request_dialog, request_place_box, runs_contains, runs_count, runs_first, runs_format, runs_insert, runs_last_end, runs_remove,
+    set_page_overrides, take_place_box_request, toggle_crop_apply_all, transfer_command,
 };
 use recto_agent::commands::edit_pages::{PageBlank, PageCopy, PageDuplicate, PagePaste};
 use recto_agent::commands::editing::{PageDelete, PageInsert, PageMove, PageRotate};
@@ -82,7 +82,8 @@ pub struct SidebarLayout {
 /// Height of the compact Contents | Pages pill switch inside the active tab row.
 pub const MODE_BAR_HEIGHT: f64 = 26.0;
 /// Height of one virtualized sidebar thumbnail row in points.
-pub const THUMB_ROW_HEIGHT: f64 = 132.0;
+/// Maximum height of one full-width sidebar page thumbnail row (`390 pt` max card + `28 pt` label/padding = `418 pt` at 480 pt sidebar width).
+pub const THUMB_ROW_HEIGHT: f64 = 418.0;
 
 /// **Single source of truth for sidebar Contents vs Pages layout policy** (AGENTS.md Rule 2; Astra M2 SF12).
 #[must_use]
@@ -261,6 +262,8 @@ pub(crate) struct ModeState {
     user_chose_tab: bool,
     before_edit: Option<BeforeEdit>,
     pub(crate) crop_apply_all: bool,
+    /// Pending `Insert -> Text Box` arm request pinned to its originating tab (Astra S9).
+    pub(crate) pending_place_box: Option<TabId>,
     pub(crate) pending_dialog: Option<PendingDialogRequest>,
 }
 

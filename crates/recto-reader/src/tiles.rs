@@ -26,6 +26,7 @@ mod place;
 pub(crate) mod plan;
 mod pointer;
 mod refresh;
+pub(crate) use refresh::is_page_covered;
 pub(crate) mod relook;
 pub(crate) mod removal;
 mod report;

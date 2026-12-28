@@ -79,10 +79,11 @@ pub fn tools_section_for(snapshot_on: bool, edit_mode: bool) -> PanelSection {
     }
 }
 
-/// The tools go first in an open panel, except in edit mode, whose Done leads the panel and the tools come after it.
+/// The tools go right after the upper-left close (`PRIMARY`) section in both Reading Mode and Edit Mode.
 pub fn add_to_panel(panel: &mut PanelModel, snapshot_on: bool, edit_mode: bool) {
     if panel.open {
-        let at = usize::from(edit_mode).min(panel.sections.len());
+        let after_primary = usize::from(panel.sections.first().is_some_and(|s| s.style == panel_style::PRIMARY));
+        let at = after_primary.min(panel.sections.len());
         panel.sections.insert(at, tools_section_for(snapshot_on, edit_mode));
     }
 }
@@ -124,12 +125,15 @@ mod tests {
         assert!(!taken.contains(&("A".to_string(), false)), "⇧⌘A is free");
     }
 
-    /// Failure: the snapshot tool pushes edit mode's Done off the top of the panel, where the reader leaves edit mode from, or shows in a closed panel.
+    /// Failure: the snapshot tool pushes the upper-left close (`PRIMARY`) button off the top of the panel, or shows in a closed panel.
     #[test]
     fn the_tools_go_first_except_after_edit_modes_done() {
         let mut reading = crate::menus::panel(true, false, true, true);
         add_to_panel(&mut reading, false, false);
-        assert_eq!(reading.sections[0].items[0].id, TOGGLE_ID);
+        assert_eq!(
+            (reading.sections[0].items[0].id.as_str(), reading.sections[1].items[0].id.as_str()),
+            ("panel.toggle", TOGGLE_ID)
+        );
         let mut editing = crate::menus::panel(true, true, true, true);
         add_to_panel(&mut editing, false, true);
         assert_eq!(

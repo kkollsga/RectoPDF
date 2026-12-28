@@ -2033,7 +2033,7 @@ null
 {"cmd":"edit_tool","tool":"text"}
     ok edit_tool EditTool { tool: "text" }
 {"cmd":"edit_tool","tool":"brush"}
-    refused {"error":{"candidates":[],"code":"usage","exit":2,"message":"`brush` isn't an edit tool. Choose `pages`, `text`, or `crop`.","next":"`recto help` lists every command."},"ok":false,"v":1}
+    refused {"error":{"candidates":[],"code":"usage","exit":2,"message":"`brush` isn't an edit tool. Choose `pages`, `text`, `crop`, or `insert`.","next":"`recto help` lists every command."},"ok":false,"v":1}
 {"cmd":"edit_tool","tool":"pages","extra":1}
     refused {"error":{"candidates":[],"code":"bad_command","exit":1,"message":"That isn't a command RectoPDF knows.","next":"`recto help` lists every command."},"ok":false,"v":1}
 {"cmd":"edit_tool"}
@@ -2107,7 +2107,7 @@ null
 {"cmd":"page_box_info","page":1,"extra":1}
     refused {"error":{"candidates":[],"code":"bad_command","exit":1,"message":"That isn't a command RectoPDF knows.","next":"`recto help` lists every command."},"ok":false,"v":1}
 {"cmd":"page_box","pages":"1","fit_content":true}
-    ok page_box PageBox { tab: "active", pages: "1", fit_content: true, margin: None, swap_orientation: false, reset: false, box: None, inset: None, shift: None }
+    ok page_box PageBox { tab: "active", pages: "1", fit_content: true, margin: None, swap_orientation: false, preset: None, reset: false, box: None, inset: None, shift: None }
 {"cmd":"page_box","pages":"1","swap_orientation":true,"extra":1}
     refused {"error":{"candidates":[],"code":"bad_command","exit":1,"message":"That isn't a command RectoPDF knows.","next":"`recto help` lists every command."},"ok":false,"v":1}
 {"cmd":"page_insert_image","path":"/d/photo.png","at":2,"fit":"median"}

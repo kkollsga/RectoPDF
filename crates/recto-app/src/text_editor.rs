@@ -100,6 +100,7 @@ pub enum AfterCommit {
     EditModeToggle,
     EditToolPages,
     EditToolCrop,
+    EditToolInsert,
     PageGridToggle,
     Save {
         tab: TabId,
@@ -461,7 +462,7 @@ impl TextEditor {
         (st.edit_mode && matches!(st.edit_tool, EditTool::Text | EditTool::Crop)) || st.draft.is_some()
     }
 
-    /// Current active Edit Tool (`Pages` or `Text`).
+    /// Current active Edit Tool (`Pages`, `Text`, `Crop`, or `Insert`).
     #[must_use]
     pub fn edit_tool(&self) -> EditTool {
         self.lock().edit_tool
@@ -661,20 +662,8 @@ impl TextEditor {
 
         st.cache.page_pin = Some(target.page_pin);
 
-        // Drop clean drafts and clear hover/clipboard when Edit Text turns off or tab/page changes.
-        // Dirty or committing drafts are preserved across navigation so user work is never silently discarded (B2).
         if !active || st.tab != Some(target.tab) || st.page != target.position {
-            if !keep_draft && st.draft.take().is_some() {
-                changed = true;
-            }
-            if st.hovered_block.take().is_some() {
-                changed = true;
-            }
-            if st.clipboard_text.take().is_some() {
-                changed = true;
-            }
-            st.cache.artwork_ready = None;
-            st.cache.added_fonts.clear();
+            changed |= sync::clear_on_navigation(st, keep_draft);
         }
 
         let staged_changed = st.staged != target.staged || st.cache.m5.staged_added != target.staged_added;
@@ -903,6 +892,7 @@ impl TextEditor {
             Some(AfterCommit::EditModeOff | AfterCommit::EditModeToggle) => Some(DeferredAfterCommit::Command(Command::from(EditMode { set: OnOff::Off }))),
             Some(AfterCommit::EditToolPages) => Some(DeferredAfterCommit::Command(Command::from(AgentEditTool { tool: EditTool::Pages }))),
             Some(AfterCommit::EditToolCrop) => Some(DeferredAfterCommit::Command(Command::from(AgentEditTool { tool: EditTool::Crop }))),
+            Some(AfterCommit::EditToolInsert) => Some(DeferredAfterCommit::Command(Command::from(AgentEditTool { tool: EditTool::Insert }))),
             Some(AfterCommit::PageGridToggle) => Some(DeferredAfterCommit::Command(Command::from(recto_agent::commands::view::View {
                 grid: Some(recto_agent::commands::view::Shown::Toggle),
                 ..recto_agent::commands::view::View::default()
@@ -1288,6 +1278,7 @@ impl TextEditor {
             "edit_mode.toggle" => Some(AfterCommit::EditModeToggle),
             "edit_tool.pages" => Some(AfterCommit::EditToolPages),
             "edit_tool.crop" => Some(AfterCommit::EditToolCrop),
+            "edit_tool.insert" => Some(AfterCommit::EditToolInsert),
             "view.page_grid" => Some(AfterCommit::PageGridToggle),
             id if id.starts_with("pages.") || id.starts_with("crop.") => None,
             _ => return TextActionOutcome::None,
@@ -1418,7 +1409,20 @@ impl TextEditor {
     pub fn overlay_json(&self) -> String {
         serde_json::to_string(&self.overlay()).unwrap_or_else(|_| "{}".into())
     }
+}
 
+/// Serializes [`TextEditor::overlay`] as JSON enriched with live visible-cell coverage from `recto-reader`
+/// (zero nested locks; zero new FFI functions — Astra Round 5 S1).
+#[must_use]
+pub fn overlay_json_for_engine(editor: &TextEditor, engine: &recto_reader::Engine) -> String {
+    let mut ov = editor.overlay();
+    if let Some(ref mut crop) = ov.m5.crop {
+        crop.preview.tiles_covered = recto_reader::engine::is_page_covered(engine, crop.tab_id, crop.page);
+    }
+    serde_json::to_string(&ov).unwrap_or_else(|_| "{}".into())
+}
+
+impl TextEditor {
     /// Structured QA state summary — returns a minimal protected-state object on protected tabs
     /// (zero page position, block IDs, block counts, line counts, or hover details — SPEC.md:102 / Significant #6)
     /// and never exposes raw document or draft text (AGENTS.md Rule 6 / Round 2 S7).

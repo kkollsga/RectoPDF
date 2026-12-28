@@ -34,7 +34,17 @@ extension QAChannel {
                 panel.toggleColorPopover()
                 return true
             }
-            guard let button = value == "toggle" ? sidebar.moreButton : sidebar.panel?.buttons[value] else { return fail(id, "That isn't in the panel, or it isn't open.") }
+            if value == "toggle" {
+                if !sidebar.moreButton.isHidden {
+                    sidebar.moreButton.performClick(nil)
+                } else if let close = sidebar.panel?.buttons["panel.toggle"] {
+                    close.performClick(nil)
+                } else {
+                    sidebar.performAction?("panel.toggle")
+                }
+                return true
+            }
+            guard let button = sidebar.panel?.buttons[value] else { return fail(id, "That isn't in the panel, or it isn't open.") }
             button.performClick(nil)
             return true
         case "reveal":

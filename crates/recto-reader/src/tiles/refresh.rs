@@ -61,7 +61,57 @@ impl Reader {
         cells.sort_by(|a, b| distance(a).total_cmp(&distance(b)));
         Ok(())
     }
+}
 
+/// Returns whether `page` of `tab` currently has complete visible coverage already delivered to the host
+/// (either its full-page preview or 100% of visible cells at `doc.drawing.tile_scale` are attached, with no
+/// `Attach`, `ShowPage`, or `Clear` op for `page` still pending in `reader.host.ops` — Astra Round 5 S1).
+pub(crate) fn is_page_covered(reader: &Reader, tab: u32, page: u32) -> bool {
+    if reader.docs.hot != Some(tab) {
+        return false;
+    }
+    let Some(doc) = reader.docs.views.get(&tab) else {
+        return false;
+    };
+    if !doc.layout.is_known(page) {
+        return false;
+    }
+    if reader
+        .host
+        .ops
+        .iter()
+        .any(|op| matches!(op, Op::Clear) || matches!(op, Op::Attach { page: p, .. } | Op::ShowPage { page: p, .. } if *p == page))
+    {
+        return false;
+    }
+    let preview = TileKey::preview(tab, page, reader.paper);
+    if reader
+        .cache
+        .cover
+        .get(&preview)
+        .is_some_and(|id| reader.cache.entries.get(id).is_some_and(|e| e.attached))
+    {
+        return true;
+    }
+    let scale = doc.drawing.tile_scale;
+    if scale <= 0.0 {
+        return false;
+    }
+    let mut cells = Vec::new();
+    if reader.visible_cells_into(doc, page, scale, &mut cells).is_err() {
+        return false;
+    }
+    cells.iter().all(|&cell| {
+        let key = TileKey::tile(tab, page, scale, cell, reader.paper);
+        reader
+            .cache
+            .cover
+            .get(&key)
+            .is_some_and(|id| reader.cache.entries.get(id).is_some_and(|e| e.attached))
+    })
+}
+
+impl Reader {
     /// Brings the screen into line with what's wanted, attaching at most `budget` tiles. The rest wait for the next turn.
     pub(super) fn refresh(&mut self, budget: usize) {
         // The lists it fills are the reader's, kept from step to step: a step over pages already drawn allocates nothing.
@@ -89,12 +139,11 @@ impl Reader {
         let Some(doc) = self.docs.views.get(&tab) else { return };
         let scale = doc.drawing.tile_scale;
         scratch.visible.extend(self.visible_pages(doc).filter(|page| doc.layout.is_known(*page)));
-        // A tab that's come from a sleep file knows what size its pages are likely to be, so with or without a picture its place is there on the paper from the first frame, and real sizes follow.
-        if doc.drawing.size_on_trust {
-            scratch.on_paper.extend(self.visible_pages(doc));
-        } else {
-            scratch.on_paper.extend_from_slice(&scratch.visible);
-        }
+        // Keep restored (`size_on_trust`) pages AND already-shown pages undergoing crop size re-measurement on paper (Astra Round 4 S1).
+        scratch.on_paper.extend(
+            self.visible_pages(doc)
+                .filter(|&p| doc.drawing.size_on_trust || doc.layout.is_known(p) || self.host.shown.contains_key(&p)),
+        );
 
         scratch
             .going_pages

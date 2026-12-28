@@ -88,12 +88,16 @@ pub(super) fn check_drive_value(verb: &str, value: &str) -> Result<(), AgentErro
         }
         "panel" => {
             value == "toggle"
+                || value == "panel.toggle"
                 || value == "edit_mode.enter"
                 || value == "edit_mode.done"
                 || value == "edit_tool.pages"
                 || value == "edit_tool.text"
                 || value == "edit_tool.crop"
+                || value == "edit_tool.insert"
+                || value == "edit.paste"
                 || value == "text.color"
+                || value.starts_with("insert.")
                 || value.starts_with("pages.")
                 || value.starts_with("crop.")
                 || value.starts_with("paper.")

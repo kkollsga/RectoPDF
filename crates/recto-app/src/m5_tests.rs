@@ -1445,3 +1445,317 @@ fn m5_round2_blank_preview_grid_budget_and_ephemeral_gc() {
         "R5 #3: selecting the active color swatch twice on an added text box must preserve it"
     );
 }
+
+/// Failure: Portrait/Landscape standard-size crop presets fail to use the document's modal page size,
+/// `PageBoxUi` re-parses the PDF from disk on subsequent crop edits instead of hitting its base cache,
+/// or `EditTool::Insert` -> `insert.text_box` fails to enter Text tool with `place_box_mode` armed.
+#[test]
+fn crop_standard_presets_cache_and_insert_tool_work_end_to_end() {
+    let disk = Disk::new();
+    let pdf = disk.file("clipped-a4.pdf", &make_clipped_portrait_pdf());
+    let app = disk.start();
+    app.open(&pdf);
+    app.settle();
+
+    app.act(UiAction::Menu { id: "edit_mode.enter".into() });
+    app.settle();
+
+    // 1. Insert tool switches cleanly, and `insert.text_box` switches into Text tool with `place_box_mode` armed.
+    app.act(UiAction::Menu { id: "edit_tool.insert".into() });
+    app.settle();
+    assert_eq!(app.core().tools.text_editor().edit_tool(), EditTool::Insert);
+    app.act(UiAction::Menu { id: "insert.text_box".into() });
+    app.settle();
+    assert_eq!(app.core().tools.text_editor().edit_tool(), EditTool::Text);
+    assert!(
+        app.core().tools.text_editor().overlay().m5.place_box_mode,
+        "Insert -> Text Box must arm place_box_mode after entering Text tool"
+    );
+
+    // 2. Crop tool: Portrait & Landscape presets directly target the document's modal standard size (595.28 x 841.89 / 841.89 x 595.28).
+    app.act(UiAction::Menu { id: "edit_tool.crop".into() });
+    app.settle();
+    let before = app.core().tools.text_editor().overlay().m5.crop.expect("crop overlay");
+    assert!(before.has_clipped_content, "initial landscape box clips portrait content");
+    assert!((before.pdf_visible_box[2] - 841.89).abs() < 1.0);
+    assert!((before.pdf_visible_box[3] - 595.28).abs() < 1.0);
+    let initial_inspects = app.core().tools.text_editor().page_box.inspect_count();
+    assert_eq!(initial_inspects, 1, "first Crop entry inspects PDF once");
+
+    // Click Portrait preset -> uncrops cleanly to origin-anchored A4 Portrait [0, 0, 595.28, 841.89] and hits base_cache (0 extra PDF reads!).
+    app.act(UiAction::Menu { id: "crop.portrait".into() });
+    app.settle();
+    let after_portrait = app.core().tools.text_editor().overlay().m5.crop.expect("portrait crop overlay");
+    assert!((after_portrait.pdf_visible_box[0] - 0.0).abs() < 0.5, "{after_portrait:?}");
+    assert!((after_portrait.pdf_visible_box[1] - 0.0).abs() < 0.5, "{after_portrait:?}");
+    assert!((after_portrait.pdf_visible_box[2] - 595.28).abs() < 1.0, "{after_portrait:?}");
+    assert!((after_portrait.pdf_visible_box[3] - 841.89).abs() < 1.0, "{after_portrait:?}");
+    assert_eq!(
+        app.core().tools.text_editor().page_box.inspect_count(),
+        initial_inspects,
+        "Portrait preset on same source page must hit base_cache with 0 disk re-inspections"
+    );
+
+    // Click Landscape preset -> returns to [0, 0, 841.89, 595.28], still hitting base_cache!
+    app.act(UiAction::Menu { id: "crop.landscape".into() });
+    app.settle();
+    let after_landscape = app.core().tools.text_editor().overlay().m5.crop.expect("landscape crop overlay");
+    assert!((after_landscape.pdf_visible_box[0] - 0.0).abs() < 0.5, "{after_landscape:?}");
+    assert!((after_landscape.pdf_visible_box[1] - 0.0).abs() < 0.5, "{after_landscape:?}");
+    assert!((after_landscape.pdf_visible_box[2] - 841.89).abs() < 1.0, "{after_landscape:?}");
+    assert!((after_landscape.pdf_visible_box[3] - 595.28).abs() < 1.0, "{after_landscape:?}");
+    assert_eq!(
+        app.core().tools.text_editor().page_box.inspect_count(),
+        initial_inspects,
+        "Landscape preset on same source page must hit base_cache with 0 disk re-inspections"
+    );
+
+    // 3. Astra S9: `qa panel/menu insert.*` must be refused for Control agents (requires Full + dev build).
+    struct NoopListener;
+    impl crate::Listener for NoopListener {
+        fn model_changed(&self) {}
+        fn ops_ready(&self) {}
+        fn qa_request(&self, _id: u64, _verb: String, _value: String) {}
+        fn session_ended(&self) {}
+        fn copy_ready(&self) {}
+        fn restore_ready(&self) {}
+        fn quit_answer(&self, _answer: crate::listener::QuitAnswer) {}
+        fn hand_off_quit(&self) {}
+    }
+    let inner = app.core();
+    let qa = std::sync::Arc::new(crate::core::qa::QaBridge::new(
+        std::sync::Arc::new(NoopListener),
+        inner.engine.clone(),
+        crate::watchdog::Watchdog::new(),
+        std::sync::Arc::clone(&inner.core),
+    ));
+    qa.attach(std::sync::Arc::downgrade(inner));
+    let control = recto_agent::Actor::Agent(Level::Control);
+    for (verb, value) in [
+        ("panel", "insert.text_box"),
+        ("panel", "insert.blank_page"),
+        ("panel", "insert.paste"),
+        ("menu", "insert.text_box"),
+    ] {
+        let qa_err = qa
+            .run(
+                control,
+                &recto_agent::commands::Qa::QaDrive(recto_agent::commands::qa::QaDrive {
+                    verb: verb.into(),
+                    value: value.into(),
+                    timeout_ms: None,
+                    tab: None,
+                }),
+            )
+            .expect_err("Control QA must not invoke person-acting insert.*");
+        assert_eq!(qa_err.code, Code::PERMISSION_DENIED, "{verb} {value}");
+    }
+
+    // 4. Astra M3: invalid `--preset` string must never leak untrusted text into activity log_details.
+    let bad_preset = recto_agent::commands::page_box::PageBox {
+        tab: recto_agent::TabRef::Active,
+        pages: "1".into(),
+        fit_content: false,
+        margin: None,
+        swap_orientation: false,
+        preset: Some("untrusted-secret-payload".into()),
+        reset: false,
+        r#box: None,
+        inset: None,
+        shift: None,
+    };
+    let logged = recto_agent::commands::Cmd::log_details(&bad_preset);
+    assert_eq!(logged["preset"], "<invalid>", "untrusted preset string must be sanitized in logs: {logged}");
+}
+
+/// Failure: Modal standard size computation uses raw MediaBox instead of displayed CropBox/staged dimensions,
+/// causing `crop.portrait` to target the wrong standard paper size on cropped or staged documents.
+#[test]
+#[allow(clippy::disallowed_methods)]
+fn modal_size_uses_cropbox_and_staged_visible_dimensions() {
+    use lopdf::dictionary;
+    let disk = Disk::new();
+    // 2-page PDF: both pages have a huge A3 MediaBox [0 0 841.89 1190.55] but Letter CropBox [0 0 612 792].
+    let mut doc = lopdf::Document::with_version("1.5");
+    let pages_id = doc.new_object_id();
+    let mut kids = Vec::new();
+    for _ in 0..2 {
+        let cid = doc.add_object(lopdf::Stream::new(lopdf::dictionary! {}, b"0 0 0 rg 72 700 200 40 re f".to_vec()));
+        let pid = doc.add_object(lopdf::dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "MediaBox" => vec![0.into(), 0.into(), 841.89f32.into(), 1190.55f32.into()],
+            "CropBox" => vec![0.into(), 0.into(), 612.0f32.into(), 792.0f32.into()],
+            "Contents" => cid,
+        });
+        kids.push(pid.into());
+    }
+    doc.objects.insert(
+        pages_id,
+        lopdf::Object::Dictionary(lopdf::dictionary! {
+            "Type" => "Pages",
+            "Kids" => kids,
+            "Count" => 2,
+        }),
+    );
+    let cat_id = doc.add_object(lopdf::dictionary! { "Type" => "Catalog", "Pages" => pages_id });
+    doc.trailer.set("Root", cat_id);
+    let mut bytes = Vec::new();
+    doc.save_to(&mut bytes).expect("save");
+
+    let pdf = disk.file("a3-media-letter-crop.pdf", &bytes);
+    let app = disk.start();
+    app.open(&pdf);
+    app.settle();
+
+    // `page box --preset landscape` must pick US Letter Landscape (792 x 612), NOT A3 Landscape (1190.55 x 841.89)!
+    let out = run_agent(&app, Level::Full, json!({"cmd": "page_box", "pages": "1", "preset": "landscape"})).expect("preset landscape");
+    let vb = out["visible_box"].as_array().expect("visible_box");
+    let w = vb[2].as_f64().unwrap() - vb[0].as_f64().unwrap();
+    let h = vb[3].as_f64().unwrap() - vb[1].as_f64().unwrap();
+    assert!(
+        (w - 792.0).abs() < 1.0 && (h - 612.0).abs() < 1.0,
+        "expected Letter landscape (792x612), got {w}x{h} ({out})"
+    );
+
+    // Stage an actual box edit shrinking both pages to Legal (612 x 1008) and verify `--preset landscape` reflects the staged dimensions (Astra Round 2 S6).
+    let _ = run_agent(&app, Level::Full, json!({"cmd": "page_box", "pages": "1-2", "box": "0,0,612,1008"})).expect("stage legal boxes");
+    let staged_out = run_agent(&app, Level::Full, json!({"cmd": "page_box", "pages": "1", "preset": "landscape"})).expect("staged preset landscape");
+    let svb = staged_out["visible_box"].as_array().expect("staged visible_box");
+    let sw = svb[2].as_f64().unwrap() - svb[0].as_f64().unwrap();
+    let sh = svb[3].as_f64().unwrap() - svb[1].as_f64().unwrap();
+    assert!(
+        (sw - 1008.0).abs() < 1.0 && (sh - 612.0).abs() < 1.0,
+        "expected staged Legal landscape (1008x612), got {sw}x{sh} ({staged_out})"
+    );
+}
+
+/// Failure (Astra Round 2 S1 + S8 + S9):
+/// - Repeated crops drop the previous preview override while its replacement builds (causing snap-back to original PDF);
+/// - Failed `PageBoxUi` inspection clears `loaded_key` and retries infinitely on every reconcile;
+/// - Armed `place_box_mode` leaks across tab switches.
+#[test]
+fn crop_fallback_retention_failed_inspect_no_loop_and_place_box_clears_on_tab_switch() {
+    let disk = Disk::new();
+    let pdf_a = disk.file("tab-a.pdf", &make_clipped_portrait_pdf());
+    let pdf_b = disk.file("tab-b.pdf", &make_clipped_portrait_pdf());
+    let app = disk.start();
+    app.open(&pdf_a);
+    app.settle();
+    let tab_a = app.core().host.session.with_session(|s| s.tabs().active()).expect("tab_a");
+    app.open(&pdf_b);
+    app.settle();
+    let tab_b = app.core().host.session.with_session(|s| s.tabs().active()).expect("tab_b");
+
+    // 1. Astra Round 2 S9: arm `place_box_mode` on Tab B, switch to Tab A while Edit Text stays active -> must disarm!
+    app.act(UiAction::Menu { id: "edit_mode.enter".into() });
+    app.act(UiAction::Menu { id: "edit_tool.insert".into() });
+    app.act(UiAction::Menu { id: "insert.text_box".into() });
+    app.settle();
+    assert!(app.core().tools.text_editor().overlay().m5.place_box_mode, "place_box_mode armed on origin tab");
+    let _ = run_agent(&app, Level::Control, json!({"cmd": "tap", "tab": format!("#{}", tab_a.0)})).expect("switch to tab A");
+    app.settle();
+    assert!(
+        !app.core().tools.text_editor().overlay().m5.place_box_mode,
+        "place_box_mode must clear on tab switch"
+    );
+
+    // 2. Astra Round 2 S1: first crop builds preview #1; on second crop `collect_page_overrides` retains preview #1 as fallback
+    // while preview #2 builds (never dropping to empty override / original uncropped PDF) and sets `preview_ready = false` until ready.
+    app.act(UiAction::Menu { id: "edit_tool.crop".into() });
+    app.settle();
+    let _ = run_agent(&app, Level::Full, json!({"cmd": "page_box", "pages": "1", "preset": "portrait"})).expect("crop 1");
+    app.settle();
+    let crop1 = app.core().tools.text_editor().overlay().m5.crop.expect("crop1");
+    assert!(
+        crop1.preview.preview_ready && crop1.preview.override_gen != 0,
+        "crop 1 preview should be ready with non-zero override_gen: {crop1:?}"
+    );
+
+    // Hold the session thread across crop 2 + pending-state assertion so background reconcile cannot race ahead
+    // and finish the preview worker before we inspect `preview_ready == false` (Astra Round 8).
+    let held_session = app.hold_session_thread();
+    let _ = run_agent(&app, Level::Full, json!({"cmd": "page_box", "pages": "1", "box": "20,20,560,800"})).expect("crop 2");
+    let held = crate::Held {
+        tabs: std::sync::Arc::new(Vec::new()),
+        contents: std::sync::Arc::new(Vec::new()),
+        sidebar: std::sync::Arc::new(crate::empty_sidebar()),
+        recent_key: None,
+    };
+    let panes = app.core().host.session.with_session(|s| crate::read(s, &held).panes);
+    let q = std::sync::Arc::clone(&app.core().core);
+    let immediate = crate::text_editor::collect_page_overrides(app.core().tools.text_editor(), &app.core().host.session, &panes, move || {
+        q.push(crate::queue::CoreCall::Reconcile)
+    });
+    assert!(
+        immediate.first().and_then(|m| m.get(&0)).is_some(),
+        "S1: previous ready preview must remain installed as fallback while replacement builds"
+    );
+    let while_building = app.core().tools.text_editor().overlay().m5.crop.expect("while building");
+    assert!(
+        !while_building.preview.preview_ready,
+        "Round 7 S1: slow/in-flight preview must keep preview_ready == false so hold is retained: {while_building:?}"
+    );
+    drop(held_session);
+    app.settle();
+    let crop2 = app.core().tools.text_editor().overlay().m5.crop.expect("crop2");
+    assert!(
+        crop2.preview.preview_ready && crop2.preview.override_gen != 0 && crop2.preview.override_gen != crop1.preview.override_gen,
+        "crop 2 must advance override_gen: {crop1:?} -> {crop2:?}"
+    );
+
+    // Round 7 S1: when a replacement preview terminally fails (source disappears before preview materialization),
+    // `preview_ready` must flip back to `true` and retire the stale fallback (`override_gen == 0`) instead of
+    // pinning `preview_ready == false` indefinitely.
+    std::fs::remove_file(&pdf_a).expect("remove pdf_a so crop 3 preview terminally fails");
+    app.core().host.session.with_session(|s| {
+        let edit = recto_core::page_box::PageBoxEdit::from_points([30.0, 30.0, 540.0, 780.0], None).unwrap();
+        let _ = s.edit_pages_as(tab_a, recto_session::edit::Author::Owner, |edits| {
+            edits.set_page_boxes(&[(0, Some(edit))])?;
+            Ok(())
+        });
+    });
+    app.core().core.push(crate::queue::CoreCall::Reconcile);
+    app.settle();
+    let after_failed_preview = app.core().tools.text_editor().overlay().m5.crop.expect("after failed preview");
+    assert!(
+        after_failed_preview.preview.preview_ready && after_failed_preview.preview.override_gen == 0,
+        "Round 7 S1: terminal preview failure must set preview_ready == true and retire stale fallback: {after_failed_preview:?}"
+    );
+
+    // 3. Astra Round 2 S8: an unreadable/missing source file must fail inspection ONCE and never retry-loop on reconcile.
+    std::fs::remove_file(&pdf_b).expect("remove pdf_b to simulate unreadable source");
+    let before_count = app.core().tools.text_editor().page_box.inspect_count();
+    let _ = run_agent(&app, Level::Control, json!({"cmd": "tap", "tab": format!("#{}", tab_b.0)})).expect("switch to tab B");
+    app.settle();
+    let after_fail = app.core().tools.text_editor().page_box.inspect_count();
+    assert_eq!(after_fail, before_count + 1, "expected exactly 1 failed inspect on unreadable tab_b");
+    // Repeated reconciles must NOT spawn another inspection worker!
+    for _ in 0..3 {
+        app.core().core.push(crate::queue::CoreCall::Reconcile);
+        app.settle();
+    }
+    assert_eq!(
+        app.core().tools.text_editor().page_box.inspect_count(),
+        after_fail,
+        "S8: failed inspect must not loop on reconcile"
+    );
+
+    // 4. Astra Round 3 S9: on an unreadable tab where Text inspection fails (`!is_busy_or_loaded()`), arming
+    // `place_box_mode`, exiting Text tool, and re-entering Text tool must NOT leave `place_box_mode` armed!
+    app.act(UiAction::Menu { id: "edit_tool.insert".into() });
+    app.act(UiAction::Menu { id: "insert.text_box".into() });
+    app.settle();
+    assert!(
+        app.core().tools.text_editor().overlay().m5.place_box_mode,
+        "place_box_mode armed even after failed inspection"
+    );
+    app.act(UiAction::Menu { id: "edit_tool.pages".into() });
+    app.settle();
+    app.act(UiAction::Menu { id: "edit_tool.text".into() });
+    app.settle();
+    assert!(
+        !app.core().tools.text_editor().overlay().m5.place_box_mode,
+        "S9: exiting Text after failed inspection must clear place_box_mode"
+    );
+}

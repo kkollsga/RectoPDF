@@ -673,8 +673,11 @@ final class ContentsTable: NSTableView {
         _ = core.act(action: .row(row: note, adding: false))
     }
 
+    /// Bottom bar space reserved for `⋯`; collapses to 0 while the tools card is open so the card slides flush to the bottom (owner, 2026-12-28).
+    private var bottomBarHeight: CGFloat { panelModel.open ? 0 : 40 }
+
     /// The room between the header and the bottom bar, which Find, the tabs and the contents share by Rust's rule.
-    private var room: CGFloat { max(view.bounds.height - 52 - 40 - panelHeight, 0) }
+    private var room: CGFloat { max(view.bounds.height - 52 - bottomBarHeight - panelHeight, 0) }
 
     /// Find's block at the top of that room, and the tabs under it.
     private func placeLists() {
@@ -687,11 +690,11 @@ final class ContentsTable: NSTableView {
     @objc private func frameChanged() {
         let size = view.bounds.size
         placeLists()
-        palette.view.frame = NSRect(x: 0, y: 52, width: size.width, height: max(size.height - 52 - 40 - panelHeight, 0))
+        palette.view.frame = NSRect(x: 0, y: 52, width: size.width, height: max(size.height - 52 - bottomBarHeight - panelHeight, 0))
         palette.placeViews()
         addButton.frame = NSRect(x: size.width - 38, y: 12, width: 22, height: 22)
         moreButton.frame = NSRect(x: size.width - 44, y: size.height - 36, width: 30, height: 26)
-        panel?.frame = NSRect(x: 0, y: size.height - 40 - panelHeight, width: size.width, height: panelHeight)
+        panel?.frame = NSRect(x: 0, y: size.height - bottomBarHeight - panelHeight, width: size.width, height: panelHeight)
         if let column = table.tableColumns.first { column.width = size.width }
         if let column = contentsTable.tableColumns.first { column.width = size.width }
         thumbnails.resize(width: size.width)
@@ -960,6 +963,7 @@ final class ContentsTable: NSTableView {
         let next = core.panel()
         guard next != panelModel else { return }
         panelModel = next
+        moreButton.isHidden = next.open
         moreButton.layer?.backgroundColor = next.open ? Theme.rowActive.cg : nil
         moreButton.contentTintColor = (next.open ? Theme.accent : Theme.textQuiet).ns
         var height: CGFloat = 0

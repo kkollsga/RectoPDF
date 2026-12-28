@@ -87,6 +87,7 @@ pub fn collect_page_overrides(
     let mut wanted: HashMap<PreviewKey, u8> = HashMap::new();
     let mut jobs: Vec<PreviewJob> = Vec::new();
     let mut overrides_by_pane: Vec<BTreeMap<u32, PageOverride>> = vec![BTreeMap::new(); panes.len()];
+    let mut building_pages: std::collections::HashSet<(TabId, u32)> = std::collections::HashSet::new();
     let mut artwork_ready_now: Option<(TabId, u32, String)> = None;
 
     session.with_session(|s| {
@@ -162,6 +163,23 @@ pub fn collect_page_overrides(
                         artwork_ready_now = Some((dt, dp, did.clone()));
                     }
                 } else {
+                    if !editor.previews().is_terminal(&key) {
+                        building_pages.insert((snap.id, pos));
+                    }
+                    // Retain the most recent ready preview for this page while the replacement builds so repeated crops
+                    // never snap back to the uncropped original document or flash blank frames (Astra S1).
+                    if let Some((fb_key, fb_path, fb_stamp, fb_size_changed)) = editor.previews().latest_fallback_for(&key) {
+                        wanted.entry(fb_key).or_insert(u8::MAX);
+                        overrides_by_pane[pane_idx].insert(
+                            pos,
+                            PageOverride {
+                                path: fb_path,
+                                source_page: 0,
+                                expected: Some(fb_stamp),
+                                size_changed: fb_size_changed,
+                            },
+                        );
+                    }
                     jobs.push(PreviewJob {
                         key,
                         source_stamp: src_stamp,
@@ -176,12 +194,36 @@ pub fn collect_page_overrides(
         }
     });
 
+    let pane_statuses: Vec<(TabId, u32, bool, u64)> = panes
+        .iter()
+        .enumerate()
+        .map(|(pane_idx, snap)| {
+            let ready = !building_pages.contains(&(snap.id, snap.page));
+            let ov_gen = overrides_by_pane
+                .get(pane_idx)
+                .and_then(|map| map.get(&snap.page))
+                .map_or(0, override_generation_token);
+            (snap.id, snap.page, ready, ov_gen)
+        })
+        .collect();
+    let _ = editor.page_box.set_pane_preview_statuses(pane_statuses);
     let _ = editor.set_artwork_ready(artwork_ready_now);
     editor.previews().retain(&wanted);
     for job in jobs {
         editor.previews().ensure(job, notify.clone());
     }
     overrides_by_pane
+}
+
+/// Stable non-zero token identifying one rendered `PageOverride` (`0` = original unedited document; Astra S1).
+fn override_generation_token(ov: &PageOverride) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    ov.path.hash(&mut h);
+    if let Some(s) = ov.expected {
+        (s.device, s.inode, s.size, s.mtime_ns).hash(&mut h);
+    }
+    h.finish() | 1
 }
 
 /// Syncs [`TextEditor`] from `reconcile` and runs at most ONE bounded off-thread inspection worker.
@@ -285,7 +327,21 @@ pub fn sync_from_reconcile(
         (edit_mode, edit_tool, target, draft_sync)
     });
 
-    let (spawn_worker, notify_host) = editor.sync(edit_mode, edit_tool, snapshot_on, paper_rgb, target, draft_sync);
+    let (spawn_worker, mut notify_host) = editor.sync(edit_mode, edit_tool, snapshot_on, paper_rgb, target, draft_sync);
+    if edit_mode && edit_tool == EditTool::Text {
+        if let Some(origin_tab) = crate::page_editor::take_place_box_request(page_editor)
+            && facts.active == Some(origin_tab)
+        {
+            let mut st = editor.lock();
+            if st.tab == Some(origin_tab) {
+                st.cache.m5.place_box_mode = true;
+                st.version = st.version.wrapping_add(1);
+                notify_host = true;
+            }
+        }
+    } else if !edit_mode {
+        let _ = crate::page_editor::take_place_box_request(page_editor);
+    }
     if spawn_worker {
         let worker_editor = Arc::clone(editor);
         let keys = Arc::clone(keys);
@@ -780,9 +836,36 @@ fn build_overlay_lines(
     out
 }
 
+/// Drops clean drafts, hover/clipboard state, and armed `place_box_mode` whenever Edit Text turns off or
+/// tab/page changes (preserving dirty/committing drafts across navigation — Astra M4 B2 + M5 S9).
+pub(super) fn clear_on_navigation(st: &mut EditorState, keep_draft: bool) -> bool {
+    let mut changed = false;
+    if !keep_draft && st.draft.take().is_some() {
+        changed = true;
+    }
+    if st.hovered_block.take().is_some() {
+        changed = true;
+    }
+    if st.clipboard_text.take().is_some() {
+        changed = true;
+    }
+    if std::mem::take(&mut st.cache.m5.place_box_mode) {
+        changed = true;
+    }
+    st.cache.artwork_ready = None;
+    st.cache.added_fonts.clear();
+    changed
+}
+
 pub(super) fn reset_inactive_state(st: &mut EditorState, latest_inspect_gen: &std::sync::atomic::AtomicU64, drop_draft_allowed: bool) -> bool {
     let drop_draft = st.draft.is_some() && drop_draft_allowed;
-    if !(st.cache.is_busy_or_loaded() || drop_draft || st.hovered_block.is_some() || st.clipboard_text.is_some() || !st.committed_overlays.is_empty()) {
+    if !(st.cache.is_busy_or_loaded()
+        || drop_draft
+        || st.hovered_block.is_some()
+        || st.clipboard_text.is_some()
+        || !st.committed_overlays.is_empty()
+        || st.cache.m5.place_box_mode)
+    {
         return false;
     }
     st.cache.clear();

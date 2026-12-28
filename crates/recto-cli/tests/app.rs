@@ -1199,8 +1199,8 @@ fn the_panel_opens_and_does_what_it_says() {
         .collect();
     assert_eq!(
         ids,
-        ["tools.snapshot", "edit_mode.enter", "rotate.left", "rotate.right"],
-        "tools and Edit Mode entry, nothing else: paper is View's, and zoom is the top right's, by the owner's word"
+        ["panel.toggle", "tools.snapshot", "edit_mode.enter", "rotate.left", "rotate.right"],
+        "upper-left close, tools and Edit Mode entry, nothing else: paper is View's, and zoom is the top right's, by the owner's word"
     );
     assert!(
         open["app"]["contents"]["list_height"].as_f64().unwrap() < list_at_rest,

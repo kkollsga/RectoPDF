@@ -11,7 +11,9 @@ use crate::human::edit_state;
 use crate::page_clipboard::PinnedTarget;
 use crate::table::{Access, Arg, BASE, GROUP_EDIT, Kind, PAGE, Spec, TAB};
 use crate::{AgentError, Level, Runs, SessionAccess, TabRef, edit_state_json, edits_changed, exit, one_based, parse_page_runs, select};
-use recto_core::page_box::{PageBoxAction, PageBoxEdit, PageBoxInfo as CoreBoxInfo, compute_box_edit, inspect_page_box};
+use recto_core::page_box::{
+    PageBoxAction, PageBoxEdit, PageBoxInfo as CoreBoxInfo, StandardOrientation, compute_box_edit, inspect_page_box, modal_standard_page_size,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -188,29 +190,219 @@ fn inspect_box_source(src: &BoxSource, persons_keys: Option<&crate::keys::Person
     Ok(info)
 }
 
-type BoxSourceItem = (u32, BoxSource, Option<PageBoxEdit>, Vec<[f32; 4]>);
+/// Compact unique source descriptor snapshotted once under the session lock (zero per-page PathBuf cloning — Astra S7).
+enum UniqueBoxSource {
+    File { path: PathBuf, stamp: Option<recto_platform::FileStamp> },
+    Blank([f32; 2]),
+}
+
+/// Compact per-page entry for modal standard-size computation (16 bytes/slot, zero PathBuf cloning — Astra S6 + S7).
+struct ModalSlotEntry {
+    source_idx: u16,
+    file_page: u32,
+    staged_vis_pt: Option<[f32; 2]>,
+}
+
+struct ModalSnapshot {
+    sources: Vec<UniqueBoxSource>,
+    slots: Vec<ModalSlotEntry>,
+}
+
+type BoxSourceItem = (u32, BoxSource, Option<PageBoxEdit>, Vec<[f32; 4]>, u8);
 type BoxComputation = (Vec<(u32, Option<PageBoxEdit>)>, Option<[f32; 4]>);
+
+enum ResolvedBoxAction {
+    Direct(PageBoxAction),
+    Preset(StandardOrientation),
+}
+
+fn slot_source_and_staged<L: recto_session::DocLoader>(
+    s: &recto_session::Session<L>,
+    id: recto_session::TabId,
+    pos: u32,
+    own_path: &std::path::Path,
+    own_stamp: Option<recto_platform::FileStamp>,
+) -> (BoxSource, Option<PageBoxEdit>, u8) {
+    match s.lists().get(id) {
+        None => (
+            BoxSource::File {
+                path: own_path.to_path_buf(),
+                stamp: own_stamp,
+                file_page: pos,
+            },
+            None,
+            0,
+        ),
+        Some(edits) => {
+            let slot = edits.slots()[pos as usize];
+            let staged = recto_session::edit::page_box::for_position(edits, pos);
+            let src = if slot.source == 0 {
+                BoxSource::File {
+                    path: own_path.to_path_buf(),
+                    stamp: own_stamp,
+                    file_page: slot.page,
+                }
+            } else {
+                let added = &edits.added_sources()[usize::from(slot.source) - 1];
+                if let Some(b) = added.blank {
+                    BoxSource::Blank(b.to_pt())
+                } else {
+                    BoxSource::File {
+                        path: added.path.to_path_buf(),
+                        stamp: added.stamp,
+                        file_page: slot.page,
+                    }
+                }
+            };
+            (src, staged, slot.quarter_turns & 3)
+        }
+    }
+}
+
+/// Captures unique source paths ONCE and compact slot indices (including staged visible box sizes) under lock (Astra S6 + S7).
+fn collect_modal_snapshot<L: recto_session::DocLoader>(
+    s: &recto_session::Session<L>,
+    id: recto_session::TabId,
+    count: u32,
+    own_path: &std::path::Path,
+    own_stamp: Option<recto_platform::FileStamp>,
+) -> ModalSnapshot {
+    let cap = (count as usize).min(recto_core::blank::MAX_MEDIAN_PAGES);
+    let mut sources = vec![UniqueBoxSource::File {
+        path: own_path.to_path_buf(),
+        stamp: own_stamp,
+    }];
+    let slots = match s.lists().get(id) {
+        None => (0..cap as u32)
+            .map(|p| ModalSlotEntry {
+                source_idx: 0,
+                file_page: p,
+                staged_vis_pt: None,
+            })
+            .collect(),
+        Some(edits) => {
+            for added in edits.added_sources() {
+                if let Some(b) = added.blank {
+                    sources.push(UniqueBoxSource::Blank(b.to_pt()));
+                } else {
+                    sources.push(UniqueBoxSource::File {
+                        path: added.path.to_path_buf(),
+                        stamp: added.stamp,
+                    });
+                }
+            }
+            (0..cap as u32)
+                .map(|p| {
+                    let slot = edits.slots()[p as usize];
+                    let staged_vis_pt = recto_session::edit::page_box::for_position(edits, p).map(|e| {
+                        let v = e.visible_box_pt();
+                        [(v[2] - v[0]).abs(), (v[3] - v[1]).abs()]
+                    });
+                    ModalSlotEntry {
+                        source_idx: slot.source,
+                        file_page: slot.page,
+                        staged_vis_pt,
+                    }
+                })
+                .collect()
+        }
+    };
+    ModalSnapshot { sources, slots }
+}
+
+/// Computes the document's modal standard page size `[short_pt, long_pt]` across all surviving pages' displayed
+/// physical dimensions (`MediaBox ∩ CropBox`, staged boxes, blanks, and `/UserUnit`) outside the session lock (Astra S6 + S7).
+fn compute_modal_standard_size(snap: ModalSnapshot, persons_keys: Option<&crate::keys::PersonsKeys>) -> Result<[f32; 2], AgentError> {
+    use recto_core::page_box::inspect_page_entry_geometry;
+    let mut sizes: Vec<[f32; 2]> = Vec::with_capacity(snap.slots.len());
+    type SourceSlots = Vec<(u32, Option<[f32; 2]>)>;
+    let mut by_source: HashMap<u16, SourceSlots> = HashMap::new();
+    for entry in snap.slots {
+        match snap.sources.get(usize::from(entry.source_idx)) {
+            Some(UniqueBoxSource::Blank(sz)) => sizes.push(entry.staged_vis_pt.unwrap_or(*sz)),
+            Some(UniqueBoxSource::File { .. }) => {
+                by_source.entry(entry.source_idx).or_default().push((entry.file_page, entry.staged_vis_pt));
+            }
+            None => {}
+        }
+    }
+    let mut source_ids: Vec<u16> = by_source.keys().copied().collect();
+    source_ids.sort_unstable();
+    for src_idx in source_ids {
+        let Some(UniqueBoxSource::File { path, stamp }) = snap.sources.get(usize::from(src_idx)) else {
+            continue;
+        };
+        let Some(items) = by_source.remove(&src_idx) else {
+            continue;
+        };
+        let pw = persons_keys.zip(*stamp).and_then(|(k, st)| k.for_identity((st.device, st.inode)));
+        let reader = open_verified_reader(path, *stamp, pw.as_deref().map(recto_core::Password::bytes))?;
+        let map = reader
+            .page_map()
+            .map_err(|_| AgentError::new(Code::FILE_UNREADABLE, "This PDF couldn't be read.", exit::FAILED))?;
+        for (file_page, staged_vis) in items {
+            if let Some(entry) = map.get(file_page as usize)
+                && let Ok(info) = inspect_page_entry_geometry(&reader, entry)
+            {
+                let unit = if info.user_unit.is_finite() && info.user_unit > 0.0 {
+                    info.user_unit
+                } else {
+                    1.0
+                };
+                let (raw_w, raw_h) = match staged_vis {
+                    Some([sw, sh]) => (sw, sh),
+                    None => (
+                        (info.visible_box[2] - info.visible_box[0]).abs(),
+                        (info.visible_box[3] - info.visible_box[1]).abs(),
+                    ),
+                };
+                let (w, h) = (raw_w * unit, raw_h * unit);
+                if w.is_finite() && h.is_finite() && w > 0.0 && h > 0.0 {
+                    sizes.push([w, h]);
+                }
+            }
+        }
+    }
+    Ok(modal_standard_page_size(&sizes))
+}
 
 fn compute_box_edits_off_lock(
     sources: Vec<BoxSourceItem>,
-    action: PageBoxAction,
+    action: ResolvedBoxAction,
+    modal_snap: Option<ModalSnapshot>,
     persons_keys: Option<&crate::keys::PersonsKeys>,
 ) -> Result<BoxComputation, AgentError> {
     use recto_core::page_box::{inspect_page_entry_box, inspect_page_entry_geometry};
-    let needs_content = matches!(action, PageBoxAction::FitContent { .. });
+    let standard_size = match (&action, modal_snap) {
+        (ResolvedBoxAction::Preset(_), Some(snap)) => Some(compute_modal_standard_size(snap, persons_keys)?),
+        _ => None,
+    };
+    let total = sources.len();
+    // Always inspect content bounds consistently for both FitContent and Preset regardless of selection size (Astra S5).
+    let needs_content = matches!(
+        action,
+        ResolvedBoxAction::Direct(PageBoxAction::FitContent { .. }) | ResolvedBoxAction::Preset(_)
+    );
+    let action_for = |extra_turns: u8| match action {
+        ResolvedBoxAction::Direct(a) => a,
+        ResolvedBoxAction::Preset(orientation) => PageBoxAction::StandardOrientation {
+            orientation,
+            standard_size_pt: standard_size.unwrap_or(recto_core::blank::DEFAULT_PAGE_SIZE),
+            extra_turns,
+        },
+    };
     // Group file-backed work by source identity so each source opens ONE verified reader and builds ONE
     // `page_map()` regardless of how many pages (up to 4,096) are selected (Astra M5 S19).
-    type BlankGroupItem = (usize, u32, [f32; 2], Option<PageBoxEdit>, Vec<[f32; 4]>);
-    type FileGroupItem = (usize, u32, u32, Option<PageBoxEdit>, Vec<[f32; 4]>);
+    type BlankGroupItem = (usize, u32, [f32; 2], Option<PageBoxEdit>, Vec<[f32; 4]>, u8);
+    type FileGroupItem = (usize, u32, u32, Option<PageBoxEdit>, Vec<[f32; 4]>, u8);
     type FileGroupKey = (PathBuf, Option<(u64, u64, u64, i64)>);
     type OrderedBoxResult = Option<(u32, Option<PageBoxEdit>, [f32; 4])>;
     let mut blank_items: Vec<BlankGroupItem> = Vec::new();
     let mut file_groups: HashMap<FileGroupKey, (Option<recto_platform::FileStamp>, Vec<FileGroupItem>)> = HashMap::new();
     let mut group_order: Vec<FileGroupKey> = Vec::new();
-    let total = sources.len();
-    for (order, (pos, src, staged, extra_rects)) in sources.into_iter().enumerate() {
+    for (order, (pos, src, staged, extra_rects, turns)) in sources.into_iter().enumerate() {
         match src {
-            BoxSource::Blank(sz) => blank_items.push((order, pos, sz, staged, extra_rects)),
+            BoxSource::Blank(sz) => blank_items.push((order, pos, sz, staged, extra_rects, turns)),
             BoxSource::File { path, stamp, file_page } => {
                 let key = (path, stamp.map(|s| (s.device, s.inode, s.size, s.mtime_ns)));
                 if !file_groups.contains_key(&key) {
@@ -220,13 +412,13 @@ fn compute_box_edits_off_lock(
                     .entry(key)
                     .or_insert_with(|| (stamp, Vec::new()))
                     .1
-                    .push((order, pos, file_page, staged, extra_rects));
+                    .push((order, pos, file_page, staged, extra_rects, turns));
             }
         }
     }
 
     let mut ordered: Vec<OrderedBoxResult> = vec![None; total];
-    for (order, pos, [w, h], staged, extra_rects) in blank_items {
+    for (order, pos, [w, h], staged, extra_rects, turns) in blank_items {
         let mut info = CoreBoxInfo {
             media_box: [0.0, 0.0, w, h],
             crop_box: None,
@@ -241,7 +433,7 @@ fn compute_box_edits_off_lock(
         if needs_content && !extra_rects.is_empty() {
             recto_core::page_box::expand_bounds_with_boxes(&mut info, &extra_rects);
         }
-        let edit = compute_box_edit(&info, staged, action).map_err(|e| AgentError::new(Code::BAD_RECT, e.to_string(), exit::FAILED))?;
+        let edit = compute_box_edit(&info, staged, action_for(turns)).map_err(|e| AgentError::new(Code::BAD_RECT, e.to_string(), exit::FAILED))?;
         let orig_matches = edit.media_box_pt() == info.media_box && edit.crop_box_pt() == info.crop_box;
         ordered[order] = Some((pos, (!orig_matches).then_some(edit), edit.visible_box_pt()));
     }
@@ -256,7 +448,7 @@ fn compute_box_edits_off_lock(
         let map = reader
             .page_map()
             .map_err(|_| AgentError::new(Code::FILE_UNREADABLE, "This PDF couldn't be read.", exit::FAILED))?;
-        for (order, pos, file_page, staged, extra_rects) in items {
+        for (order, pos, file_page, staged, extra_rects, turns) in items {
             let entry = map
                 .get(file_page as usize)
                 .ok_or_else(|| AgentError::new(Code::PAGE_OUT_OF_RANGE, "That page isn't in this document.", exit::FAILED))?;
@@ -269,7 +461,7 @@ fn compute_box_edits_off_lock(
             if needs_content && !extra_rects.is_empty() {
                 recto_core::page_box::expand_bounds_with_boxes(&mut info, &extra_rects);
             }
-            let edit = compute_box_edit(&info, staged, action).map_err(|e| AgentError::new(Code::BAD_RECT, e.to_string(), exit::FAILED))?;
+            let edit = compute_box_edit(&info, staged, action_for(turns)).map_err(|e| AgentError::new(Code::BAD_RECT, e.to_string(), exit::FAILED))?;
             let orig_matches = edit.media_box_pt() == info.media_box && edit.crop_box_pt() == info.crop_box;
             ordered[order] = Some((pos, (!orig_matches).then_some(edit), edit.visible_box_pt()));
         }
@@ -394,6 +586,8 @@ pub struct PageBox {
     #[serde(default)]
     pub swap_orientation: bool,
     #[serde(default)]
+    pub preset: Option<String>,
+    #[serde(default)]
     pub reset: bool,
     #[serde(default)]
     pub r#box: Option<String>,
@@ -404,9 +598,10 @@ pub struct PageBox {
 }
 
 impl PageBox {
-    fn resolve_action(&self) -> Result<PageBoxAction, AgentError> {
+    fn resolve_action(&self) -> Result<ResolvedBoxAction, AgentError> {
         let count = usize::from(self.fit_content)
             + usize::from(self.swap_orientation)
+            + usize::from(self.preset.is_some())
             + usize::from(self.reset)
             + usize::from(self.r#box.is_some())
             + usize::from(self.inset.is_some())
@@ -414,7 +609,7 @@ impl PageBox {
         if count != 1 {
             return Err(AgentError::new(
                 Code::USAGE,
-                "Choose exactly one action: `--fit-content`, `--swap-orientation`, `--reset`, `--box`, `--inset`, or `--shift`.",
+                "Choose exactly one action: `--fit-content`, `--preset`, `--swap-orientation`, `--reset`, `--box`, `--inset`, or `--shift`.",
                 exit::USAGE,
             ));
         }
@@ -433,19 +628,23 @@ impl PageBox {
                     exit::USAGE,
                 ));
             }
-            Ok(PageBoxAction::FitContent { margin_pt })
+            Ok(ResolvedBoxAction::Direct(PageBoxAction::FitContent { margin_pt }))
+        } else if let Some(ref raw) = self.preset {
+            let orientation = StandardOrientation::from_name(raw)
+                .ok_or_else(|| AgentError::new(Code::USAGE, "`--preset` must be `portrait` or `landscape`.", exit::USAGE))?;
+            Ok(ResolvedBoxAction::Preset(orientation))
         } else if self.swap_orientation {
-            Ok(PageBoxAction::SwapOrientation)
+            Ok(ResolvedBoxAction::Direct(PageBoxAction::SwapOrientation))
         } else if self.reset {
-            Ok(PageBoxAction::ResetCrop)
+            Ok(ResolvedBoxAction::Direct(PageBoxAction::ResetCrop))
         } else if let Some(ref raw) = self.r#box {
-            Ok(PageBoxAction::SetBox(parse_csv_f32::<4>(raw, "--box")?))
+            Ok(ResolvedBoxAction::Direct(PageBoxAction::SetBox(parse_csv_f32::<4>(raw, "--box")?)))
         } else if let Some(ref raw) = self.inset {
             let [top, right, bottom, left] = parse_csv_f32::<4>(raw, "--inset")?;
-            Ok(PageBoxAction::Inset { top, right, bottom, left })
+            Ok(ResolvedBoxAction::Direct(PageBoxAction::Inset { top, right, bottom, left }))
         } else {
             let [dx, dy] = parse_csv_f32::<2>(self.shift.as_deref().unwrap_or(""), "--shift")?;
-            Ok(PageBoxAction::Shift { dx, dy })
+            Ok(ResolvedBoxAction::Direct(PageBoxAction::Shift { dx, dy }))
         }
     }
 }
@@ -471,17 +670,24 @@ impl Cmd for PageBox {
         Runs::Session
     }
     fn log_details(&self) -> Value {
+        // Log only canonical preset values or a fixed marker so untrusted socket strings never enter activity logs (Astra M3).
+        let preset_log = self
+            .preset
+            .as_deref()
+            .map(|raw| StandardOrientation::from_name(raw).map_or("<invalid>", StandardOrientation::name));
         json!({
             "tab": super::log_tab(&self.tab),
             "pages": crate::clean_range(&self.pages),
             "fit_content": self.fit_content,
+            "preset": preset_log,
             "swap_orientation": self.swap_orientation,
             "reset": self.reset,
         })
     }
     fn run<A: SessionAccess>(&self, cx: &mut Cx<'_, A>) -> Result<Value, AgentError> {
         let action = self.resolve_action()?;
-        let (pinned, positions, sources) = cx.access.with(|s| {
+        let wants_modal = matches!(action, ResolvedBoxAction::Preset(_));
+        let (pinned, positions, sources, modal_pages) = cx.access.with(|s| {
             let id = select(s, &self.tab)?;
             if !cx.actor.sees_protected() && s.tabs().withheld_from_agents(id) {
                 return Err(crate::protected_refusal());
@@ -551,50 +757,16 @@ impl Cmd for PageBox {
                             .collect()
                     })
                     .unwrap_or_default();
-                let (src, staged) = match s.lists().get(id) {
-                    None => (
-                        BoxSource::File {
-                            path: own_path.clone(),
-                            stamp: own_stamp,
-                            file_page: pos,
-                        },
-                        None,
-                    ),
-                    Some(edits) => {
-                        let slot = edits.slots()[pos as usize];
-                        let staged = recto_session::edit::page_box::for_position(edits, pos);
-                        if slot.source == 0 {
-                            (
-                                BoxSource::File {
-                                    path: own_path.clone(),
-                                    stamp: own_stamp,
-                                    file_page: slot.page,
-                                },
-                                staged,
-                            )
-                        } else {
-                            let added = &edits.added_sources()[usize::from(slot.source) - 1];
-                            let src = if let Some(b) = added.blank {
-                                BoxSource::Blank(b.to_pt())
-                            } else {
-                                BoxSource::File {
-                                    path: added.path.to_path_buf(),
-                                    stamp: added.stamp,
-                                    file_page: slot.page,
-                                }
-                            };
-                            (src, staged)
-                        }
-                    }
-                };
-                targets.push((pos, src, staged, extra_rects));
+                let (src, staged, turns) = slot_source_and_staged(s, id, pos, &own_path, own_stamp);
+                targets.push((pos, src, staged, extra_rects, turns));
             }
-            Ok::<_, AgentError>((pinned, positions, targets))
+            let modal_snap = wants_modal.then(|| collect_modal_snapshot(s, id, count, &own_path, own_stamp));
+            Ok::<_, AgentError>((pinned, positions, targets, modal_snap))
         })?;
 
         // Inspect pages outside the session lock, bounding retained IndexedReaders to at most 4 (S6 + S10).
         let persons_keys = cx.access.persons_keys(cx.actor);
-        let (computed, first_box) = compute_box_edits_off_lock(sources, action, persons_keys.as_ref())?;
+        let (computed, first_box) = compute_box_edits_off_lock(sources, action, modal_pages, persons_keys.as_ref())?;
 
         let (changed, state) = cx.access.with(|s| {
             if !pinned.matches(s) {
@@ -666,6 +838,13 @@ pub(crate) const ROWS_PAGE_BOX: &[Spec] = &[Spec {
             kind: Kind::Text,
             required: false,
             help: "Optional uniform margin in PDF points around content bounds when using `--fit-content`.",
+        },
+        Arg {
+            key: "preset",
+            flag: Some("--preset"),
+            kind: Kind::Choice(StandardOrientation::WORDS),
+            required: false,
+            help: "Crop or expand directly to `portrait` or `landscape` of the document's standard (modal) page size.",
         },
         Arg {
             key: "swap_orientation",

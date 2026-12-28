@@ -133,6 +133,11 @@ final class CenteringClipView: NSClipView {
     private var pageLayers: [UInt32: CALayer] = [:]
     private var tiles: [UInt64: (layer: CALayer, page: UInt32)] = [:]
     private var tilesOnPage: [UInt32: [UInt64]] = [:]
+    /// Live GPU tile shift deltas per page so tiles arriving mid-shift inherit the active translation (Astra S4).
+    private var activeTileShifts: [UInt32: CGPoint] = [:]
+    /// Detached stale tile layers retained briefly at `-0.5` zPosition during an active <= 1.5 s crop hold
+    /// so replacement renders never flash blank between detach and attach (Astra Round 3 S1).
+    private var heldStaleTileLayers: [UInt32: [CALayer]] = [:]
     private var spareLayers: [CALayer] = []
     private var live = false
     private var scrolledTo: UInt64 = 0
@@ -182,6 +187,12 @@ final class CenteringClipView: NSClipView {
         delegateAutoscrollEvery = limits.autoscrollEverySeconds
         super.init()
         textOverlay.inputView.onSync = { [weak self] in self?.syncTextEditorOverlay() }
+        textOverlay.onLiveTileShift = { [weak self] page, delta in
+            self?.applyLiveTileShift(page: page, delta: delta)
+        }
+        textOverlay.onReleaseCropHold = { [weak self] page in
+            self?.releaseHeldStaleTiles(page: page)
+        }
         let clip = CenteringClipView()
         scrollView.contentView = clip
         scrollView.documentView = documentView
@@ -469,7 +480,7 @@ final class CenteringClipView: NSClipView {
 
     func pointerUp() {
         measured {
-            if textOverlay.endM5Drag() {
+            if textOverlay.endM5Drag(pageLayers: pageLayers, docLayer: documentView.layer) {
                 syncTextEditorOverlay(forceRedraw: true)
                 return
             }
@@ -489,8 +500,13 @@ final class CenteringClipView: NSClipView {
             let onPage = scrollView.hitTest(inFrame) === documentView || isQuiet
             let point = documentView.convert(place, from: nil)
             if textOverlay.acceptsPointer && pane == core.readingPane() && onPage {
-                if textOverlay.isPlaceBoxMode || textOverlay.isCropActive {
+                if textOverlay.isPlaceBoxMode {
                     setCursor("crosshair")
+                    setLinkHint(nil)
+                    return
+                }
+                if textOverlay.isCropActive {
+                    setCursor(textOverlay.cropCursor(atDocument: point, pageLayers: pageLayers, documentView: documentView))
                     setLinkHint(nil)
                     return
                 }
@@ -548,8 +564,45 @@ final class CenteringClipView: NSClipView {
         case "link": NSCursor.pointingHand.set()
         case "ibeam": NSCursor.iBeam.set()
         case "crosshair": NSCursor.crosshair.set()
+        case "openhand": NSCursor.openHand.set()
         default: NSCursor.arrow.set()
         }
+    }
+
+    private func releaseHeldStaleTiles(page: UInt32) {
+        guard let stale = heldStaleTileLayers.removeValue(forKey: page) else { return }
+        for layer in stale {
+            layer.zPosition = 0
+            recycle(layer)
+        }
+    }
+
+    private func releaseAllHeldStaleTiles() {
+        for page in Array(heldStaleTileLayers.keys) {
+            releaseHeldStaleTiles(page: page)
+        }
+    }
+
+    /// Translates all rendered tile sublayers on `page` on the GPU so Crop interior shift drags move the actual page image at 120 fps.
+    private func applyLiveTileShift(page: UInt32, delta: CGPoint?) {
+        if let delta {
+            activeTileShifts[page] = delta
+        } else {
+            activeTileShifts.removeValue(forKey: page)
+        }
+        let ids = tilesOnPage[page] ?? []
+        let stale = heldStaleTileLayers[page] ?? []
+        guard !ids.isEmpty || !stale.isEmpty else { return }
+        let transform = delta.map { CATransform3DMakeTranslation($0.x, $0.y, 0) } ?? CATransform3DIdentity
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        for id in ids {
+            tiles[id]?.layer.transform = transform
+        }
+        for layer in stale {
+            layer.transform = transform
+        }
+        CATransaction.commit()
     }
 
     private func setLinkHint(_ hint: String?) {
@@ -775,7 +828,7 @@ final class CenteringClipView: NSClipView {
             zoomChanged?()
         }
         noteMarginIfChanged()
-        if textOverlay.isActive || textOverlay.hasCommittedOverlays {
+        if textOverlay.isActive || textOverlay.hasCommittedOverlays || textOverlay.hasActiveCropHold {
             syncTextEditorOverlay(forceRedraw: false)
         }
     }
@@ -785,7 +838,7 @@ final class CenteringClipView: NSClipView {
         guard !closed else { return }
         apply(core.drainOps(pane: pane))
         noteMarginIfChanged()
-        if textOverlay.isActive || textOverlay.hasCommittedOverlays {
+        if textOverlay.isActive || textOverlay.hasCommittedOverlays || textOverlay.hasActiveCropHold {
             syncTextEditorOverlay(forceRedraw: false)
         }
     }
@@ -821,6 +874,8 @@ final class CenteringClipView: NSClipView {
             pageLayers.removeAll()
             tiles.removeAll()
             tilesOnPage.removeAll()
+            activeTileShifts.removeAll()
+            releaseAllHeldStaleTiles()
         case let .document(width, height, topRoom, bottomRoom):
             (scrollView.contentView as? CenteringClipView)?.room = (topRoom, bottomRoom)
             // Both thumbs follow the document's frame by its notification, so a new size refreshes each once (a zoom sends one a step); the same size posts
@@ -879,6 +934,8 @@ final class CenteringClipView: NSClipView {
             for id in tilesOnPage.removeValue(forKey: page) ?? [] {
                 if let tile = tiles.removeValue(forKey: id) { recycle(tile.layer) }
             }
+            activeTileShifts.removeValue(forKey: page)
+            releaseHeldStaleTiles(page: page)
         case let .attach(id, page, x, y, width, height, surface, rgb, cropWidth, cropHeight, below):
             guard let parent = pageLayers[page] else {
                 if surface != 0 { Unmanaged<IOSurfaceRef>.fromOpaque(UnsafeRawPointer(bitPattern: UInt(surface))!).release() }
@@ -886,6 +943,12 @@ final class CenteringClipView: NSClipView {
             }
             let layer = spareLayers.popLast() ?? makeTileLayer()
             layer.frame = CGRect(x: x, y: y, width: width, height: height)
+            // Incoming replacement tiles already have the new crop/shift baked in; keep them unshifted on top
+            // while held stale tiles remain shifted underneath until release (Astra Round 3 S1).
+            let incomingReplacement = textOverlay.isReplacementReadyForHold(page: page, pageLayers: pageLayers)
+            layer.transform = incomingReplacement
+                ? CATransform3DIdentity
+                : (activeTileShifts[page].map { CATransform3DMakeTranslation($0.x, $0.y, 0) } ?? CATransform3DIdentity)
             if surface != 0 {
                 // One reference, which Rust gave up to us, and now the layer holds what it needs.
                 layer.contents = Unmanaged<IOSurfaceRef>.fromOpaque(UnsafeRawPointer(bitPattern: UInt(surface))!).takeRetainedValue()
@@ -907,7 +970,15 @@ final class CenteringClipView: NSClipView {
         case let .detach(id):
             guard let tile = tiles.removeValue(forKey: id) else { return }
             tilesOnPage[tile.page]?.removeAll { $0 == id }
-            recycle(tile.layer)
+            if textOverlay.isHoldingCrop(page: tile.page) {
+                // Keep detached pixels visible beneath incoming replacement tiles so the page never flashes blank (Astra Round 3 S1).
+                tile.layer.zPosition = -0.5
+                heldStaleTileLayers[tile.page, default: []].append(tile.layer)
+                textOverlay.notePageTileDetached(page: tile.page)
+            } else {
+                textOverlay.notePageTileDetached(page: tile.page)
+                recycle(tile.layer)
+            }
         case let .highlight(page, rects):
             applyHighlight(page: page, rects: rects)
         case let .snapshotBox(page, rect):
@@ -944,6 +1015,7 @@ final class CenteringClipView: NSClipView {
     /// A layer costs 2 to 6 KiB, so a few are kept and the rest let go.
     private func recycle(_ layer: CALayer) {
         layer.removeFromSuperlayer()
+        layer.transform = CATransform3DIdentity
         layer.contents = nil
         layer.backgroundColor = nil
         if spareLayers.count < 64 { spareLayers.append(layer) }

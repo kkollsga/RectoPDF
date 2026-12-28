@@ -26,12 +26,19 @@ use std::sync::{Arc, Mutex, PoisonError};
 pub const DEFAULT_FIT_MARGIN_PT: f32 = 12.0;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct CropKey {
-    tab: TabId,
-    position: u32,
+struct BaseCropKey {
     source_path: Option<PathBuf>,
     source_stamp: Option<(u64, u64, u64, i64)>,
     source_page: u32,
+    extra_rects_tenths: Vec<[i32; 4]>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct CropKey {
+    tab: TabId,
+    position: u32,
+    protected_tab: bool,
+    base: BaseCropKey,
     blank_tenths: Option<[i32; 2]>,
     box_edit: Option<PageBoxEdit>,
 }
@@ -49,20 +56,40 @@ pub struct CropTarget {
     pub protected_tab: bool,
     pub box_edit: Option<PageBoxEdit>,
     pub extra_turns: u8,
+    pub extra_rects: Vec<[f32; 4]>,
 }
 
 impl CropTarget {
+    fn base_key(&self) -> BaseCropKey {
+        BaseCropKey {
+            source_path: self.source_path.clone(),
+            source_stamp: self.source_stamp.map(|s| (s.device, s.inode, s.size, s.mtime_ns)),
+            source_page: self.source_page,
+            extra_rects_tenths: self.extra_rects.iter().map(|r| r.map(|v| (v * 10.0).round() as i32)).collect(),
+        }
+    }
+
     fn key(&self) -> CropKey {
         CropKey {
             tab: self.tab,
             position: self.position,
-            source_path: self.source_path.clone(),
-            source_stamp: self.source_stamp.map(|s| (s.device, s.inode, s.size, s.mtime_ns)),
-            source_page: self.source_page,
+            protected_tab: self.protected_tab,
+            base: self.base_key(),
             blank_tenths: self.blank_size.map(|[w, h]| [(w * 10.0).round() as i32, (h * 10.0).round() as i32]),
             box_edit: self.box_edit,
         }
     }
+}
+
+/// Preview-build & visible-tile coverage status flattened into [`CropOverlay`] JSON (Astra Round 5 S1).
+#[derive(Clone, Copy, Debug, Serialize)]
+pub struct CropPreviewStatus {
+    /// True once the active page's current override matches its exact staged edits (or no preview override is needed).
+    pub preview_ready: bool,
+    /// Monotonic token identifying the exact `PageOverride` currently installed for this page (`0` = original document).
+    pub override_gen: u64,
+    /// True once `recto-reader` confirms complete visible tile coverage delivered to the host.
+    pub tiles_covered: bool,
 }
 
 /// Rust-decided crop overlay geometry in shown page-layer coordinates (`[x, y, width, height]`),
@@ -72,7 +99,10 @@ pub struct CropOverlay {
     pub active: bool,
     pub tab_id: u32,
     pub page: u32,
+    pub protected_tab: bool,
     pub loading: bool,
+    #[serde(flatten)]
+    pub preview: CropPreviewStatus,
     pub apply_all: bool,
     pub has_box_edit: bool,
     pub has_clipped_content: bool,
@@ -104,12 +134,27 @@ struct State {
     apply_all: bool,
     loaded_key: Option<CropKey>,
     loaded: Option<LoadedCrop>,
+    /// Single-page base inspection cache (cleared immediately when Crop is inactive — Rule 1).
+    /// Eliminates disk I/O and content-stream re-parsing on repeated crop drags/presets on the same page.
+    base_cache: Option<(BaseCropKey, PageBoxInfo)>,
     loading_gen: Option<u64>,
     pending: Option<(u64, CropTarget)>,
     worker_running: bool,
+    /// Per-pane `(tab, page, preview_ready, override_gen)` populated by `collect_page_overrides` (at most 2 entries; Astra S1).
+    pane_previews: Vec<(TabId, u32, bool, u64)>,
     next_gen: u64,
     version: u64,
     published_version: u64,
+}
+
+impl State {
+    fn active_preview_status(&self) -> (bool, u64) {
+        let Some(tab) = self.tab else { return (true, 0) };
+        self.pane_previews
+            .iter()
+            .find(|(t, p, _, _)| *t == tab && *p == self.page)
+            .map_or((true, 0), |&(_, _, ready, ov_gen)| (ready, ov_gen))
+    }
 }
 
 /// Thread-safe Crop / Uncrop UI controller owned by `TextEditor` (0 extra bytes in `Tools`/`Inner`).
@@ -117,12 +162,20 @@ struct State {
 pub struct PageBoxUi {
     state: Mutex<State>,
     latest_gen: Arc<AtomicU64>,
+    #[cfg(test)]
+    inspect_runs: Arc<AtomicU64>,
 }
 
 impl PageBoxUi {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub fn inspect_count(&self) -> u64 {
+        self.inspect_runs.load(Ordering::Acquire)
     }
 
     /// Monotonic version counter bumped whenever crop inspection or toggle state changes.
@@ -159,6 +212,22 @@ impl PageBoxUi {
         st.active && st.loaded.as_ref().is_some_and(|l| l.info.has_clipped_content)
     }
 
+    /// Records per-pane `(tab, page, preview_ready, override_gen)` from `collect_page_overrides` so Swift releases
+    /// post-drag crop holds strictly on the matching replacement generation regardless of reconcile order (Astra S1).
+    pub fn set_pane_preview_statuses(&self, statuses: Vec<(TabId, u32, bool, u64)>) -> bool {
+        let mut st = self.lock();
+        if st.pane_previews != statuses {
+            let old = st.active_preview_status();
+            st.pane_previews = statuses;
+            let new = st.active_preview_status();
+            if st.active && old != new {
+                st.version = st.version.wrapping_add(1);
+                return true;
+            }
+        }
+        false
+    }
+
     /// Builds the Rust-decided [`CropOverlay`] for `TextEditorOverlay` JSON (`None` when Crop tool is off).
     #[must_use]
     pub fn overlay(&self) -> Option<CropOverlay> {
@@ -167,12 +236,19 @@ impl PageBoxUi {
             return None;
         }
         let tab_id = st.tab.map_or(0, |t| t.0);
+        let (preview_ready, override_gen) = st.active_preview_status();
         let Some(ref loaded) = st.loaded else {
             return Some(CropOverlay {
                 active: true,
                 tab_id,
                 page: st.page,
+                protected_tab: st.protected_tab,
                 loading: st.loading_gen.is_some(),
+                preview: CropPreviewStatus {
+                    preview_ready,
+                    override_gen,
+                    tiles_covered: true,
+                },
                 apply_all: st.apply_all,
                 has_box_edit: false,
                 has_clipped_content: false,
@@ -210,7 +286,13 @@ impl PageBoxUi {
             active: true,
             tab_id,
             page: st.page,
+            protected_tab: st.protected_tab,
             loading: st.loading_gen.is_some(),
+            preview: CropPreviewStatus {
+                preview_ready,
+                override_gen,
+                tiles_covered: true,
+            },
             apply_all: st.apply_all,
             has_box_edit: loaded.has_box_edit,
             has_clipped_content: loaded.info.has_clipped_content,
@@ -222,7 +304,7 @@ impl PageBoxUi {
         })
     }
 
-    /// Builds a [`PageBox`] command for a sidebar button (`"crop.fit_content"`, `"crop.swap_orientation"`, `"crop.reset"`).
+    /// Builds a [`PageBox`] command for a sidebar button (`"crop.fit_content"`, `"crop.portrait"`, `"crop.landscape"`, `"crop.swap_orientation"`, `"crop.reset"`).
     #[must_use]
     pub fn panel_command(&self, id: &str, selected_pages: Option<String>) -> Option<Command> {
         let st = self.lock();
@@ -238,6 +320,7 @@ impl PageBoxUi {
             fit_content: false,
             margin: None,
             swap_orientation: false,
+            preset: None,
             reset: false,
             r#box: None,
             inset: None,
@@ -248,6 +331,8 @@ impl PageBoxUi {
                 cmd.fit_content = true;
                 cmd.margin = Some(DEFAULT_FIT_MARGIN_PT.to_string());
             }
+            "crop.portrait" => cmd.preset = Some("portrait".to_string()),
+            "crop.landscape" => cmd.preset = Some("landscape".to_string()),
             "crop.swap_orientation" => cmd.swap_orientation = true,
             "crop.reset" => cmd.reset = true,
             _ => return None,
@@ -295,6 +380,7 @@ impl PageBoxUi {
                 fit_content: false,
                 margin: None,
                 swap_orientation: false,
+                preset: None,
                 reset: false,
                 r#box: Some(format!("{x0:.2},{y0:.2},{x1:.2},{y1:.2}")),
                 inset: None,
@@ -342,6 +428,7 @@ impl PageBoxUi {
                 fit_content: false,
                 margin: None,
                 swap_orientation: false,
+                preset: None,
                 reset: false,
                 r#box: None,
                 inset: None,
@@ -379,6 +466,19 @@ impl PageBoxUi {
                 let protected_tab = s.tabs().withheld_from_agents(id) || s.tabs().needs_password(id);
                 let edits_opt = s.lists().get(id);
                 let box_edit = edits_opt.and_then(|e| recto_session::edit::page_box::for_position(e, pos));
+                let extra_rects: Vec<[f32; 4]> = edits_opt
+                    .map(|edits| {
+                        recto_session::edit::text::staged_replacements_for_position(edits, pos)
+                            .into_iter()
+                            .filter_map(|r| {
+                                r.added_rect.map(|rt| {
+                                    let pr = recto_core::text_edit::tenths_to_rect(rt);
+                                    [pr.x0, pr.y0, pr.x1, pr.y1]
+                                })
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
                 let (source_path, source_stamp, source_page, blank_size, use_own_pw, extra_turns) = match edits_opt {
                     None => (Some(own_path), own_stamp, pos, None, true, 0),
                     Some(edits) => {
@@ -407,6 +507,7 @@ impl PageBoxUi {
                     protected_tab,
                     box_edit,
                     extra_turns,
+                    extra_rects,
                 })
             });
             (true, target)
@@ -418,6 +519,8 @@ impl PageBoxUi {
             let keys = Arc::clone(keys);
             let queue = Arc::clone(core_queue);
             let cancel_gen = Arc::clone(&self.latest_gen);
+            #[cfg(test)]
+            let inspect_runs = Arc::clone(&self.inspect_runs);
             let spawned = std::thread::Builder::new()
                 .name("recto-box-inspect".into())
                 .stack_size(2 * 1024 * 1024)
@@ -426,15 +529,17 @@ impl PageBoxUi {
                         if cancel_gen.load(Ordering::Acquire) != generation {
                             continue;
                         }
+                        #[cfg(test)]
+                        inspect_runs.fetch_add(1, Ordering::Release);
+                        let base_key = target.base_key();
                         let loaded = inspect_target_off_thread(&target, &keys);
-                        if ui.finish_inspect(generation, loaded) {
+                        if ui.finish_inspect(generation, base_key, loaded) {
                             queue.push(crate::queue::CoreCall::Reconcile);
                         }
                     }
                 });
             if spawned.is_err() {
                 self.fail_spawn();
-                core_queue.push(crate::queue::CoreCall::Reconcile);
             }
         }
         notify
@@ -445,9 +550,10 @@ impl PageBoxUi {
         let mut changed = st.active != active;
         st.active = active;
         if !active {
-            if st.loaded.is_some() || st.loaded_key.is_some() || st.loading_gen.is_some() || st.pending.is_some() {
+            if st.loaded.is_some() || st.loaded_key.is_some() || st.base_cache.is_some() || st.loading_gen.is_some() || st.pending.is_some() {
                 st.loaded = None;
                 st.loaded_key = None;
+                st.base_cache = None;
                 st.loading_gen = None;
                 st.pending = None;
                 st.tab = None;
@@ -458,8 +564,14 @@ impl PageBoxUi {
             return (false, finalize(&mut st, changed));
         }
         let Some(target) = target else {
-            if st.loaded.take().is_some() || st.loaded_key.take().is_some() || st.loading_gen.take().is_some() {
-                st.pending = None;
+            // Clear every field unconditionally (never short-circuit `take()` chains — Astra S8).
+            let had_loaded = st.loaded.take().is_some();
+            let had_key = st.loaded_key.take().is_some();
+            let had_base = st.base_cache.take().is_some();
+            let had_loading = st.loading_gen.take().is_some();
+            let had_pending = st.pending.take().is_some();
+            if had_loaded || had_key || had_base || had_loading || had_pending {
+                self.latest_gen.fetch_add(1, Ordering::Release);
                 changed = true;
             }
             return (false, finalize(&mut st, changed));
@@ -474,39 +586,37 @@ impl PageBoxUi {
         if st.loaded_key.as_ref() == Some(&key) {
             return (false, finalize(&mut st, changed));
         }
-        st.loaded_key = Some(key);
+        st.loaded_key = Some(key.clone());
+        // Fast path: when only `box_edit` changed on the same source page, apply the edit in-memory in <1 µs
+        // without re-opening the PDF or re-walking its content streams (Rule 1).
+        if target.blank_size.is_none()
+            && let Some((cached_key, cached_base)) = st.base_cache.as_ref()
+            && *cached_key == key.base
+        {
+            st.loaded = Some(loaded_crop_from_base(*cached_base, target.box_edit, target.protected_tab));
+            st.loading_gen = None;
+            st.pending = None;
+            self.latest_gen.fetch_add(1, Ordering::Release);
+            return (false, finalize(&mut st, true));
+        }
         st.loaded = None;
         if let Some([w, h]) = target.blank_size {
-            let vis = target.box_edit.map_or([0.0, 0.0, w, h], |b| b.visible_box_pt());
-            let media = target.box_edit.map_or([0.0, 0.0, w, h], |b| b.media_box_pt());
-            let crop = target.box_edit.and_then(|b| b.crop_box_pt());
-            let info = PageBoxInfo {
-                media_box: media,
-                crop_box: crop,
-                visible_box: vis,
+            let mut base_info = PageBoxInfo {
+                media_box: [0.0, 0.0, w, h],
+                crop_box: None,
+                visible_box: [0.0, 0.0, w, h],
                 content_bounds: None,
                 has_clipped_content: false,
-                has_crop: crop.is_some(),
+                has_crop: false,
                 rotate_deg: 0,
                 user_unit: 1.0,
                 complete: true,
             };
-            let orig_vis = [0.0, 0.0, w, h];
-            let frame_vis = if target.protected_tab { orig_vis } else { vis };
-            st.loaded = Some(LoadedCrop {
-                info,
-                // PageArea.swift already rotates the page CALayer by staged `extra_turns`, so page-layer local
-                // coordinates use native rotation ONLY (0 for blanks). On protected tabs, disk preview overrides
-                // are skipped, so frame stays on `orig_vis` matching the displayed canvas (Astra M5 R4).
-                frame: Frame {
-                    left: frame_vis[0],
-                    bottom: frame_vis[1],
-                    right: frame_vis[2],
-                    top: frame_vis[3],
-                    turns: 0,
-                },
-                has_box_edit: target.box_edit.is_some(),
-            });
+            // Include staged added text boxes on blank pages so clipped content is detected identically (Astra S8).
+            if !target.extra_rects.is_empty() {
+                recto_core::page_box::expand_bounds_with_boxes(&mut base_info, &target.extra_rects);
+            }
+            st.loaded = Some(loaded_crop_from_base(base_info, target.box_edit, target.protected_tab));
             st.loading_gen = None;
             st.pending = None;
             return (false, finalize(&mut st, true));
@@ -540,18 +650,30 @@ impl PageBoxUi {
         let mut st = self.lock();
         st.worker_running = false;
         st.pending = None;
+        st.loaded_key = None;
         if st.loading_gen.take().is_some() {
             st.version = st.version.wrapping_add(1);
         }
     }
 
-    fn finish_inspect(&self, generation: u64, loaded: Option<LoadedCrop>) -> bool {
+    fn finish_inspect(&self, generation: u64, base_key: BaseCropKey, result: Option<(PageBoxInfo, LoadedCrop)>) -> bool {
         let mut st = self.lock();
         if st.loading_gen != Some(generation) {
             return false;
         }
         st.loading_gen = None;
-        st.loaded = loaded;
+        match result {
+            Some((base_info, loaded)) => {
+                st.base_cache = Some((base_key, base_info));
+                st.loaded = Some(loaded);
+            }
+            None => {
+                // Keep `loaded_key` set on failure so unchanged unreadable/complex pages do not trigger an
+                // automatic infinite retry loop on every reconcile; any target change or tool re-entry retries (Astra S8).
+                st.base_cache = None;
+                st.loaded = None;
+            }
+        }
         st.version = st.version.wrapping_add(1);
         true
     }
@@ -589,19 +711,10 @@ fn pdf_rect_to_shown_unclamped(frame: Frame, rect: PdfRect) -> Option<[f32; 4]> 
     Some([min_x, min_y, (max_x - min_x).max(0.0), (max_y - min_y).max(0.0)])
 }
 
-fn inspect_target_off_thread(target: &CropTarget, keys: &recto_reader::engine::Keyring) -> Option<LoadedCrop> {
-    let path = target.source_path.as_deref()?;
-    let expected = target.source_stamp?;
-    let file = recto_platform::document_file::open(path).ok()?;
-    let opened = recto_platform::open_file_stamp(&file).ok()?;
-    if opened != expected {
-        return None;
-    }
-    let password = if target.use_own_pw { keys.get((opened.device, opened.inode)) } else { None };
-    let reader = recto_core::save::open_file_for_save_with_password(file, password.as_deref().map(recto_core::Password::bytes)).ok()?;
-    let mut info = inspect_page_box(&reader, target.source_page as usize).ok()?;
-    let orig_vis = info.visible_box;
-    if let Some(edit) = target.box_edit {
+fn loaded_crop_from_base(base_info: PageBoxInfo, box_edit: Option<PageBoxEdit>, protected_tab: bool) -> LoadedCrop {
+    let orig_vis = base_info.visible_box;
+    let mut info = base_info;
+    if let Some(edit) = box_edit {
         info.media_box = edit.media_box_pt();
         info.crop_box = edit.crop_box_pt();
         info.visible_box = edit.visible_box_pt();
@@ -613,7 +726,7 @@ fn inspect_target_off_thread(target: &CropTarget, keys: &recto_reader::engine::K
     }
     // Protected tabs intentionally skip disk-based preview overrides (Rule 5), so the displayed canvas remains
     // on `orig_vis` until Save — keep `frame` aligned with the displayed canvas so gestures never skew (R4).
-    let frame_vis = if target.protected_tab { orig_vis } else { info.visible_box };
+    let frame_vis = if protected_tab { orig_vis } else { info.visible_box };
     let native_turns = ((info.rotate_deg % 360) / 90) as u8;
     // PageArea.swift already rotates the page CALayer by staged `extra_turns`, so page-layer local
     // coordinates use native rotation alone (matching `LivePageContext::frame()` — Astra M5 R3).
@@ -624,9 +737,27 @@ fn inspect_target_off_thread(target: &CropTarget, keys: &recto_reader::engine::K
         top: frame_vis[3],
         turns: native_turns & 3,
     };
-    Some(LoadedCrop {
+    LoadedCrop {
         info,
         frame,
-        has_box_edit: target.box_edit.is_some(),
-    })
+        has_box_edit: box_edit.is_some(),
+    }
+}
+
+fn inspect_target_off_thread(target: &CropTarget, keys: &recto_reader::engine::Keyring) -> Option<(PageBoxInfo, LoadedCrop)> {
+    let path = target.source_path.as_deref()?;
+    let expected = target.source_stamp?;
+    let file = recto_platform::document_file::open(path).ok()?;
+    let opened = recto_platform::open_file_stamp(&file).ok()?;
+    if opened != expected {
+        return None;
+    }
+    let password = if target.use_own_pw { keys.get((opened.device, opened.inode)) } else { None };
+    let reader = recto_core::save::open_file_for_save_with_password(file, password.as_deref().map(recto_core::Password::bytes)).ok()?;
+    let mut base_info = inspect_page_box(&reader, target.source_page as usize).ok()?;
+    if !target.extra_rects.is_empty() {
+        recto_core::page_box::expand_bounds_with_boxes(&mut base_info, &target.extra_rects);
+    }
+    let loaded = loaded_crop_from_base(base_info, target.box_edit, target.protected_tab);
+    Some((base_info, loaded))
 }

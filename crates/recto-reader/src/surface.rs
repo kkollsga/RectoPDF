@@ -967,6 +967,7 @@ fn (pub(crate)) pub(crate) fn drop_look_if_kept(reader: &mut Reader, tab: u32, g
 fn (pub(crate)) pub(crate) fn finding(reader: &Reader) -> bool
 fn (pub(crate)) pub(crate) fn found(reader: &mut Reader, tab: u32, serial: u32, number: u32, rect: Rect) -> bool
 fn (pub(crate)) pub(crate) fn has_urgent_work(reader: &Reader) -> bool
+fn (pub(crate)) pub(crate) fn is_page_covered(reader: &Reader, tab: u32, page: u32) -> bool
 fn (pub(crate)) pub(crate) fn is_window_open(reader: &Reader) -> bool
 fn (pub(crate)) pub(crate) fn let_go(reader: &mut Reader) -> bool
 fn (pub(crate)) pub(crate) fn looking(reader: &Reader) -> Option<(u32, PagePoint, u32)>
@@ -988,6 +989,7 @@ fn (pub(crate)) pub(crate) fn tell(host: &mut HostQueue, docs: &Docs, marks: &Ta
 fn (pub(crate)) pub(crate) fn tile_look(doc: &mut impl LookSource, looks: &mut Looks, page: u32, generation: u64, whole: Option<(&PixelSurface, TileRect)>, tile: Option<(&PixelSurface, TileRect, f32)>, now: Instant) -> Result<Arc<PageLook>, Outcome>
 fn (pub(in crate::engine)) pub(in crate::engine) fn at_rest(shared: &Shared, renderers: &mut HashMap<PathBuf, OpenDoc>) -> bool
 fn (pub(in crate::engine)) pub(in crate::engine) fn next_heal<'a>(pages: &[(PathBuf, u32)], looks_of: impl Fn(&Path) -> Option<&'a Looks>, now: Instant) -> Option<Duration>
+fn (pub) pub fn is_page_covered(engine: &Engine, tab: u32, page: u32) -> bool
 fn (pub) pub fn look(paper: PaperKind) -> (u32, bool)
 fn (pub) pub fn place_stamp() -> u64
 fn (pub) pub fn set_page_overrides(engine: &Engine, tab: u32, overrides: std::collections::BTreeMap<u32, crate::tiles::PageOverride>)

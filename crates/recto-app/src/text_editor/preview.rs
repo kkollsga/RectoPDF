@@ -65,6 +65,7 @@ struct CachedPreview {
     bytes: u64,
     touched: u64,
     priority: u8,
+    size_changed: bool,
 }
 
 #[derive(Default)]
@@ -107,11 +108,40 @@ impl PreviewCache {
         Some((entry.path.clone(), entry.stamp))
     }
 
+    /// Returns the most recent already-built preview for the same `(tab, position, source_path, source_stamp_key, source_page)`
+    /// while a newer `edits_hash` (`target`) is still building, preventing snap-back to the uncropped original PDF (Astra S1).
+    /// Returns `None` once `target` has failed or been budget-skipped so stale previews are never frozen indefinitely.
+    pub fn latest_fallback_for(&self, target: &PreviewKey) -> Option<(PreviewKey, PathBuf, FileStamp, bool)> {
+        let st = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if st.failed.contains(target) || st.budget_skipped.contains(target) {
+            return None;
+        }
+        st.entries
+            .iter()
+            .filter(|(k, _)| {
+                k.tab == target.tab
+                    && k.position == target.position
+                    && k.source_page == target.source_page
+                    && k.source_stamp_key == target.source_stamp_key
+                    && k.source_path == target.source_path
+                    && k.edits_hash != target.edits_hash
+            })
+            .max_by_key(|(_, v)| v.touched)
+            .map(|(k, v)| (k.clone(), v.path.clone(), v.stamp, v.size_changed))
+    }
+
     /// Whether any preview build is currently queued or running off-thread (wired into `settled.rs` — S8).
     #[must_use]
     pub fn is_busy(&self) -> bool {
         let st = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         st.worker_running || !st.queue.is_empty()
+    }
+
+    /// Whether `key` has terminally failed or been budget-skipped so no build is pending for it (Astra Round 7 S1).
+    #[must_use]
+    pub fn is_terminal(&self, key: &PreviewKey) -> bool {
+        let st = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        st.failed.contains(key) || st.budget_skipped.contains(key)
     }
 
     /// Snapshot of current cache counts for diagnostics and deterministic tests.
@@ -182,6 +212,7 @@ impl PreviewCache {
     /// Enqueues asynchronous materialization for `job` if not already cached, queued, failed, or budget-skipped.
     /// Runs on at most one worker thread at a time; calls `notify()` once a job finishes so `reconcile` updates overrides.
     pub fn ensure(self: &Arc<Self>, job: PreviewJob, notify: impl Fn() + Send + Sync + 'static) {
+        let mut dir_failed = false;
         let spawn = {
             let mut st = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             st.wanted.entry(job.key.clone()).or_insert(job.priority);
@@ -192,38 +223,44 @@ impl PreviewCache {
                 return;
             }
             if st.dir.is_none() {
-                let Some(base) = recto_platform::local::system_temp_dir() else {
-                    st.failed.insert(job.key);
-                    return;
-                };
-                match FreshDir::new_in(&base, "recto-m4-preview-", ".noindex") {
-                    Ok(dir) => st.dir = Some(dir),
-                    Err(_) => {
-                        st.failed.insert(job.key);
-                        return;
+                match recto_platform::local::system_temp_dir().and_then(|base| FreshDir::new_in(&base, "recto-m4-preview-", ".noindex").ok()) {
+                    Some(dir) => st.dir = Some(dir),
+                    None => {
+                        st.failed.insert(job.key.clone());
+                        dir_failed = true;
                     }
                 }
             }
-            st.seq = st.seq.wrapping_add(1);
-            let seq = st.seq;
-            let epoch = st.epoch;
-            let Some(dir) = st.dir.as_ref() else { return };
-            let out_path = dir.path().join(format!("p-{seq}.pdf"));
-            st.queued.insert(job.key.clone());
-            st.queue.push_back((epoch, job, out_path));
-            if st.worker_running {
+            if dir_failed {
                 false
             } else {
-                st.worker_running = true;
-                true
+                st.seq = st.seq.wrapping_add(1);
+                let seq = st.seq;
+                let epoch = st.epoch;
+                let Some(dir) = st.dir.as_ref() else { return };
+                let out_path = dir.path().join(format!("p-{seq}.pdf"));
+                st.queued.insert(job.key.clone());
+                st.queue.push_back((epoch, job, out_path));
+                if st.worker_running {
+                    false
+                } else {
+                    st.worker_running = true;
+                    true
+                }
             }
         };
+        if dir_failed {
+            // Notify on terminal dir-creation failure so `preview_ready` flips true and retires fallbacks (Astra Round 8).
+            notify();
+            return;
+        }
         if !spawn {
             return;
         }
 
         let cache = Arc::clone(self);
         let notify = Arc::new(notify);
+        let notify_on_spawn_err = Arc::clone(&notify);
         let spawned = std::thread::Builder::new()
             .name("recto-text-preview".into())
             .stack_size(2 * 1024 * 1024)
@@ -246,7 +283,7 @@ impl PreviewCache {
                     let result = materialize_single_page(&job, &out_path);
                     let (evicted, should_notify) = {
                         let mut st = cache.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                        Self::record_completion(&mut st, job_epoch, job.key, job.priority, out_path, result)
+                        Self::record_completion(&mut st, job_epoch, job.key, job.priority, job.box_edit.is_some(), out_path, result)
                     };
                     // Keep `worker_running == true` through file cleanup AND `notify()` (which enqueues
                     // `CoreCall::Reconcile`), clearing it on the next loop check so `settled.rs` never sees
@@ -260,15 +297,19 @@ impl PreviewCache {
                 }
             });
         if spawned.is_err() {
-            let mut st = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            st.worker_running = false;
-            while let Some((_, job, _)) = st.queue.pop_front() {
-                st.queued.remove(&job.key);
-                st.failed.insert(job.key);
+            {
+                let mut st = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                st.worker_running = false;
+                while let Some((_, job, _)) = st.queue.pop_front() {
+                    st.queued.remove(&job.key);
+                    st.failed.insert(job.key);
+                }
+                if st.entries.is_empty() {
+                    st.dir = None;
+                }
             }
-            if st.entries.is_empty() {
-                st.dir = None;
-            }
+            // Notify on worker-spawn failure so `preview_ready` flips true and retires fallbacks (Astra Round 8).
+            notify_on_spawn_err();
         }
     }
 
@@ -277,6 +318,7 @@ impl PreviewCache {
         job_epoch: u64,
         key: PreviewKey,
         priority: u8,
+        size_changed: bool,
         out_path: PathBuf,
         result: Result<FileStamp, ()>,
     ) -> (Vec<PathBuf>, bool) {
@@ -294,7 +336,8 @@ impl PreviewCache {
                 if stamp.size > MAX_PREVIEW_OUTPUT_BYTES {
                     st.failed.insert(key);
                     evicted.push(out_path);
-                    return (evicted, false);
+                    // Notify so `collect_page_overrides` retires any retained fallback for this failed target (Astra S1).
+                    return (evicted, true);
                 }
                 st.clock = st.clock.wrapping_add(1);
                 let now = st.clock;
@@ -306,6 +349,7 @@ impl PreviewCache {
                         bytes: stamp.size,
                         touched: now,
                         priority: live_priority,
+                        size_changed,
                     },
                 ) {
                     evicted.push(prev.path);
@@ -328,12 +372,15 @@ impl PreviewCache {
                     }
                 }
                 let published = st.entries.contains_key(&key);
-                (evicted, published)
+                // Also notify when `key` immediately self-evicted into `budget_skipped` so `preview_ready` flips true
+                // and retires any retained fallback instead of stalling until an unrelated reconcile (Astra Round 8).
+                (evicted, published || st.budget_skipped.contains(&key))
             }
             Err(()) => {
                 st.failed.insert(key);
                 evicted.push(out_path);
-                (evicted, false)
+                // Notify so `collect_page_overrides` retires any retained fallback for this failed target (Astra S1).
+                (evicted, true)
             }
         }
     }
@@ -350,8 +397,8 @@ impl PreviewCache {
             size: bytes,
             mtime_ns: 0,
         };
-        let (_, published) = Self::record_completion(&mut st, epoch, key, priority, PathBuf::new(), Ok(stamp));
-        published
+        let _ = Self::record_completion(&mut st, epoch, key.clone(), priority, false, PathBuf::new(), Ok(stamp));
+        st.entries.contains_key(&key)
     }
 
     /// Test-only query for whether `key` is suppressed from re-queueing under the current `wanted` set.
@@ -455,16 +502,7 @@ fn materialize_single_page(job: &PreviewJob, out_path: &std::path::Path) -> Resu
         text_edits: &text_edits,
         box_edits: &box_edits,
     };
-    struct AllowPreview;
-    impl recto_core::save::SaveHooks for AllowPreview {
-        fn may_rewrite(&self) -> bool {
-            true
-        }
-        fn max_output_bytes(&self) -> Option<u64> {
-            Some(MAX_PREVIEW_OUTPUT_BYTES)
-        }
-    }
-    let res = recto_core::save::save(&req, recto_core::save::Target::NewFile(out_path), None, &mut AllowPreview);
+    let res = recto_core::save::write_ephemeral_preview(&req, out_path, MAX_PREVIEW_OUTPUT_BYTES);
     if let Some(tmp) = temp_blank {
         let _ = std::fs::remove_file(tmp);
     }

@@ -14,6 +14,9 @@ use crate::deref;
 use lopdf::{Dictionary, IndexedReader, Object, ObjectId, PageMapEntry, content::Content};
 use std::collections::HashSet;
 
+mod preset;
+pub use preset::{StandardOrientation, modal_standard_page_size};
+
 /// Minimum allowed box coordinate in PDF user-space points.
 pub const MIN_BOX_COORD: f32 = -14_400.0;
 /// Maximum allowed box coordinate in PDF user-space points.
@@ -155,6 +158,12 @@ pub enum PageBoxAction {
     Inset { top: f32, right: f32, bottom: f32, left: f32 },
     /// Losslessly shift the visible window so content moves by `(dx, dy)` PDF points (`+dx` right, `+dy` up).
     Shift { dx: f32, dy: f32 },
+    /// Crop or expand directly to portrait or landscape of the document's standard (modal) page size.
+    StandardOrientation {
+        orientation: StandardOrientation,
+        standard_size_pt: [f32; 2],
+        extra_turns: u8,
+    },
 }
 
 /// Errors produced when inspecting or computing page-box edits.
@@ -314,6 +323,11 @@ pub fn compute_box_edit(info: &PageBoxInfo, current: Option<PageBoxEdit>, action
             let has_crop = cur_crop.is_some() || (0..4).any(|i| (shifted_media[i] - shifted_vis[i]).abs() >= 0.05);
             PageBoxEdit::from_points(shifted_media, has_crop.then_some(shifted_vis))
         }
+        PageBoxAction::StandardOrientation {
+            orientation,
+            standard_size_pt,
+            extra_turns,
+        } => preset::compute_standard_orientation(info, cur_media, cur_vis, orientation, standard_size_pt, extra_turns),
     }
 }
 

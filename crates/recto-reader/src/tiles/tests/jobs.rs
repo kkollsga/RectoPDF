@@ -449,3 +449,177 @@ fn page_override_preserves_identity_scroll_and_links_while_invalidating_only_aff
     );
     assert_eq!(plan.source_page, 0);
 }
+
+/// Failure (Astra Round 4 S1): installing a `size_changed` crop override calls `layout::forget_page` and emits
+/// `Op::HidePage` for the already-shown visible page, tearing down its `pageLayer` and held stale pixels.
+#[test]
+fn size_changed_override_keeps_visible_page_on_paper_without_hide_page() {
+    let mut reader = reader_on(3);
+    settle(&mut reader);
+    reader.set_viewport(view(0.0));
+    settle(&mut reader);
+    let _ = reader.host.take_ops();
+    assert!(reader.host.shown.contains_key(&0), "page 0 must be shown before crop override");
+
+    let mut overrides = std::collections::BTreeMap::new();
+    overrides.insert(
+        0,
+        PageOverride {
+            path: PathBuf::from("/tmp/recto-crop-page0.pdf"),
+            source_page: 0,
+            expected: None,
+            size_changed: true,
+        },
+    );
+    crate::tiles::set_page_overrides(&mut reader, 1, overrides);
+    let ops = reader.host.take_ops();
+    assert!(
+        !ops.iter().any(|op| matches!(op, Op::HidePage { page: 0 })),
+        "size_changed override on already-shown page 0 must NOT emit HidePage: {ops:?}"
+    );
+    assert!(reader.host.shown.contains_key(&0), "page 0 must stay on paper while its new size is measured");
+    let plan = reader.next_plan().expect("must still schedule Size measurement for page 0");
+    assert_eq!(plan.position, 0);
+    assert!(matches!(plan.kind, crate::tiles::PlanKind::Size));
+    assert!(
+        !crate::tiles::refresh::is_page_covered(&reader, 1, 0),
+        "overridden page must report uncovered until replacement tiles attach"
+    );
+}
+
+/// Failure (Astra Round 5 S1): partial visible-cell coverage falsely reports a page covered:
+/// (1) at scale 16 (512 px tile = 32 pt), three adjacent tiles covering 96 pt leave 0.5 pt (8 device px)
+///     of a 96.5 pt viewport unrendered;
+/// (2) a 3×3 visible grid with an unrendered interior center cell `(1, 1)` leaves a blank hole.
+#[test]
+fn is_page_covered_requires_exact_visible_cell_completeness_at_high_zoom_and_no_interior_gaps() {
+    let settle_all_tiles = |reader: &mut Reader, size: PageBox| {
+        for _ in 0..64 {
+            let Some(job) = reader.next_job() else { break };
+            let outcome = match &job.kind {
+                JobKind::Size => Outcome::Size(size),
+                JobKind::Traits => Outcome::Heavy(false),
+                JobKind::Draw { .. } => Outcome::Drawn {
+                    kind: TileKind::Colour,
+                    low_res: None,
+                },
+                JobKind::Links => Outcome::Links(None),
+                JobKind::ImageBoxes { .. } => Outcome::ImageUnder(crate::image_pick::Under::No),
+                JobKind::Text { .. } => Outcome::Cancelled,
+            };
+            reader.finish(job, outcome);
+            reader.drain(64);
+            reader.applied();
+        }
+    };
+
+    // Case 1: high zoom (scale 16: 512 px tile = 32 pt), viewport spanning EXACTLY 3 tiles + 8 device pixels (96.5 pt).
+    let mut reader = reader_on(1);
+    let page_size = PageBox { width: 612.0, height: 792.0 };
+    reader.set_viewport(Viewport {
+        x: 0.0,
+        y: 0.0,
+        width: 96.5,
+        height: 30.0,
+        frame_width: 652.0,
+        magnification: 8.0,
+        backing: 2.0,
+        live: false,
+        scrolled_to: 0,
+    });
+    settle_all_tiles(&mut reader, page_size);
+    let (page_rect, scale, fit) = {
+        let doc = reader.docs.shown().unwrap();
+        (doc.layout.rect(0), doc.drawing.tile_scale, doc.layout.fit())
+    };
+    let three_tiles_plus_8px_doc = ((3.0 * f64::from(recto_proto::TILE_EDGE) + 8.0) / f64::from(scale)) * fit;
+    let one_row_doc = ((f64::from(recto_proto::TILE_EDGE) - 16.0) / f64::from(scale)) * fit;
+    reader.set_viewport(Viewport {
+        x: page_rect.x,
+        y: page_rect.y,
+        width: three_tiles_plus_8px_doc,
+        height: one_row_doc,
+        frame_width: 652.0,
+        magnification: 8.0,
+        backing: 2.0,
+        live: false,
+        scrolled_to: 0,
+    });
+    settle_all_tiles(&mut reader, page_size);
+
+    // Once all 4 individual tiles attach, `refresh` detaches the full-page preview, leaving ONLY the 4 cells attached.
+    let vis_cells = reader.visible_cells(reader.docs.shown().unwrap(), 0, scale).expect("visible cells");
+    assert_eq!(vis_cells.len(), 4, "3 tiles + 8 device px must require exactly 4 visible cells: {vis_cells:?}");
+    assert!(crate::tiles::refresh::is_page_covered(&reader, 1, 0), "all 4 cells delivered -> covered");
+
+    // Mark ONLY the 4th tile `(3, 0)` (which covers the final 8 device px / 0.5 pt) as unattached:
+    // the 3 adjacent tiles `[0..96]` must NOT satisfy coverage for the `96.5`-pt viewport!
+    let fourth_key = super::super::cache::TileKey::tile(1, 0, scale, (3, 0), reader.paper);
+    let fourth_id = *reader.cache.cover.get(&fourth_key).expect("4th cell (3,0) must be cached");
+    reader.cache.entries.get_mut(&fourth_id).unwrap().attached = false;
+    assert!(
+        !crate::tiles::refresh::is_page_covered(&reader, 1, 0),
+        "3 of 4 tiles leaving 8 device px unrendered must NOT report covered"
+    );
+
+    // Re-attaching the 4th tile queues an `Op::Attach`; before `drain()` delivers it to the host, still false!
+    reader.refresh(64);
+    assert!(
+        !crate::tiles::refresh::is_page_covered(&reader, 1, 0),
+        "queued Attach op not yet drained by host must NOT report covered"
+    );
+    reader.drain(64);
+    reader.applied();
+    assert!(crate::tiles::refresh::is_page_covered(&reader, 1, 0), "4th tile drained -> exact coverage true");
+
+    // Case 2: 3×3 visible grid missing ONLY the interior center cell `(1, 1)` (with no preview attached).
+    let mut r2 = reader_on(1);
+    r2.set_viewport(Viewport {
+        x: 0.0,
+        y: 0.0,
+        width: 360.0,
+        height: 360.0,
+        frame_width: 652.0,
+        magnification: 2.0,
+        backing: 2.0,
+        live: false,
+        scrolled_to: 0,
+    });
+    settle_all_tiles(&mut r2, page_size);
+    let (r2_rect, r2_scale, r2_fit) = {
+        let doc = r2.docs.shown().unwrap();
+        (doc.layout.rect(0), doc.drawing.tile_scale, doc.layout.fit())
+    };
+    let three_cells_doc = ((2.5 * f64::from(recto_proto::TILE_EDGE)) / f64::from(r2_scale)) * r2_fit;
+    r2.set_viewport(Viewport {
+        x: r2_rect.x,
+        y: r2_rect.y,
+        width: three_cells_doc,
+        height: three_cells_doc,
+        frame_width: 652.0,
+        magnification: 2.0,
+        backing: 2.0,
+        live: false,
+        scrolled_to: 0,
+    });
+    settle_all_tiles(&mut r2, page_size);
+    let r2_cells = r2.visible_cells(r2.docs.shown().unwrap(), 0, r2_scale).expect("3x3 visible cells");
+    assert_eq!(r2_cells.len(), 9, "3×3 grid must require all 9 cells: {r2_cells:?}");
+    assert!(crate::tiles::refresh::is_page_covered(&r2, 1, 0), "all 9/9 cells delivered -> covered");
+
+    // Mark ONLY the interior center tile `(1, 1)` as unattached (8 outer tiles still attached, no preview).
+    let center_key = super::super::cache::TileKey::tile(1, 0, r2_scale, (1, 1), r2.paper);
+    let center_id = *r2.cache.cover.get(&center_key).expect("center cell (1,1) must be cached");
+    r2.cache.entries.get_mut(&center_id).unwrap().attached = false;
+    assert!(
+        !crate::tiles::refresh::is_page_covered(&r2, 1, 0),
+        "missing interior center cell (1,1) surrounded by 8 outer tiles must NOT report covered"
+    );
+    r2.refresh(64);
+    r2.drain(64);
+    r2.applied();
+    assert!(
+        crate::tiles::refresh::is_page_covered(&r2, 1, 0),
+        "restoring center cell (1,1) restores coverage"
+    );
+}

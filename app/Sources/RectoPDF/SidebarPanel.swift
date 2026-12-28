@@ -6,7 +6,7 @@ import QuartzCore
 @MainActor final class SidebarPanelButton: NSButton {
     enum Look {
         case readingAction(accentIcon: Bool)
-        case primaryCapsule
+        case closeIcon
         case segment
         case actionCell
         case utilityIcon
@@ -98,21 +98,34 @@ import QuartzCore
         let destructiveActive = item.destructive && item.enabled && (hovered || pressed)
 
         switch look {
-        case .primaryCapsule:
-            layer?.cornerRadius = 13
-            let base = Theme.buttonFill.ns
-            layer?.backgroundColor = (pressed ? base.blended(withFraction: 0.16, of: .black) ?? base : hovered ? base.blended(withFraction: 0.08, of: .white) ?? base : base).cgColor
-            image = nil
-            attributedTitle = NSAttributedString(string: shownTitle, attributes: [
-                .font: NSFont.systemFont(ofSize: 12, weight: .semibold),
-                .foregroundColor: NSColor.white,
-            ])
+        case .closeIcon:
+            layer?.cornerRadius = 11
+            if pressed {
+                layer?.backgroundColor = Theme.rowActive.ns.cgColor
+            } else if hovered {
+                layer?.backgroundColor = Theme.rowActive.ns.withAlphaComponent(0.75).cgColor
+            } else {
+                layer?.backgroundColor = Theme.segmentTrack.ns.withAlphaComponent(Theme.dark ? 0.55 : 0.65).cgColor
+            }
+            if let img = symbolImage(pointSize: 10.5, weight: .semibold) {
+                image = img
+                imagePosition = .imageOnly
+                contentTintColor = hovered ? Theme.textStrong.ns : Theme.textQuiet.ns
+                title = ""
+            } else {
+                image = nil
+                imagePosition = .noImage
+                attributedTitle = NSAttributedString(string: "×", attributes: [
+                    .font: NSFont.systemFont(ofSize: 13, weight: .semibold),
+                    .foregroundColor: hovered ? Theme.textStrong.ns : Theme.textQuiet.ns,
+                ])
+            }
 
         case .segment:
-            layer?.cornerRadius = 5
+            layer?.cornerRadius = 6
             if item.selected {
                 layer?.backgroundColor = Theme.segmentSelected.cg
-                layer?.borderColor = Theme.panelBorder.ns.withAlphaComponent(Theme.dark ? 0.5 : 0.65).cgColor
+                layer?.borderColor = Theme.panelBorder.ns.withAlphaComponent(Theme.dark ? 0.55 : 0.70).cgColor
                 layer?.borderWidth = 0.5
             } else if hovered && item.enabled {
                 layer?.backgroundColor = Theme.rowActive.ns.withAlphaComponent(0.55).cgColor
@@ -121,12 +134,20 @@ import QuartzCore
                 layer?.backgroundColor = nil
                 layer?.borderWidth = 0
             }
-            image = nil
-            let fg = item.selected ? (item.enabled ? Theme.textStrong.ns : quietColor) : quietColor
-            attributedTitle = NSAttributedString(string: shownTitle, attributes: [
-                .font: NSFont.systemFont(ofSize: 12, weight: item.selected ? .semibold : .medium),
-                .foregroundColor: fg,
-            ])
+            if let img = symbolImage(pointSize: 13.5, weight: item.selected ? .semibold : .regular) {
+                image = img
+                imagePosition = .imageOnly
+                contentTintColor = item.selected ? (item.enabled ? Theme.accent.ns : quietColor) : (hovered && item.enabled ? Theme.textStrong.ns : quietColor)
+                title = ""
+            } else {
+                image = nil
+                imagePosition = .noImage
+                let fg = item.selected ? (item.enabled ? Theme.textStrong.ns : quietColor) : quietColor
+                attributedTitle = NSAttributedString(string: shownTitle, attributes: [
+                    .font: NSFont.systemFont(ofSize: 12, weight: item.selected ? .semibold : .medium),
+                    .foregroundColor: fg,
+                ])
+            }
 
         case let .readingAction(accentIcon):
             layer?.cornerRadius = 6
@@ -155,7 +176,7 @@ import QuartzCore
             ])
 
         case .actionCell:
-            layer?.cornerRadius = 6
+            layer?.cornerRadius = 7
             if pressed {
                 layer?.backgroundColor = (destructiveActive ? Theme.destructive.ns.withAlphaComponent(0.14) : Theme.rowActive.ns).cgColor
             } else if item.selected && item.enabled {
@@ -165,11 +186,16 @@ import QuartzCore
             } else {
                 layer?.backgroundColor = nil
             }
-            let fg = destructiveActive ? Theme.destructive.ns : (item.selected && item.enabled ? Theme.accent.ns : bodyColor)
-            if let img = symbolImage(pointSize: 15, weight: item.selected ? .medium : .regular) {
+            let iconFg = destructiveActive
+                ? Theme.destructive.ns
+                : (item.selected && item.enabled ? Theme.accent.ns : (hovered && item.enabled ? Theme.textStrong.ns : bodyColor))
+            let labelFg = destructiveActive
+                ? Theme.destructive.ns
+                : (item.selected && item.enabled ? Theme.accent.ns : (hovered && item.enabled ? Theme.textBody.ns : quietColor))
+            if let img = symbolImage(pointSize: 15.5, weight: item.selected ? .medium : .regular) {
                 image = img
                 imagePosition = .imageAbove
-                contentTintColor = fg
+                contentTintColor = iconFg
             } else {
                 image = nil
                 imagePosition = .noImage
@@ -177,9 +203,11 @@ import QuartzCore
             let para = NSMutableParagraphStyle()
             para.alignment = .center
             para.lineBreakMode = .byTruncatingTail
+            para.maximumLineHeight = 11
             attributedTitle = NSAttributedString(string: shownTitle, attributes: [
-                .font: NSFont.systemFont(ofSize: 11, weight: item.selected ? .semibold : .regular),
-                .foregroundColor: destructiveActive ? Theme.destructive.ns : (item.selected && item.enabled ? Theme.accent.ns : (item.enabled ? Theme.textBody.ns : quietColor)),
+                .font: NSFont.systemFont(ofSize: 9.0, weight: item.selected ? .semibold : .medium),
+                .foregroundColor: labelFg,
+                .kern: 0.15,
                 .paragraphStyle: para,
             ])
 
@@ -212,14 +240,13 @@ import QuartzCore
     }
 }
 
-/// Clean, compact Text formatting strip docked inside the Edit Mode card when the Text tool is active
+/// Clean, compact single-row Text formatting strip docked inside the Edit Mode card when the Text tool is active
 /// (owner, 2026-12-28): embedded-only Font menu with "Add Font to PDF…" submenu, compact size pill, and
 /// active colour button opening a 4×4 modern rainbow popover. Zero font lists or policy live here — everything
 /// comes from Rust's `TextFormatModel`.
 @MainActor final class TextFormatBarView: FlippedView {
     var onAction: ((String, String, UInt32) -> Void)?
 
-    private let addBoxButton = NSButton(title: "", target: nil, action: nil)
     private let fontButton = NSButton(title: "", target: nil, action: nil)
     private let sizePill = FlippedView()
     private let sizeDownBtn = NSButton(title: "", target: nil, action: nil)
@@ -231,16 +258,6 @@ import QuartzCore
     override init(frame: NSRect) {
         super.init(frame: frame)
         wantsLayer = true
-
-        addBoxButton.isBordered = false
-        addBoxButton.wantsLayer = true
-        addBoxButton.layer?.cornerRadius = 6
-        addBoxButton.layer?.borderWidth = 0.5
-        addBoxButton.imagePosition = .imageLeading
-        addBoxButton.imageHugsTitle = true
-        addBoxButton.target = self
-        addBoxButton.action = #selector(toggleAddBox)
-        addSubview(addBoxButton)
 
         fontButton.isBordered = false
         fontButton.wantsLayer = true
@@ -292,29 +309,8 @@ import QuartzCore
 
     func applyAppearance() {
         let enabled = format?.enabled ?? false
-        let placing = format?.placeBoxMode ?? false
         let bg = Theme.segmentTrack.cg
         let border = Theme.panelBorder.ns.withAlphaComponent(Theme.dark ? 0.55 : 0.75).cgColor
-        addBoxButton.layer?.backgroundColor = placing
-            ? Theme.accent.ns.withAlphaComponent(Theme.dark ? 0.25 : 0.14).cgColor
-            : bg
-        addBoxButton.layer?.borderColor = placing
-            ? Theme.accent.ns.withAlphaComponent(0.75).cgColor
-            : border
-        let boxSymCfg = NSImage.SymbolConfiguration(pointSize: 11.5, weight: .medium)
-        let boxImg = NSImage(systemSymbolName: "textbox", accessibilityDescription: nil)?.withSymbolConfiguration(boxSymCfg)
-        boxImg?.isTemplate = true
-        addBoxButton.image = boxImg
-        addBoxButton.contentTintColor = placing ? Theme.accent.ns : Theme.textStrong.ns
-        addBoxButton.attributedTitle = NSAttributedString(
-            string: " " + (format?.addBoxLabel ?? "+ Text Box"),
-            attributes: [
-                .font: NSFont.systemFont(ofSize: 11.5, weight: placing ? .semibold : .medium),
-                .foregroundColor: placing ? Theme.accent.ns : Theme.textStrong.ns,
-            ]
-        )
-        addBoxButton.isEnabled = (format != nil)
-        addBoxButton.toolTip = "Add a new text box on this page"
 
         fontButton.layer?.backgroundColor = bg
         fontButton.layer?.borderColor = border
@@ -362,33 +358,26 @@ import QuartzCore
         super.layout()
         let w = bounds.width
         guard w > 40 else { return }
-        let row0H: CGFloat = 24
-        let gapY: CGFloat = 5
-        let row1Y = row0H + gapY
-        let row1H: CGFloat = 26
+        let rowH: CGFloat = 28
+        let y = floor((bounds.height - rowH) / 2)
         let colGap: CGFloat = 5
         let colorW: CGFloat = 28
         let pillW: CGFloat = w < 195 ? 68 : 78
         let fontW = max(w - pillW - colorW - colGap * 2, 56)
 
-        addBoxButton.frame = NSRect(x: 0, y: 0, width: w, height: row0H)
-        fontButton.frame = NSRect(x: 0, y: row1Y, width: fontW, height: row1H)
-        sizePill.frame = NSRect(x: fontW + colGap, y: row1Y, width: pillW, height: row1H)
+        fontButton.frame = NSRect(x: 0, y: y, width: fontW, height: rowH)
+        sizePill.frame = NSRect(x: fontW + colGap, y: y, width: pillW, height: rowH)
         let stepW: CGFloat = w < 195 ? 19 : 21
-        sizeDownBtn.frame = NSRect(x: 1, y: 1, width: stepW, height: row1H - 2)
-        sizeUpBtn.frame = NSRect(x: pillW - stepW - 1, y: 1, width: stepW, height: row1H - 2)
+        sizeDownBtn.frame = NSRect(x: 1, y: 1, width: stepW, height: rowH - 2)
+        sizeUpBtn.frame = NSRect(x: pillW - stepW - 1, y: 1, width: stepW, height: rowH - 2)
         let lblW = max(pillW - stepW * 2 - 2, 24)
-        sizeLabel.frame = NSRect(x: stepW + 1, y: floor((row1H - 14) / 2), width: lblW, height: 14)
+        sizeLabel.frame = NSRect(x: stepW + 1, y: floor((rowH - 14) / 2), width: lblW, height: 14)
 
-        colorButton.frame = NSRect(x: fontW + colGap + pillW + colGap, y: row1Y, width: colorW, height: row1H)
+        colorButton.frame = NSRect(x: fontW + colGap + pillW + colGap, y: y, width: colorW, height: rowH)
     }
 
     func toggleColorPopover() {
         colorButton.togglePopover()
-    }
-
-    @objc private func toggleAddBox() {
-        onAction?("toggle_place_box", "", 0)
     }
 
     @objc private func stepDown() {
@@ -448,8 +437,8 @@ import QuartzCore
     }
 }
 
-/// Compact rounded tool card docked above the sidebar's `⋯` footer (Astra 2026-12-28 design).
-/// Reading Mode = 80 pt; Edit Mode (Pages) = 138 pt; Edit Mode (Text) = 153 pt.
+/// Compact rounded tool card docked flush at the bottom of the sidebar while `⋯` is hidden (owner, 2026-12-28).
+/// Upper-left `×` closes the card/Edit Mode; Edit Mode header uses a 4-icon tools strip (Pages, Text, Crop, Insert).
 @MainActor final class PanelView: FlippedView {
     private(set) var buttons: [String: NSButton] = [:]
     var onTextFormatAction: ((String, String, UInt32) -> Void)?
@@ -457,9 +446,11 @@ import QuartzCore
     private let card = FlippedView()
     private let segmentTrack = FlippedView()
     private let textFormatBar = TextFormatBarView()
+    private let headerSep = NSView()
     private let hSep = NSView()
     private let vSep = NSView()
     private let readVSep = NSView()
+    private let headerTitleLabel = TextLine()
     private let guidanceLabel = TextLine()
     private let scopeLabel = TextLine()
     private var model: PanelModel?
@@ -468,7 +459,7 @@ import QuartzCore
 
     private var leadingReadingBtn: SidebarPanelButton?
     private var trailingReadingBtn: SidebarPanelButton?
-    private var doneBtn: SidebarPanelButton?
+    private var closeBtn: SidebarPanelButton?
     private var segmentBtns: [SidebarPanelButton] = []
     private var actionBtns: [SidebarPanelButton] = []
     private var secondaryBtns: [SidebarPanelButton] = []
@@ -478,10 +469,10 @@ import QuartzCore
     private var rotationSection: PanelSection?
     private var lastCompact: Bool?
 
-    private static let readingHeight: CGFloat = 80
-    private static let editingPagesHeight: CGFloat = 138
-    private static let editingWithSecondaryHeight: CGFloat = 168
-    private static let editingTextHeight: CGFloat = 153
+    private static let readingHeight: CGFloat = 104
+    private static let editingPagesHeight: CGFloat = 144
+    private static let editingWithSecondaryHeight: CGFloat = 172
+    private static let editingTextHeight: CGFloat = 134
 
     func updateTextFormat(_ format: TextFormatModel?) {
         textFormatBar.onAction = onTextFormatAction
@@ -500,7 +491,7 @@ import QuartzCore
         buttons = [:]
         leadingReadingBtn = nil
         trailingReadingBtn = nil
-        doneBtn = nil
+        closeBtn = nil
         segmentBtns = []
         actionBtns = []
         secondaryBtns = []
@@ -517,6 +508,8 @@ import QuartzCore
         card.layer?.borderWidth = 0.5
         addSubview(card)
 
+        headerSep.wantsLayer = true
+        headerSep.layer?.backgroundColor = Theme.panelBorder.ns.withAlphaComponent(0.75).cgColor
         hSep.wantsLayer = true
         hSep.layer?.backgroundColor = Theme.panelBorder.ns.withAlphaComponent(0.75).cgColor
         vSep.wantsLayer = true
@@ -528,7 +521,7 @@ import QuartzCore
         segmentTrack.layer?.cornerRadius = 7
         segmentTrack.layer?.backgroundColor = Theme.segmentTrack.cg
 
-        isEditCard = model.sections.contains { $0.style == "primary" || $0.style == "segments" }
+        isEditCard = model.sections.contains { $0.style == "segments" }
         hasTextFormat = model.sections.contains { $0.style == "text_format" }
 
         for section in model.sections {
@@ -549,10 +542,14 @@ import QuartzCore
                 }
             case "primary":
                 if let item = section.items.first {
-                    let btn = SidebarPanelButton(item: item, look: .primaryCapsule, target: target, action: action)
-                    doneBtn = btn
+                    let btn = SidebarPanelButton(item: item, look: .closeIcon, target: target, action: action)
+                    closeBtn = btn
                     buttons[item.id] = btn
                     card.addSubview(btn)
+                }
+                if !isEditCard && !section.title.isEmpty {
+                    headerTitleLabel.set(section.title, font: .systemFont(ofSize: 12, weight: .semibold), color: Theme.textStrong.ns, alignment: .left)
+                    card.addSubview(headerTitleLabel)
                 }
             case "segments":
                 card.addSubview(segmentTrack)
@@ -613,6 +610,7 @@ import QuartzCore
             }
         }
 
+        card.addSubview(headerSep)
         card.addSubview(hSep)
         if !isEditCard && leadingReadingBtn != nil && trailingReadingBtn != nil {
             card.addSubview(readVSep)
@@ -653,18 +651,26 @@ import QuartzCore
         }
         let marginX: CGFloat = 8
         let topClear: CGFloat = 4
-        let bottomClear: CGFloat = 2
+        let bottomClear: CGFloat = 8
         let cardW = max(width - marginX * 2, 160)
         let cardH = max(height - topClear - bottomClear, 40)
         card.frame = NSRect(x: marginX, y: topClear, width: cardW, height: cardH)
 
-        let padX: CGFloat = 6
+        let padX: CGFloat = 7
         let innerW = max(cardW - padX * 2, 120)
 
         if !isEditCard {
-            // Reading Mode (80 pt total -> 74 pt card):
-            // 8 top + 28 primary row + 6 sep + 26 utility row + 6 bottom = 74 pt.
-            let rowY: CGFloat = 8
+            // Reading Mode (104 pt total -> 92 pt card, flush at bottom with `⋯` hidden):
+            // 6 top + 22 header (× + Tools) + 5 sep + 28 primary row + 5 sep + 26 utility row = 92 pt.
+            let headerY: CGFloat = 6
+            let closeSize: CGFloat = 22
+            closeBtn?.frame = NSRect(x: padX, y: headerY, width: closeSize, height: closeSize)
+            headerTitleLabel.frame = NSRect(x: padX + closeSize + 8, y: headerY + 3, width: max(innerW - closeSize - 10, 40), height: 16)
+
+            let hSepY = headerY + closeSize + 4
+            headerSep.frame = NSRect(x: padX + 2, y: hSepY, width: innerW - 4, height: 0.5)
+
+            let rowY = hSepY + 3
             let rowH: CGFloat = 28
             let gap: CGFloat = 7
             let half = floor((innerW - gap) / 2)
@@ -675,40 +681,42 @@ import QuartzCore
             let sepY = rowY + rowH + 3
             hSep.frame = NSRect(x: padX + 2, y: sepY, width: innerW - 4, height: 0.5)
 
-            layoutUtilityRow(y: sepY + 3, padX: padX, innerW: innerW)
+            layoutUtilityRow(y: sepY + 2, padX: padX, innerW: innerW)
         } else {
-            // Edit Mode (138 pt total -> 132 pt card):
-            // 8 top + 26 header + 20 context + 40 action strip + 6 sep + 26 utility + 6 bottom = 132 pt.
-            let headerY: CGFloat = 8
+            // Edit Mode (flush at bottom with `⋯` hidden):
+            // Upper-left `×` close button + 4-icon tools header row (Pages, Text, Crop, Insert).
+            let headerY: CGFloat = 7
             let headerH: CGFloat = 26
-            let doneW: CGFloat = 54
-            let headerGap: CGFloat = 8
-            let segW = max(innerW - doneW - headerGap, 84)
-            segmentTrack.frame = NSRect(x: padX, y: headerY, width: segW, height: headerH)
+            let closeSize: CGFloat = 24
+            closeBtn?.frame = NSRect(x: padX, y: headerY + 1, width: closeSize, height: closeSize)
+            let divX = padX + closeSize + 6
+            headerSep.frame = NSRect(x: divX, y: headerY + 5, width: 1, height: headerH - 10)
+            let segX = divX + 7
+            let segW = max(padX + innerW - segX, 96)
+            segmentTrack.frame = NSRect(x: segX, y: headerY, width: segW, height: headerH)
             let segCount = max(segmentBtns.count, 1)
             let segInset: CGFloat = 2
             let eachSeg = (segW - segInset * 2) / CGFloat(segCount)
             for (i, btn) in segmentBtns.enumerated() {
                 btn.frame = NSRect(x: segInset + CGFloat(i) * eachSeg, y: segInset, width: eachSeg, height: headerH - segInset * 2)
             }
-            doneBtn?.frame = NSRect(x: padX + segW + headerGap, y: headerY, width: doneW, height: headerH)
 
-            let guideY = headerY + headerH + 3
+            let guideY = headerY + headerH + 4
             guidanceLabel.frame = NSRect(x: padX + 2, y: guideY, width: innerW - 4, height: 15)
 
-            let stripY = headerY + headerH + 20
-            let stripH: CGFloat = hasTextFormat ? 55 : (secondaryBtns.isEmpty ? 40 : 70)
+            let stripY = headerY + headerH + 21
+            let stripH: CGFloat = hasTextFormat ? 32 : (secondaryBtns.isEmpty ? 42 : 70)
             if hasTextFormat {
                 textFormatBar.frame = NSRect(x: padX, y: stripY, width: innerW, height: stripH)
             } else {
                 let cellCount = max(actionBtns.count, 1)
-                let cellGap: CGFloat = 4
+                let cellGap: CGFloat = 3
                 let cellW = (innerW - cellGap * CGFloat(cellCount - 1)) / CGFloat(cellCount)
                 for (i, btn) in actionBtns.enumerated() {
-                    btn.frame = NSRect(x: padX + CGFloat(i) * (cellW + cellGap), y: stripY, width: cellW, height: 40)
+                    btn.frame = NSRect(x: padX + CGFloat(i) * (cellW + cellGap), y: stripY, width: cellW, height: 42)
                 }
                 if !secondaryBtns.isEmpty {
-                    let secY = stripY + 44
+                    let secY = stripY + 45
                     let secCount = secondaryBtns.count
                     let secGap: CGFloat = 4
                     let secW = (innerW - secGap * CGFloat(secCount - 1)) / CGFloat(secCount)
@@ -718,7 +726,7 @@ import QuartzCore
                 }
             }
 
-            let sepY = stripY + stripH + 3
+            let sepY = stripY + stripH + 4
             hSep.frame = NSRect(x: padX + 2, y: sepY, width: innerW - 4, height: 0.5)
 
             layoutUtilityRow(y: sepY + 3, padX: padX, innerW: innerW)

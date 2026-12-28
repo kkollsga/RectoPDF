@@ -210,8 +210,8 @@ pub fn items(bar: Vec<MenuModel>, enabled: impl Fn(&str) -> bool, edit_mode: boo
                 "rotate.left" => "Rotate All Pages Left".to_string(),
                 "rotate.right" => "Rotate All Pages Right".to_string(),
                 "edit_mode.done" => "Leave Edit Mode".to_string(),
-                "edit_mode.enter" | "edit_tool.pages" | "edit_tool.text" | "edit_tool.crop" | "pages.blank" | "pages.duplicate" | "pages.delete"
-                | "pages.insert_image" | "pages.extract" | "view.page_grid" => continue,
+                "panel.toggle" | "edit_mode.enter" | "edit_tool.pages" | "edit_tool.text" | "edit_tool.crop" | "edit_tool.insert" | "insert.text_box"
+                | "pages.blank" | "pages.duplicate" | "pages.delete" | "pages.insert_image" | "pages.extract" | "view.page_grid" => continue,
                 _ => item.title.clone(),
             };
             if seen.insert(item.id.clone()) {

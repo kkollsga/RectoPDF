@@ -509,6 +509,7 @@ pub(crate) fn every_command() -> Vec<Command> {
             fit_content: false,
             margin: None,
             swap_orientation: true,
+            preset: None,
             reset: false,
             r#box: None,
             inset: None,

@@ -30,6 +30,7 @@ pub fn panel_model(window: &Window, published: &std::sync::Mutex<Published>, too
         page_grid: crate::page_editor::is_page_grid(tools.page_editor()),
         has_clipped_content: tools.text_editor().page_box.has_clipped_content(),
         crop_apply_all: crate::page_editor::crop_apply_all(tools.page_editor()),
+        can_paste: pe.caps.can_paste,
     };
     crate::menus::window_panel_with_extras(
         window.panel_open(),
@@ -445,6 +446,46 @@ pub fn answered(parts: &super::answer_parts::AnswerParts<'_>, ran: &person::Ran<
     }
 }
 
+fn crop_row<'a>(parts: &super::row_parts::RowParts<'a>, kind: menus::CropAction) -> super::menu_rows::Row<'a> {
+    let editor = parts.page_editor();
+    let (tab, pages) = if crate::page_editor::crop_apply_all(editor) {
+        (recto_agent::TabRef::Active, "all".into())
+    } else {
+        parts
+            .published(|p| Some(TabId(p.reader.shown_tab)))
+            .filter(|id| id.0 != 0)
+            .and_then(|id| editor.selected_pages_spec(id).map(|spec| (recto_agent::TabRef::Id(id), spec)))
+            .unwrap_or_else(|| (recto_agent::TabRef::Active, String::new()))
+    };
+    let mut cmd = recto_agent::commands::page_box::PageBox {
+        tab,
+        pages,
+        fit_content: false,
+        margin: None,
+        swap_orientation: false,
+        preset: None,
+        reset: false,
+        r#box: None,
+        inset: None,
+        shift: None,
+    };
+    match kind {
+        menus::CropAction::FitContent => {
+            cmd.fit_content = true;
+            cmd.margin = Some(crate::page_box_ui::DEFAULT_FIT_MARGIN_PT.to_string());
+        }
+        menus::CropAction::Portrait => cmd.preset = Some("portrait".into()),
+        menus::CropAction::Landscape => cmd.preset = Some("landscape".into()),
+        menus::CropAction::SwapOrientation => cmd.swap_orientation = true,
+        menus::CropAction::Reset => cmd.reset = true,
+    }
+    super::menu_rows::Row::Command {
+        command: cmd.into(),
+        when_run: Some(crop_pages_now),
+        host: HostAction::None,
+    }
+}
+
 /// **Editing's menu ids** ([`super::menu_rows`]): Rotate, Undo, Redo, Clear History, Edit Mode enter/toggle/Done,
 /// Paste, Blank Page, Duplicate, Delete, and Move Up/Down.
 pub fn row<'a>(parts: &super::row_parts::RowParts<'a>, asked: &super::menu_rows::Asked<'_>) -> Option<super::menu_rows::Row<'a>> {
@@ -551,43 +592,21 @@ pub fn row<'a>(parts: &super::row_parts::RowParts<'a>, asked: &super::menu_rows:
                 HostAction::None
             })
         }
-        menus::Action::CropFitContent | menus::Action::CropSwapOrientation | menus::Action::CropReset => {
-            let editor = parts.page_editor();
-            let (tab, pages) = if crate::page_editor::crop_apply_all(editor) {
-                (active(), "all".into())
-            } else {
-                parts
-                    .published(|p| Some(TabId(p.reader.shown_tab)))
-                    .filter(|id| id.0 != 0)
-                    .and_then(|id| editor.selected_pages_spec(id).map(|spec| (recto_agent::TabRef::Id(id), spec)))
-                    .unwrap_or_else(|| (active(), String::new()))
+        menus::Action::InsertTextBox => {
+            let parts = *parts;
+            let origin_tab = parts.published(|p| Some(TabId(p.reader.shown_tab))).filter(|id| id.0 != 0);
+            let cmd = AgentEditTool {
+                tool: recto_session::EditTool::Text,
             };
-            let mut cmd = recto_agent::commands::page_box::PageBox {
-                tab,
-                pages,
-                fit_content: false,
-                margin: None,
-                swap_orientation: false,
-                reset: false,
-                r#box: None,
-                inset: None,
-                shift: None,
-            };
-            match asked.action.as_ref()? {
-                menus::Action::CropFitContent => {
-                    cmd.fit_content = true;
-                    cmd.margin = Some(crate::page_box_ui::DEFAULT_FIT_MARGIN_PT.to_string());
+            Row::own_way(cmd.clone(), "arm click/drag text-box placement while entering Text tool", move || {
+                if let Some(tab) = origin_tab {
+                    crate::page_editor::request_place_box(parts.page_editor(), tab);
                 }
-                menus::Action::CropSwapOrientation => cmd.swap_orientation = true,
-                menus::Action::CropReset => cmd.reset = true,
-                _ => {}
-            }
-            Row::Command {
-                command: cmd.into(),
-                when_run: Some(crop_pages_now),
-                host: HostAction::None,
-            }
+                parts.person().submit(cmd.into());
+                HostAction::None
+            })
         }
+        menus::Action::Crop(kind) => crop_row(parts, *kind),
         _ => return None,
     })
 }

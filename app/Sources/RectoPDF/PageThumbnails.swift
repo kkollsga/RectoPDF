@@ -170,21 +170,21 @@ final class PageThumbCell: NSView {
         let labelHeight: CGFloat = 18
         let topPad: CGFloat = 6
         let bottomPad: CGFloat = 4
-        let maxW = max(bounds.width - 36, 40)
-        let maxH = max(bounds.height - topPad - bottomPad - labelHeight, 40)
+        let maxW = max(bounds.width - 28, 44)
+        let maxH = max(bounds.height - topPad - bottomPad - labelHeight, 44)
         let ratio = max(aspectRatio, 0.05)
-        var cardW = maxH * ratio
-        var cardH = maxH
-        if cardW > maxW {
-            cardW = maxW
-            cardH = maxW / ratio
+        var cardW = maxW
+        var cardH = maxW / ratio
+        if cardH > maxH {
+            cardH = maxH
+            cardW = maxH * ratio
         }
         let cardX = floor((bounds.width - cardW) / 2)
         let cardY = floor(topPad + (maxH - cardH) / 2)
         card.frame = NSRect(x: cardX, y: cardY, width: cardW, height: cardH)
         imageLayer.frame = card.bounds.insetBy(dx: 0.5, dy: 0.5)
-        badge.frame = NSRect(x: 8, y: bounds.height - labelHeight - 2, width: bounds.width - 16, height: labelHeight)
-        currentDot.frame = NSRect(x: max(cardX - 10, 4), y: floor(cardY + cardH / 2 - 3), width: 6, height: 6)
+        badge.frame = NSRect(x: 8, y: min(card.frame.maxY + 4, bounds.height - labelHeight - 2), width: bounds.width - 16, height: labelHeight)
+        currentDot.frame = NSRect(x: max(cardX - 9, 3), y: floor(cardY + cardH / 2 - 3), width: 6, height: 6)
     }
 }
 
@@ -380,8 +380,13 @@ final class PageThumbTable: NSTableView {
 /// Virtualized sidebar thumbnail strip controller. All policy, selection, drag math, and Rust LRU limits live in Rust;
 /// shares one 4 MiB host CGImage cache with PageGridPane so combined Rust + Host <= 8 MiB (Astra M2 B1 + M5 S8).
 @MainActor final class PageThumbnailsPane: NSObject, NSTableViewDataSource, NSTableViewDelegate {
-    static let rowHeight: CGFloat = 132
-    static let maxEdgePx: UInt16 = 220
+    static let defaultRowHeight: CGFloat = 240
+
+    private var sidebarWidth: CGFloat = 272
+    private var sampleAspect: CGFloat = 0.773
+    private var sampledMapKey: (UInt32, UInt64) = (0, 0)
+    private var lastAppliedRowHeight: CGFloat = 240
+    private var lastRequestedEdge: UInt16 = 256
 
     let scroll = NSScrollView()
     let table = PageThumbTable()
@@ -430,7 +435,7 @@ final class PageThumbTable: NSTableView {
         table.selectionHighlightStyle = .none
         table.gridStyleMask = []
         table.allowsEmptySelection = true
-        table.rowHeight = Self.rowHeight
+        table.rowHeight = Self.defaultRowHeight
         table.dataSource = self
         table.delegate = self
         table.registerForDraggedTypes([PageThumbTable.internalDragType, .fileURL])
@@ -534,8 +539,50 @@ final class PageThumbTable: NSTableView {
         refreshVisibleCells()
     }
 
+    private func desiredRowHeight() -> CGFloat {
+        let cardW = max(sidebarWidth - 28, 60)
+        let clampedAspect = min(max(sampleAspect, 0.62), 1.55)
+        let cardH = min(max(cardW / clampedAspect, 96), min(cardW * 1.48, 390))
+        return ceil(cardH + 28)
+    }
+
+    /// Computes crisp Retina thumbnail resolution bounded strictly within the 4 MiB host image cache (Rule 1 + Astra M1).
+    /// Always rounds DOWN against the complete requested range PLUS Rust's 1 reserved LRU slot so tall windows never starve visible rows.
+    private func adaptiveMaxEdgePx(requestedCount: Int) -> UInt16 {
+        let backing = table.window?.backingScaleFactor ?? 2.0
+        let cardW = max(sidebarWidth - 28, 60)
+        let cardH = max(lastAppliedRowHeight - 28, 60)
+        let wanted = ceil(max(cardW, cardH) * backing)
+        let slots = max(requestedCount, 1) + 1
+        let budgetCap = floor(sqrt(Double(SharedThumbImageCache.maxHostImageBytes) / (4.0 * Double(slots))))
+        let clamped = min(wanted, min(budgetCap, 480))
+        // Round DOWN to 32 px steps (never up!) and respect Rust's `MIN_THUMBNAIL_EDGE = 16` (Astra M1).
+        let floored = floor(clamped / 32.0) * 32.0
+        return UInt16(max(min(floored, 480.0), 16.0))
+    }
+
+    private func applyRowHeightIfNeeded() {
+        let nextH = desiredRowHeight()
+        guard abs(nextH - lastAppliedRowHeight) >= 1.0 else { return }
+        let anchorRow = table.rows(in: table.visibleRect).location
+        lastAppliedRowHeight = nextH
+        // Uniform `rowHeight` + `reloadData()` updates visible row views in O(visible) without scanning all 200,000 rows (Astra M2).
+        table.rowHeight = nextH
+        table.reloadData()
+        if anchorRow >= 0 && anchorRow < table.numberOfRows {
+            table.scrollRowToVisible(anchorRow)
+        }
+    }
+
     func resize(width: CGFloat) {
-        if let col = table.tableColumns.first { col.width = width }
+        let clampedW = max(width, 120)
+        let widthChanged = abs(clampedW - sidebarWidth) >= 0.5
+        sidebarWidth = clampedW
+        if let col = table.tableColumns.first { col.width = clampedW }
+        applyRowHeightIfNeeded()
+        if widthChanged && model.caps.thumbsVisible {
+            refreshVisibleCells()
+        }
         thumb.refresh()
     }
 
@@ -554,7 +601,20 @@ final class PageThumbTable: NSTableView {
         let first = UInt32(max(visible.location, 0))
         let count = UInt32(min(visible.length + 2, Int(model.pageCount) - Int(first)))
         guard count > 0 else { return }
-        let rows = pageEditorThumbs(core: core, first: first, count: count, maxEdge: Self.maxEdgePx)
+        let edge = adaptiveMaxEdgePx(requestedCount: Int(count))
+        lastRequestedEdge = edge
+        let rows = pageEditorThumbs(core: core, first: first, count: count, maxEdge: edge)
+        // Sample document aspect ratio ONCE per `(tabId, mapVersion)` so scrolling mixed documents never jumps geometry (Astra M2).
+        let mapKey = (model.tabId, model.mapVersion)
+        if sampledMapKey != mapKey,
+           let tallestAspect = rows.compactMap({ ($0.aspectRatio.isFinite && $0.aspectRatio > 0.05) ? CGFloat($0.aspectRatio) : nil }).min()
+        {
+            sampledMapKey = mapKey
+            if abs(tallestAspect - sampleAspect) > 0.04 {
+                sampleAspect = tallestAspect
+                applyRowHeightIfNeeded()
+            }
+        }
         let totalRows = table.numberOfRows
         for row in rows {
             let img = imageFor(row: row)
@@ -607,7 +667,7 @@ final class PageThumbTable: NSTableView {
             return made
         }()
         if !pausedForGrid {
-            let fetched = pageEditorThumbs(core: core, first: UInt32(row), count: 1, maxEdge: Self.maxEdgePx)
+            let fetched = pageEditorThumbs(core: core, first: UInt32(row), count: 1, maxEdge: lastRequestedEdge)
             if let item = fetched.first {
                 let img = imageFor(row: item)
                 cell.show(row: item, image: img, focused: model.focused)

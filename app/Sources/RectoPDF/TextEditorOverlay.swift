@@ -71,7 +71,11 @@ struct CropOverlayModel: Decodable {
     let active: Bool
     let tabId: UInt32
     let page: UInt32
+    let protectedTab: Bool
     let loading: Bool
+    let previewReady: Bool
+    let overrideGen: UInt64
+    let tilesCovered: Bool
     let applyAll: Bool
     let hasBoxEdit: Bool
     let hasClippedContent: Bool
@@ -84,6 +88,10 @@ struct CropOverlayModel: Decodable {
     enum CodingKeys: String, CodingKey {
         case active, page, loading, summary
         case tabId = "tab_id"
+        case protectedTab = "protected_tab"
+        case previewReady = "preview_ready"
+        case overrideGen = "override_gen"
+        case tilesCovered = "tiles_covered"
         case applyAll = "apply_all"
         case hasBoxEdit = "has_box_edit"
         case hasClippedContent = "has_clipped_content"
@@ -435,63 +443,6 @@ final class TextEditorCanvasLayer: CALayer {
             ctx.setLineDash(phase: 0, lengths: [])
         }
 
-        // 5. M5 Page Crop / Uncrop interactive handles & off-page clipped content indicator.
-        if let crop, crop.active {
-            let baseRect = Self.cgRect(crop.visibleRect)
-            let activeRect = liveCropRect ?? baseRect
-            if activeRect.width > 1, activeRect.height > 1 {
-                // Dim area outside the proposed crop rect when cropping inward.
-                if let live = liveCropRect, live != baseRect {
-                    ctx.saveGState()
-                    ctx.addRect(baseRect)
-                    ctx.addRect(live)
-                    ctx.setFillColor(NSColor.black.withAlphaComponent(0.28).cgColor)
-                    ctx.fillPath(using: .evenOdd)
-                    ctx.restoreGState()
-                }
-                // Dashed amber indicator when content extends outside the page box (clipped off-page).
-                if crop.hasClippedContent, let cr = crop.contentRect {
-                    let clippedIndicator = Self.cgRect(cr).intersection(baseRect).insetBy(dx: 2 * invScale, dy: 2 * invScale)
-                    if !clippedIndicator.isNull, clippedIndicator.width > 4, clippedIndicator.height > 4 {
-                        let amber = (NSColor.systemOrange.usingColorSpace(.sRGB) ?? .systemOrange).cgColor
-                        ctx.setStrokeColor(amber.copy(alpha: 0.9) ?? amber)
-                        ctx.setLineWidth(1.5 * invScale)
-                        ctx.setLineDash(phase: 0, lengths: [5 * invScale, 3 * invScale])
-                        ctx.stroke(clippedIndicator)
-                        ctx.setLineDash(phase: 0, lengths: [])
-                    }
-                }
-                // Main crop frame border.
-                let frameInset = activeRect.insetBy(dx: 0.75 * invScale, dy: 0.75 * invScale)
-                ctx.setStrokeColor(accent)
-                ctx.setLineWidth(1.5 * invScale)
-                ctx.stroke(frameInset)
-                // 8 corner & edge handles.
-                let hs = 7.0 * invScale
-                let pts: [CGPoint] = [
-                    CGPoint(x: activeRect.minX, y: activeRect.minY),
-                    CGPoint(x: activeRect.midX, y: activeRect.minY),
-                    CGPoint(x: activeRect.maxX, y: activeRect.minY),
-                    CGPoint(x: activeRect.maxX, y: activeRect.midY),
-                    CGPoint(x: activeRect.maxX, y: activeRect.maxY),
-                    CGPoint(x: activeRect.midX, y: activeRect.maxY),
-                    CGPoint(x: activeRect.minX, y: activeRect.maxY),
-                    CGPoint(x: activeRect.minX, y: activeRect.midY),
-                ]
-                for pt in pts {
-                    let hr = CGRect(x: pt.x - hs * 0.5, y: pt.y - hs * 0.5, width: hs, height: hs)
-                    let hp = CGPath(roundedRect: hr, cornerWidth: 1.5 * invScale, cornerHeight: 1.5 * invScale, transform: nil)
-                    ctx.addPath(hp)
-                    ctx.setFillColor(NSColor.white.cgColor)
-                    ctx.fillPath()
-                    ctx.addPath(hp)
-                    ctx.setStrokeColor(accent)
-                    ctx.setLineWidth(1.25 * invScale)
-                    ctx.strokePath()
-                }
-            }
-        }
-
         ctx.restoreGState()
     }
 
@@ -773,11 +724,21 @@ final class TextEditorCanvasLayer: CALayer {
     let inputView: TextEditorInputView
     private(set) var model: TextEditorOverlayModel?
     private var layers: [UInt32: TextEditorCanvasLayer] = [:]
+    private var cropLayer: CropLiveOverlayLayer?
+    private var cropLayerPage: UInt32?
+    private weak var lastDocLayer: CALayer?
     private var lastFrames: [UInt32: CGRect] = [:]
     private var lastVersion: UInt64 = 0
     private var lastDraftBlockId: String?
     private var lastTabId: UInt32 = 0
     private var lastPage: UInt32 = 0
+    private var lastMag: CGFloat = 1.0
+    private var lastBacking: CGFloat = 2.0
+
+    /// Live GPU tile-translation hook wired by `PageArea` so shift drags move the actual rendered page tiles at 120 fps.
+    var onLiveTileShift: ((UInt32, CGPoint?) -> Void)?
+    /// Releases stale detached tile layers held underneath arriving replacement tiles during a crop hold (Astra Round 3 S1).
+    var onReleaseCropHold: ((UInt32) -> Void)?
 
     // M5 interactive drag states (Crop handle/shift drag & `+ Text Box` placement drag).
     private enum CropDragMode {
@@ -785,6 +746,11 @@ final class TextEditorCanvasLayer: CALayer {
         case shift
     }
     private var cropDrag: (tabId: UInt32, page: UInt32, mode: CropDragMode, startPt: CGPoint, startRect: CGRect, currentRect: CGRect)?
+    /// Holds the final live crop/shift visual state across mouse-up until replacement tiles for the matching
+    /// preview generation arrive, with a scheduled expiry timer (Astra S1/S2).
+    private var nextHoldId: UInt64 = 0
+    private var pendingCropHold: (id: UInt64, tabId: UInt32, page: UInt32, prevPdfBox: [Float], prevOverrideGen: UInt64, prevBounds: CGRect, startMag: CGFloat, liveRect: CGRect, shiftDelta: CGPoint?, sawDetach: Bool, tileArrived: Bool, expiresAt: CFTimeInterval)?
+    private var cropHoldTimer: Timer?
     private var placeDrag: (tabId: UInt32, page: UInt32, startPt: CGPoint, startDoc: NSPoint, currentRect: CGRect)?
 
     init(core: AppCore) {
@@ -796,6 +762,7 @@ final class TextEditorCanvasLayer: CALayer {
     var isActive: Bool { model?.active == true }
     var isCropActive: Bool { model?.crop?.active == true && model?.acceptsPointer == true }
     var isPlaceBoxMode: Bool { model?.placeBoxMode == true && model?.acceptsPointer == true }
+    var hasActiveCropHold: Bool { pendingCropHold != nil }
     var acceptsPointer: Bool { model?.acceptsPointer == true }
     var hasDraft: Bool { model?.draft != nil }
     var hasCommittedOverlays: Bool { !(model?.committedOverlays.isEmpty ?? true) }
@@ -842,17 +809,154 @@ final class TextEditorCanvasLayer: CALayer {
             ]
             for (idx, hp) in handles.enumerated() {
                 if hypot(pt.x - hp.x, pt.y - hp.y) <= hitR {
+                    releaseCropHold(pageLayers: pageLayers, docLayer: docLayer)
                     cropDrag = (crop.tabId, crop.page, .handle(idx), pt, base, base)
+                    refreshLiveCropLayer(page: crop.page, pageLayers: pageLayers, docLayer: docLayer)
                     return true
                 }
             }
             if base.contains(pt) {
+                releaseCropHold(pageLayers: pageLayers, docLayer: docLayer)
                 cropDrag = (crop.tabId, crop.page, .shift, pt, base, base)
+                refreshLiveCropLayer(page: crop.page, pageLayers: pageLayers, docLayer: docLayer)
                 return true
             }
             return true
         }
         return false
+    }
+
+    private func cancelCropHoldTimer() {
+        cropHoldTimer?.invalidate()
+        cropHoldTimer = nil
+    }
+
+    private func releaseCropHold(pageLayers: [UInt32: CALayer]? = nil, docLayer: CALayer? = nil) {
+        cancelCropHoldTimer()
+        if let prev = pendingCropHold {
+            pendingCropHold = nil
+            onLiveTileShift?(prev.page, nil)
+            onReleaseCropHold?(prev.page)
+            if let pageLayers, let doc = docLayer ?? lastDocLayer {
+                refreshLiveCropLayer(page: prev.page, pageLayers: pageLayers, docLayer: doc)
+            }
+        }
+    }
+
+    private func scheduleCropHoldExpiry(holdId: UInt64, page: UInt32) {
+        cancelCropHoldTimer()
+        let timer = Timer(timeInterval: 1.5, repeats: false) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self, let hold = self.pendingCropHold, hold.id == holdId else { return }
+                self.cropHoldTimer = nil
+                // Re-sync with Rust rather than blindly dropping held pixels: `sync()` releases on expiry ONLY
+                // when no replacement preview or tile render is still in flight (`ready && covered`), so slow
+                // replacements keep held pixels until full visible-cell coverage completes (Astra Round 6 S1).
+                self.inputView.onSync?()
+            }
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        cropHoldTimer = timer
+    }
+
+    func isHoldingCrop(page: UInt32) -> Bool {
+        pendingCropHold?.page == page
+    }
+
+    func isReplacementReadyForHold(page: UInt32, pageLayers: [UInt32: CALayer]) -> Bool {
+        guard let hold = pendingCropHold, hold.page == page, let crop = model?.crop, crop.previewReady else {
+            return false
+        }
+        let genChanged = crop.overrideGen != hold.prevOverrideGen
+        let boxChanged = crop.pdfVisibleBox != hold.prevPdfBox
+        let boundsChanged = pageLayers[page].map { $0.bounds != hold.prevBounds } ?? false
+        return genChanged || boundsChanged || (boxChanged && hold.prevOverrideGen == 0)
+    }
+
+    func cropCursor(atDocument point: NSPoint, pageLayers: [UInt32: CALayer], documentView: NSView) -> String {
+        guard let crop = model?.crop, crop.active, let pageLayer = pageLayers[crop.page], let docLayer = documentView.layer else {
+            return "crosshair"
+        }
+        let pt = docLayer.convert(point, to: pageLayer)
+        let base = TextEditorCanvasLayer.cgRect(crop.visibleRect)
+        let hitR: CGFloat = 14.0
+        let handles: [CGPoint] = [
+            CGPoint(x: base.minX, y: base.minY),
+            CGPoint(x: base.midX, y: base.minY),
+            CGPoint(x: base.maxX, y: base.minY),
+            CGPoint(x: base.maxX, y: base.midY),
+            CGPoint(x: base.maxX, y: base.maxY),
+            CGPoint(x: base.midX, y: base.maxY),
+            CGPoint(x: base.minX, y: base.maxY),
+            CGPoint(x: base.minX, y: base.midY),
+        ]
+        if handles.contains(where: { hypot(pt.x - $0.x, pt.y - $0.y) <= hitR }) {
+            return "crosshair"
+        }
+        if base.contains(pt) {
+            return "openhand"
+        }
+        return "crosshair"
+    }
+
+    private func refreshLiveCropLayer(page: UInt32, pageLayers: [UInt32: CALayer], docLayer: CALayer) {
+        guard let crop = model?.crop, crop.active, crop.page == page, let pageLayer = pageLayers[page] else { return }
+        lastDocLayer = docLayer
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        let overlay = cropLayer ?? {
+            let made = CropLiveOverlayLayer()
+            docLayer.addSublayer(made)
+            cropLayer = made
+            return made
+        }()
+        if overlay.superlayer !== docLayer {
+            overlay.removeFromSuperlayer()
+            docLayer.addSublayer(overlay)
+        }
+        cropLayerPage = page
+
+        let isDragging = cropDrag?.page == page
+        let isHolding = !isDragging && pendingCropHold?.page == page
+        var liveRect: CGRect?
+        var shiftDelta: CGPoint?
+        if let cd = cropDrag, cd.page == page {
+            switch cd.mode {
+            case .shift:
+                liveRect = cd.startRect
+                shiftDelta = CGPoint(x: cd.currentRect.minX - cd.startRect.minX, y: cd.currentRect.minY - cd.startRect.minY)
+            case .handle:
+                liveRect = cd.currentRect
+            }
+        } else if let hold = pendingCropHold, hold.page == page {
+            liveRect = hold.liveRect
+            shiftDelta = hold.shiftDelta
+        }
+        onLiveTileShift?(page, shiftDelta)
+        overlay.update(
+            page: page,
+            pageLayer: pageLayer,
+            docLayer: docLayer,
+            allPageLayers: pageLayers,
+            crop: crop,
+            liveRect: liveRect,
+            shiftDelta: shiftDelta,
+            isDragging: isDragging,
+            isHolding: isHolding,
+            mag: lastMag,
+            backing: lastBacking
+        )
+        CATransaction.commit()
+    }
+
+    /// Called by `PageArea` when stale tiles detach on `page`, marking replacement in progress ONLY once
+    /// the fallback generation is no longer active (Astra Round 3 S1).
+    func notePageTileDetached(page: UInt32) {
+        guard var hold = pendingCropHold, hold.page == page else { return }
+        // Ignore any detach while `previewReady == false` (fallback generation still active).
+        if model?.crop?.previewReady == false { return }
+        hold.sawDetach = true
+        pendingCropHold = hold
     }
 
     func updateM5Drag(atDocument point: NSPoint, pageLayers: [UInt32: CALayer], documentView: NSView) -> Bool {
@@ -890,16 +994,13 @@ final class TextEditorCanvasLayer: CALayer {
             }
             cd.currentRect = r
             cropDrag = cd
-            if let layer = layers[cd.page] {
-                layer.liveCropRect = r
-                layer.setNeedsDisplay()
-            }
+            refreshLiveCropLayer(page: cd.page, pageLayers: pageLayers, docLayer: docLayer)
             return true
         }
         return false
     }
 
-    func endM5Drag() -> Bool {
+    func endM5Drag(pageLayers: [UInt32: CALayer], docLayer: CALayer?) -> Bool {
         if let pd = placeDrag {
             placeDrag = nil
             if let layer = layers[pd.page] {
@@ -918,26 +1019,54 @@ final class TextEditorCanvasLayer: CALayer {
         }
         if let cd = cropDrag {
             cropDrag = nil
-            if let layer = layers[cd.page] {
-                layer.liveCropRect = nil
-                layer.setNeedsDisplay()
+            guard let crop = model?.crop, crop.active, crop.tabId == cd.tabId, crop.page == cd.page else {
+                releaseCropHold(pageLayers: pageLayers, docLayer: docLayer)
+                onLiveTileShift?(cd.page, nil)
+                return true
             }
-            guard let crop = model?.crop, crop.active, crop.tabId == cd.tabId, crop.page == cd.page else { return true }
+            let curBounds = pageLayers[cd.page]?.bounds ?? .zero
+            // Protected tabs intentionally skip disk previews (Rule 5), so never hold a shift/veil after release (Astra S2).
+            let allowHold = !crop.protectedTab
             switch cd.mode {
             case .shift:
                 let dx = cd.currentRect.minX - cd.startRect.minX
                 let dy = cd.currentRect.minY - cd.startRect.minY
                 if abs(dx) >= 1.0 || abs(dy) >= 1.0 {
+                    if allowHold {
+                        nextHoldId &+= 1
+                        let hid = nextHoldId
+                        pendingCropHold = (hid, cd.tabId, cd.page, crop.pdfVisibleBox, crop.overrideGen, curBounds, lastMag, cd.startRect, CGPoint(x: dx, y: dy), false, false, CACurrentMediaTime() + 1.5)
+                        scheduleCropHoldExpiry(holdId: hid, page: cd.page)
+                    } else {
+                        releaseCropHold()
+                        onLiveTileShift?(cd.page, nil)
+                    }
                     let csv = String(format: "%.2f,%.2f", dx, dy)
                     _ = core.act(action: .textEdit(op: "crop_shift", text: csv, x: Double(cd.tabId), y: Double(cd.page), flags: 1))
+                } else {
+                    releaseCropHold()
+                    onLiveTileShift?(cd.page, nil)
                 }
             case .handle:
                 let r = cd.currentRect
                 if abs(r.minX - cd.startRect.minX) >= 1.0 || abs(r.minY - cd.startRect.minY) >= 1.0
                     || abs(r.maxX - cd.startRect.maxX) >= 1.0 || abs(r.maxY - cd.startRect.maxY) >= 1.0 {
+                    if allowHold {
+                        nextHoldId &+= 1
+                        let hid = nextHoldId
+                        pendingCropHold = (hid, cd.tabId, cd.page, crop.pdfVisibleBox, crop.overrideGen, curBounds, lastMag, r, nil, false, false, CACurrentMediaTime() + 1.5)
+                        scheduleCropHoldExpiry(holdId: hid, page: cd.page)
+                    } else {
+                        releaseCropHold()
+                    }
                     let csv = String(format: "%.2f,%.2f,%.2f,%.2f", r.minX, r.minY, r.maxX, r.maxY)
                     _ = core.act(action: .textEdit(op: "crop_set_box", text: csv, x: Double(cd.tabId), y: Double(cd.page), flags: 1))
+                } else {
+                    releaseCropHold()
                 }
+            }
+            if let doc = docLayer ?? lastDocLayer {
+                refreshLiveCropLayer(page: cd.page, pageLayers: pageLayers, docLayer: doc)
             }
             return true
         }
@@ -963,7 +1092,12 @@ final class TextEditorCanvasLayer: CALayer {
         let raw = textEditorOverlayJson(core: core)
         guard let data = raw.data(using: .utf8),
               let next = try? JSONDecoder().decode(TextEditorOverlayModel.self, from: data)
-        else { return }
+        else {
+            // Fail closed: clear stale overlays & live transforms if decode ever fails (Astra S4).
+            clear()
+            model = nil
+            return
+        }
 
         if (!next.active && next.committedOverlays.isEmpty) || next.tabId != lastTabId || next.page != lastPage {
             fonts.clear()
@@ -978,6 +1112,37 @@ final class TextEditorCanvasLayer: CALayer {
         // B1: Cancel any in-flight crop or text-box drag immediately if mode/tool/tab/page changes.
         if let cd = cropDrag, next.crop?.active != true || next.crop?.tabId != cd.tabId || next.crop?.page != cd.page {
             cropDrag = nil
+            onLiveTileShift?(cd.page, nil)
+        }
+        let curMag = max(scrollView.magnification, 0.01)
+        if var hold = pendingCropHold {
+            let expired = CACurrentMediaTime() >= hold.expiresAt
+            let zoomed = abs(curMag - hold.startMag) > 0.001
+            let wrongTarget = next.crop?.active != true || next.crop?.tabId != hold.tabId || next.crop?.page != hold.page
+            let ready = next.crop?.previewReady ?? true
+            let covered = next.crop?.tilesCovered ?? true
+            let genChanged = next.crop.map { $0.overrideGen != hold.prevOverrideGen } ?? true
+            let boxChanged = next.crop.map { $0.pdfVisibleBox != hold.prevPdfBox } ?? true
+            let boundsChanged = pageLayers[hold.page].map { $0.bounds != hold.prevBounds } ?? false
+            if !ready && !genChanged {
+                // Replacement preview is still building while fallback preview remains active; ignore any unrelated
+                // tile churn until the new preview generation actually installs (Astra S1).
+                hold.sawDetach = false
+                hold.tileArrived = false
+                pendingCropHold = hold
+            }
+            // Release on explicit cancellation (`zoomed || wrongTarget`), on exact visible-cell coverage of the
+            // matching replacement generation, OR on expiry ONLY when idle (`ready && covered` — refused/no-op/failed
+            // crop with nothing still building or rendering; Astra Round 6 S1).
+            if zoomed
+                || wrongTarget
+                || (expired && ready && covered)
+                || (ready && covered && genChanged && hold.sawDetach)
+                || (ready && covered && boxChanged && hold.sawDetach && hold.prevOverrideGen == 0)
+                || (ready && covered && boundsChanged)
+            {
+                releaseCropHold()
+            }
         }
         if let pd = placeDrag, !next.placeBoxMode || next.tabId != pd.tabId || next.page != pd.page {
             placeDrag = nil
@@ -985,6 +1150,8 @@ final class TextEditorCanvasLayer: CALayer {
         model = next
         lastVersion = next.version
         lastDraftBlockId = nextDraftId
+        lastMag = max(scrollView.magnification, 0.01)
+        lastBacking = CGFloat(max(backing, 1.0))
 
         if inputView.superview !== documentView {
             documentView.addSubview(inputView)
@@ -1017,16 +1184,29 @@ final class TextEditorCanvasLayer: CALayer {
         if next.active && (!next.blocks.isEmpty || next.draft != nil || next.placeBoxMode) {
             neededPages.insert(next.page)
         }
-        if let crop = next.crop, crop.active {
-            neededPages.insert(crop.page)
-        }
         var committedByPage: [UInt32: [TextCommittedOverlay]] = [:]
         for ov in next.committedOverlays {
             neededPages.insert(ov.page)
             committedByPage[ov.page, default: []].append(ov)
         }
 
-        // Remove stale layers from pages that no longer need overlays.
+        // GPU Crop Overlay layer in document coordinates (zero CPU bitmap allocation, never unmasks pageLayer — Astra S3/S4).
+        let cropPage: UInt32? = (next.crop?.active == true) ? next.crop?.page : nil
+        if let cp = cropPage, pageLayers[cp] != nil, let docLayer = documentView.layer {
+            if let prev = cropLayerPage, prev != cp {
+                onLiveTileShift?(prev, nil)
+            }
+            refreshLiveCropLayer(page: cp, pageLayers: pageLayers, docLayer: docLayer)
+        } else {
+            if let prev = cropLayerPage {
+                onLiveTileShift?(prev, nil)
+            }
+            cropLayer?.removeFromSuperlayer()
+            cropLayer = nil
+            cropLayerPage = nil
+        }
+
+        // Remove stale text bitmap layers from pages that no longer need text overlays.
         for (page, layer) in layers where !neededPages.contains(page) || pageLayers[page] == nil {
             layer.removeFromSuperlayer()
             layers.removeValue(forKey: page)
@@ -1043,9 +1223,8 @@ final class TextEditorCanvasLayer: CALayer {
             guard let parent = pageLayers[page], let docLayer = documentView.layer else { continue }
             let pageBlocks = (next.active && page == next.page) ? next.blocks : []
             let pageDraft = (next.active && page == next.page) ? next.draft : nil
-            let pageCrop = (next.crop?.active == true && next.crop?.page == page) ? next.crop : nil
             let pageCommitted = committedByPage[page] ?? []
-            let useFullPage = pageCrop != nil || (next.placeBoxMode && page == next.page)
+            let useFullPage = next.placeBoxMode && page == next.page
 
             let contentRect = useFullPage
                 ? parent.bounds
@@ -1115,8 +1294,8 @@ final class TextEditorCanvasLayer: CALayer {
             layer.blocks = pageBlocks
             layer.draft = pageDraft
             layer.committed = pageCommitted
-            layer.crop = pageCrop
-            layer.liveCropRect = (cropDrag?.page == page) ? cropDrag?.currentRect : nil
+            layer.crop = nil
+            layer.liveCropRect = nil
             layer.livePlaceRect = (placeDrag?.page == page) ? placeDrag?.currentRect : nil
             layer.resolvedFonts = resolvedFonts
             layer.setNeedsDisplay()
@@ -1162,8 +1341,22 @@ final class TextEditorCanvasLayer: CALayer {
     }
 
     func clear() {
+        cancelCropHoldTimer()
         for layer in layers.values { layer.removeFromSuperlayer() }
         layers.removeAll()
+        if let prev = cropLayerPage {
+            onLiveTileShift?(prev, nil)
+        }
+        if let hold = pendingCropHold {
+            onLiveTileShift?(hold.page, nil)
+            onReleaseCropHold?(hold.page)
+        }
+        cropLayer?.removeFromSuperlayer()
+        cropLayer = nil
+        cropLayerPage = nil
+        pendingCropHold = nil
+        cropDrag = nil
+        placeDrag = nil
         lastFrames.removeAll()
         lastVersion = 0
         lastTabId = 0
@@ -1174,6 +1367,17 @@ final class TextEditorCanvasLayer: CALayer {
 
     func hidePage(_ page: UInt32) {
         layers.removeValue(forKey: page)?.removeFromSuperlayer()
+        if cropLayerPage == page {
+            cropLayer?.removeFromSuperlayer()
+            cropLayer = nil
+            cropLayerPage = nil
+        }
+        if pendingCropHold?.page == page {
+            cancelCropHoldTimer()
+            pendingCropHold = nil
+            onReleaseCropHold?(page)
+        }
+        onLiveTileShift?(page, nil)
         lastFrames.removeValue(forKey: page)
     }
 

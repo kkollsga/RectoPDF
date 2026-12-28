@@ -4,7 +4,7 @@ use crate::record::{self, FindRecord, ViewRecord};
 use crate::{Paper, ViewSettings};
 use serde::{Deserialize, Serialize};
 
-/// Active tool inside Edit Mode (`recto edit tool pages|text|crop`).
+/// Active tool inside Edit Mode (`recto edit tool pages|text|crop|insert`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum EditTool {
@@ -12,16 +12,18 @@ pub enum EditTool {
     Pages,
     Text,
     Crop,
+    Insert,
 }
 
 impl EditTool {
-    pub const WORDS: &'static [&'static str] = &["pages", "text", "crop"];
+    pub const WORDS: &'static [&'static str] = &["pages", "text", "crop", "insert"];
 
     pub fn name(self) -> &'static str {
         match self {
             Self::Pages => "pages",
             Self::Text => "text",
             Self::Crop => "crop",
+            Self::Insert => "insert",
         }
     }
 
@@ -30,6 +32,7 @@ impl EditTool {
             "pages" => Some(Self::Pages),
             "text" => Some(Self::Text),
             "crop" => Some(Self::Crop),
+            "insert" => Some(Self::Insert),
             _ => None,
         }
     }

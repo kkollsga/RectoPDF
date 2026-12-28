@@ -46,7 +46,7 @@ impl TryFrom<line::EditTool> for EditTool {
             AgentError::new(
                 Code::USAGE,
                 format!(
-                    "`{}` isn't an edit tool. Choose `pages`, `text`, or `crop`.",
+                    "`{}` isn't an edit tool. Choose `pages`, `text`, `crop`, or `insert`.",
                     recto_core::clean_line(&line.tool)
                 ),
                 exit::USAGE,
@@ -130,16 +130,21 @@ pub(crate) const ROWS_EDIT_TOOL: &[Spec] = &[Spec {
     tag: "edit_tool",
     group: GROUP_EDIT,
     access: Access::At(Level::Control),
-    summary: "Selects the active tool inside Edit Mode: `pages` (sidebar page organization), `text` (in-place text editing), or `crop` (lossless page box crop/uncrop). Switching to `text` or `crop` enables Edit Mode if it was off.",
+    summary: "Selects the active tool inside Edit Mode: `pages` (sidebar page organization), `text` (in-place text editing), `crop` (lossless page box crop/uncrop), or `insert` (text box, blank page, image, paste). Switching away from `pages` enables Edit Mode if it was off.",
     args: &[Arg {
         key: "tool",
         flag: None,
         kind: Kind::Choice(SessionEditTool::WORDS),
         required: true,
-        help: "`pages`, `text`, or `crop`.",
+        help: "`pages`, `text`, `crop`, or `insert`.",
     }],
     data: "`{ tool, edit_mode, changed }`: the active edit tool, whether edit mode is on, and whether that changed.",
-    examples: &["recto edit tool pages", "recto edit tool text", "recto edit tool crop"],
+    examples: &[
+        "recto edit tool pages",
+        "recto edit tool text",
+        "recto edit tool crop",
+        "recto edit tool insert",
+    ],
     ..BASE
 }];
 

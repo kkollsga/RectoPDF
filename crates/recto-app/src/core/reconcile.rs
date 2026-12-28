@@ -333,7 +333,7 @@ pub fn reconcile(inner: &Inner, synced: &mut Synced, events: &mut Vec<Event>) {
     } else {
         Vec::new()
     };
-    let editor_changed = sync_page_editor(&inner.tools, &inner.host, &inner.keys, &inner.core, &mut facts, paper, &reading_engine, events);
+    let editor_changed = panes_changed | sync_page_editor(&inner.tools, &inner.host, &inner.keys, &inner.core, &mut facts, paper, &reading_engine, events);
     let model = crate::reader_view(
         &facts,
         crate::Surfaces {

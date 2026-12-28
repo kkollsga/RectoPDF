@@ -87,7 +87,7 @@ pub fn page_editor_take_clipboard_offer(core: &Arc<AppCore>) -> Option<PageClipb
 
 #[uniffi::export]
 pub fn text_editor_overlay_json(core: &Arc<AppCore>) -> String {
-    core.inner.tools.text_editor().overlay_json()
+    recto_app::text_editor::overlay_json_for_engine(core.inner.tools.text_editor(), &core.inner.panes.reading_engine(&core.inner.engine))
 }
 
 #[uniffi::export]
