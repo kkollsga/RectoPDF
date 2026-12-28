@@ -15,6 +15,7 @@ The owner's product rules and one-off decisions, in their words, with the date. 
   - "And ad snapping when moving an object, to edges of the paper and centered. The dotted orange outline should move live as well"
   - "And the dotted outline should be visible even outside the crop"
   - "Resizing crop should also snap to the orange edges, add a small message showing what it snaps to"
+- **Unsaved tab marker with click-to-save (2026-12-28).** Owner: "when there are unsaved changes, mark with a small marker on the tab. Clicking the icon should trigger a save". Any tab with unsaved session edits or an active dirty in-place text draft displays a small unsaved marker on its sidebar tab row; clicking that marker saves that specific tab (without switching tabs) via the one `Save` command executor.
 
 ## Copies of a document, and removal (2026-11-29)
 - **Removal was overthought.** Told what removal involves, the owner: "I thought removal was a simple task. Why is it so difficult?", then "I really think we are overthinking this. We constantly want to look for efficient solutions. For instance if the system crashes while deleting, what would the os typically do on next boot?", and, told that the copies are spread over about ten stores: "This seems like the true issue. Isn't there a way to reduce number of copies? Seems inefficient to constantly copy the data".

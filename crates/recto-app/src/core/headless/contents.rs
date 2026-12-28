@@ -217,6 +217,7 @@ fn host_row(entry: &crate::ContentsEntry) -> crate::SidebarRow {
         expandable: entry.expandable,
         expanded: entry.expanded,
         in_comparison: false,
+        edited: false,
     }
 }
 

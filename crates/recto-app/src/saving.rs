@@ -116,13 +116,19 @@ pub fn save_from_gate(path: &std::path::Path, known: Option<FileStamp>) -> Resul
     }
 }
 
+struct SaveProblemState {
+    problem: Option<SaveProblem>,
+    problem_panel: Option<SavePanelModel>,
+    pending_save_as: Option<SavePanelModel>,
+}
+
 /// The app's side of saving that the window draws: how many saves are running, a problem waiting to be answered, and what's known of the tab showing's signatures.
 pub struct SaveUi {
     pub running: AtomicU32,
     /// Saves queued in the person lane or actively running on their worker thread (blocks opening new
     /// in-place text drafts during Save so origin renumbering cannot invalidate them — Astra M4 R6 #2).
     pub queued: AtomicU32,
-    problem: Mutex<Option<SaveProblem>>,
+    problem: Mutex<Option<Box<SaveProblemState>>>,
     /// What's known of the signatures of the last few files asked about, each as of a version, newest last. Looked at once a version, on a thread of its own, as it
     /// reads the whole file. At most [`SIGNATURE_LOOKS`] are kept.
     signature: Arc<Mutex<Vec<(TabId, FileStamp, recto_core::save::SignatureFacts)>>>,
@@ -330,12 +336,61 @@ impl SaveUi {
         .to_string()
     }
 
+    /// Whether any save is currently queued or running (prevents duplicate saves from rapid tab-marker clicks).
+    #[must_use]
+    pub fn is_busy(&self) -> bool {
+        self.running.load(Ordering::SeqCst) > 0 || self.queued.load(Ordering::SeqCst) > 0
+    }
+
     pub fn problem(&self) -> Option<SaveProblem> {
-        crate::lock(&self.problem).clone()
+        crate::lock(&self.problem).as_ref().and_then(|s| s.problem.clone())
     }
 
     pub fn set_problem(&self, problem: Option<SaveProblem>) {
-        *crate::lock(&self.problem) = problem;
+        self.set_problem_with_panel(problem, None);
+    }
+
+    /// Stores a failed save's problem alert alongside the failing tab's Save As panel model so clicking
+    /// "Save As…" from an inactive tab's save-problem sheet targets that tab rather than `shown_tab`.
+    /// Fails closed if a Save As offer has no resolved target panel (e.g. the tab closed before the failure — Astra B2).
+    pub fn set_problem_with_panel(&self, problem: Option<SaveProblem>, panel: Option<SavePanelModel>) {
+        let mut slot = crate::lock(&self.problem);
+        *slot = problem.map(|mut p| {
+            if p.save_as_title.is_some() && panel.is_none() {
+                p.save_as_title = None;
+            }
+            Box::new(SaveProblemState {
+                problem: Some(p),
+                problem_panel: panel,
+                pending_save_as: None,
+            })
+        });
+    }
+
+    /// Answers the active save-problem sheet: clears the problem, and if `choose_save_as` is true and the
+    /// problem offered Save As, preserves its tab-pinned `SavePanelModel` for `Inner::save_panel()` and returns `true`.
+    pub fn answer_problem(&self, choose_save_as: bool) -> bool {
+        let mut slot = crate::lock(&self.problem);
+        let Some(state) = slot.as_mut() else { return false };
+        let offered_save_as = state.problem.as_ref().is_some_and(|p| p.save_as_title.is_some());
+        let save_as = choose_save_as && offered_save_as;
+        state.problem = None;
+        if save_as {
+            state.pending_save_as = state.problem_panel.take();
+        } else {
+            *slot = None;
+        }
+        save_as
+    }
+
+    /// Consumes a tab-pinned `SavePanelModel` promoted by [`Self::answer_problem`], if any.
+    pub fn take_pending_save_as(&self) -> Option<SavePanelModel> {
+        let mut slot = crate::lock(&self.problem);
+        let panel = slot.as_mut().and_then(|s| s.pending_save_as.take());
+        if slot.as_ref().is_some_and(|s| s.problem.is_none() && s.pending_save_as.is_none()) {
+            *slot = None;
+        }
+        panel
     }
 }
 

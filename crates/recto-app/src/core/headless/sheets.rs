@@ -43,7 +43,11 @@ fn a_save_problem_carries_its_words_and_each_answer_acts_as_before() {
     app.settle();
     assert!(app.reader().sheet.is_none(), "answered, so gone");
     // A problem where a copy helps offers Save As, and choosing it opens the panel.
-    app.core().tools.save_ui().set_problem(Some(words.clone()));
+    let pinned_panel = app.core().save_panel();
+    app.core()
+        .tools
+        .save_ui()
+        .set_problem_with_panel(Some(words.clone()), Some(pinned_panel.clone()));
     app.send(crate::queue::CoreCall::Reconcile);
     app.settle();
     let problem = app.reader().sheet.expect("the second problem is showing");
@@ -57,7 +61,7 @@ fn a_save_problem_carries_its_words_and_each_answer_acts_as_before() {
     assert_eq!(answer(&app, 0), HostAction::None);
     app.settle();
     assert!(app.reader().sheet.is_none());
-    app.core().tools.save_ui().set_problem(Some(words));
+    app.core().tools.save_ui().set_problem_with_panel(Some(words), Some(pinned_panel));
     app.send(crate::queue::CoreCall::Reconcile);
     app.settle();
     assert_eq!(answer(&app, 1), HostAction::ShowSavePanel);

@@ -11,7 +11,15 @@ extension QAChannel {
             controller?.sidebar.compareClickRow(Int(value) ?? 0)
             return true
         case "click_row":
-            if value == "note" { controller?.sidebar.clickNote() } else if value.hasPrefix("fold:") { controller?.sidebar.clickFold(Int(value.dropFirst(5)) ?? -1) } else { controller?.sidebar.clickRow(Int(value) ?? 0) }
+            if value == "note" {
+                controller?.sidebar.clickNote()
+            } else if value.hasPrefix("fold:") {
+                controller?.sidebar.clickFold(Int(value.dropFirst(5)) ?? -1)
+            } else if value.hasPrefix("save:") {
+                controller?.sidebar.clickTabSave(Int(value.dropFirst(5)) ?? -1)
+            } else {
+                controller?.sidebar.clickRow(Int(value) ?? 0)
+            }
             return true
         case "contents_scroll":
             controller?.sidebar.userScrollContents(toRow: Int(value) ?? 0)
@@ -101,6 +109,7 @@ extension QAChannel {
             "sidebar_width": sidebar.view.frame.width,
             "focus_view": delegate.core.focusView(),
             "sidebar_rows": sidebar.rowCount,
+            "unsaved_tabs": sidebar.unsavedTabEntries,
             "reveal": sidebar.revealReport(),
             "contents": sidebar.contentsReport(),
             "palette": sidebar.palette.report(),

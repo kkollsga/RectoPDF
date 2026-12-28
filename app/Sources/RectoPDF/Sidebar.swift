@@ -8,6 +8,8 @@ class SidebarCell: NSView {
     let chevron = TextLine()
     /// A contents row's fold, on the left of its name, with the pointer in the sidebar.
     let fold = TextLine()
+    /// Small clickable unsaved-changes marker on a tab row (owner, 2026-12-28).
+    let saveMarker = TabSaveMarkerButton(frame: .zero)
     let pill = CALayer()
     let railLine = CALayer()
     let railFill = CALayer()
@@ -28,16 +30,26 @@ class SidebarCell: NSView {
         pill.cornerRadius = 7
         railDot.cornerRadius = 3.5
         for label in [name, pageNumber, chevron, fold] { addSubview(label) }
+        saveMarker.isHidden = true
+        saveMarker.onSave = { [weak self] in
+            guard let self, let tab = self.row?.tab, tab != 0 else { return }
+            self.savePressed?(tab)
+        }
+        addSubview(saveMarker)
     }
 
     @available(*, unavailable) required init?(coder: NSCoder) { fatalError() }
 
     /// What goes beside a name when something's wrong with its file. Rust's.
     var noticeMark = ""
+    /// Tooltip & VoiceOver label for a tab row's clickable unsaved marker. Rust's.
+    var tabSaveTooltip = ""
     /// The words for a contents row's fold action, Rust's, or nothing for a row with none.
     @MainActor static var foldActionName: ((SidebarRow) -> String?)?
     /// What the fold action does: what a click on the fold does.
     var foldPressed: (() -> Void)?
+    /// What clicking a tab row's unsaved marker does: saves that specific tab via Rust.
+    var savePressed: ((UInt32) -> Void)?
 
     func show(row: SidebarRow, foldedActive: Bool, hovered: Bool) {
         self.row = row
@@ -83,6 +95,9 @@ class SidebarCell: NSView {
         pageNumber.isHidden = isTab || !hovered || row.page == nil
         chevron.set(folded ? "›" : "⌄", font: .systemFont(ofSize: 14, weight: .medium), color: Theme.textQuiet.ns, alignment: .center)
         chevron.isHidden = !(active && hovered)
+        let showSave = isTab && row.edited
+        saveMarker.isHidden = !showSave
+        if showSave { saveMarker.configure(tooltip: tabSaveTooltip) }
         // Owner, 2026-11-07: "there should be a collapse toggle button for sections with sub chapters on the left side of the headers". Calm at rest, as every detail in the sidebar is: it comes with the pointer.
         fold.set(row.expanded ? "⌄" : "›", font: .systemFont(ofSize: 12, weight: .medium), color: Theme.textQuiet.ns, alignment: .center)
         fold.isHidden = !(row.kind == .contents && row.expandable && hovered)
@@ -105,6 +120,11 @@ class SidebarCell: NSView {
         guard let row, row.kind == .contents, row.expandable else { return false }
         let indent = 40 + CGFloat(min(Int(row.depth), 5)) * 14
         return point.x >= indent - 19 && point.x < indent - 1
+    }
+
+    /// Whether a point in this cell is over its clickable unsaved-changes save marker (suppresses truncated-name reveal — Astra S4).
+    func isOnSaveMarker(_ point: NSPoint) -> Bool {
+        !saveMarker.isHidden && saveMarker.frame.contains(point)
     }
 
     /// The colour its name is drawn in now, which the full name on hover takes too.
@@ -143,14 +163,26 @@ class SidebarCell: NSView {
         railFill.frame = NSRect(x: railX - 0.75, y: row.railFirst ? 4 : 0, width: 1.5, height: row.current ? height / 2 - (row.railFirst ? 4 : 0) : height - (row.railFirst ? 4 : 0))
         railDot.frame = NSRect(x: railX - 3.5, y: height / 2 - 3.5, width: 7, height: 7)
         let indent = isTab ? 18 : 40 + CGFloat(min(Int(row.depth), 5)) * 14
-        // Names get the whole row at rest. Page numbers and the chevron make room when they show.
-        let right = width - (hovered ? 44 : isTab ? 18 : 14)
+        let hasSave = !saveMarker.isHidden
+        let showChevron = !chevron.isHidden
+        // Names get the whole row at rest. Unsaved marker, page numbers and the chevron make room when they show.
+        let right: CGFloat = if isTab {
+            if hasSave && showChevron { width - 62 }
+            else if hasSave || showChevron { width - 40 }
+            else { width - 18 }
+        } else {
+            width - (hovered ? 44 : 14)
+        }
         let text = name.size()
         name.frame = NSRect(x: indent, y: floor((height - text.height) / 2), width: max(min(text.width, right - indent), 20), height: text.height)
         let digits = pageNumber.size()
         pageNumber.frame = NSRect(x: width - 58, y: floor((height - digits.height) / 2), width: 40, height: digits.height)
         let mark = chevron.size()
-        chevron.frame = NSRect(x: width - 42, y: floor((height - mark.height) / 2), width: 24, height: mark.height)
+        let chevronX: CGFloat = hasSave && showChevron ? width - 36 : width - 42
+        let chevronW: CGFloat = hasSave && showChevron ? 20 : 24
+        chevron.frame = NSRect(x: chevronX, y: floor((height - mark.height) / 2), width: chevronW, height: mark.height)
+        let saveX: CGFloat = showChevron ? width - 58 : width - 36
+        saveMarker.frame = NSRect(x: saveX, y: floor((height - 22) / 2), width: 22, height: 22)
         let foldMark = fold.size()
         fold.frame = foldPlace(indent: indent, height: height, markHeight: foldMark.height)
     }
@@ -297,36 +329,6 @@ final class ActiveTabCell: FlippedView {
     }
 }
 
-/// A shortened name in full, over its own row, as Finder and Mail do: past the sidebar's edge if it needs to, gone as the pointer leaves. It takes no clicks, and moves nothing.
-final class RevealLabel: FlippedView {
-    let label = TextLine()
-
-    override init(frame: NSRect) {
-        super.init(frame: frame)
-        wantsLayer = true
-        layer?.cornerRadius = 5
-        layer?.borderWidth = 0.5
-        addSubview(label)
-    }
-
-    @available(*, unavailable) required init?(coder: NSCoder) { fatalError() }
-
-    override func hitTest(_ point: NSPoint) -> NSView? { nil }
-
-    func show(_ text: String, font: NSFont, color: NSColor, over place: NSRect, room: CGFloat) {
-        layer?.backgroundColor = Theme.pill.cg
-        layer?.borderColor = Theme.hairline.cg
-        // In the row's own colour (owner, 2026-11-07: "the expanded name should have the color of the title").
-        label.set(text, font: font, color: color, wraps: true)
-        let padding: CGFloat = 4
-        let width = room - place.minX - padding * 2
-        let size = label.size(width: max(width, 40))
-        label.frame = NSRect(x: padding, y: 2, width: size.width + 1, height: size.height)
-        frame = NSRect(x: place.minX - padding, y: place.minY - 2, width: size.width + 1 + padding * 2, height: size.height + 4)
-        isHidden = false
-    }
-}
-
 /// The tabs, with the active tab's contents under it in a scrolling area of their own, whose height Rust decides. Both are tables with reused rows, and contents rows are fetched for what's on screen, so a thousand tabs or a 10,000-entry outline cost what fills the sidebar.
 /// The tabs' table. A control-click on a Mac is a right-click unless something takes it, and AppKit can turn it into one before the table's action: here it's the owner's way to compare (2026-11-08: "Ctrl clicking more then one pdf should enable comparison view"), so it's taken first and said by row.
 final class TabTable: NSTableView {
@@ -398,6 +400,7 @@ final class ContentsTable: NSTableView {
     var beforePaste: (() -> Void)?
     private let core: AppCore
     private let noticeMark: String
+    private let tabSaveTooltip: String
     private(set) var model = SidebarView(tabsVersion: 0, tabCount: 0, activeIndex: nil, contentsCount: 0, contentsVersion: 0, contentsChangedFrom: 0, contentsRemoved: 0, contentsInserted: 0, contentsPlaceShift: 0, contentsCurrent: nil, tocOpen: false, edited: false, undoneOwnerSteps: false, contentsNote: nil)
     /// The tabs, pulled only when their version moves.
     private(set) var tabs: [SidebarRow] = []
@@ -430,6 +433,7 @@ final class ContentsTable: NSTableView {
     init(core: AppCore, strings: AppStrings, isQuiet: Bool) {
         self.core = core
         noticeMark = strings.noticeMark
+        tabSaveTooltip = strings.tabSaveTooltip
         revealDelay = core.limits().revealDelaySeconds
         palette = PalettePane(core: core)
         find = FindPane(core: core)
@@ -745,6 +749,12 @@ final class ContentsTable: NSTableView {
         }
         let row = table.row(at: table.convert(point, from: nil))
         guard row >= 0 else { return nil }
+        if let view = table.view(atColumn: 0, row: row, makeIfNecessary: false) {
+            let cell = (view as? ActiveTabCell)?.tab ?? view as? SidebarCell
+            if let cell, cell.isOnSaveMarker(cell.convert(point, from: nil)) {
+                return nil
+            }
+        }
         if let active = activeIndex, row > active, tocShown { return row + Int(model.contentsCount) }
         return row
     }
@@ -919,6 +929,39 @@ final class ContentsTable: NSTableView {
     private func tapTab(_ row: Int) {
         guard row >= 0, row < tabs.count else { return }
         _ = core.act(action: .row(row: tabs[row], adding: false))
+    }
+
+    private func saveTab(_ tabId: UInt32) {
+        guard tabId != 0 else { return }
+        _ = core.act(action: .menu(id: "tab.save:\(tabId)"))
+    }
+
+    /// Clicks the visible unsaved marker on visual sidebar row `row` (for `recto qa click-row save:<row>`).
+    func clickTabSave(_ row: Int) {
+        guard row >= 0 else { return }
+        let tabIndex: Int
+        if tocShown, let active = activeIndex, row > active {
+            let inContents = row - active - 1
+            guard inContents >= Int(model.contentsCount) else { return }
+            tabIndex = row - Int(model.contentsCount)
+        } else {
+            tabIndex = row
+        }
+        guard tabIndex >= 0, tabIndex < tabs.count else { return }
+        let view = table.view(atColumn: 0, row: tabIndex, makeIfNecessary: true)
+        let cell = (view as? ActiveTabCell)?.tab ?? view as? SidebarCell
+        if let marker = cell?.saveMarker, !marker.isHidden {
+            marker.performClick(nil)
+        }
+    }
+
+    /// Visual sidebar row indices and tab IDs for tab rows currently displaying an unsaved marker (Rust filters protected tabs — Astra B1 + S3).
+    var unsavedTabEntries: [[String: Any]] {
+        tabs.enumerated().compactMap { idx, row in
+            guard row.kind == .tab, row.edited else { return nil }
+            let visualRow = tocShown && activeIndex.map({ idx > $0 }) == true ? idx + Int(model.contentsCount) : idx
+            return ["row": visualRow, "tab": Int(row.tab)]
+        }
     }
 
     private func tapContents(_ row: Int) {
@@ -1169,6 +1212,8 @@ final class ContentsTable: NSTableView {
             lastHold = (row, contentsHeight, held != nil)
             holder.showNote(!showingPages && model.tocOpen ? model.contentsNote : nil, height: layout.noteHeight, hovered: hoveredRow != nil)
             holder.note.clicked = { [weak self] in self?.clickNote() }
+            holder.tab.tabSaveTooltip = tabSaveTooltip
+            holder.tab.savePressed = { [weak self] tabId in self?.saveTab(tabId) }
             holder.tab.show(row: tab, foldedActive: !model.tocOpen && !showingPages, hovered: hoveredRow != nil)
             return holder
         }
@@ -1183,6 +1228,10 @@ final class ContentsTable: NSTableView {
         let made = SidebarCell(frame: .zero)
         made.identifier = id
         made.noticeMark = noticeMark
+        made.tabSaveTooltip = tabSaveTooltip
+        if tableView === table {
+            made.savePressed = { [weak self] tabId in self?.saveTab(tabId) }
+        }
         if tableView === contentsTable {
             // Where the row is now, as cells are reused: the fold of what it shows.
             made.foldPressed = { [weak self, weak made] in

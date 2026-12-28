@@ -177,7 +177,7 @@ pub(super) fn check_drive_value(verb: &str, value: &str) -> Result<(), AgentErro
         "page_type" => value.len() <= crate::linking::MAX_TYPED_PAGE,
         "swipe" => value.parse::<f64>().is_ok_and(|delta| delta.is_finite() && delta.abs() <= 100.0),
         "hover" | "reveal" => value == "none" || row(),
-        "click_row" => value == "note" || value.strip_prefix("fold:").is_some_and(|row| row.parse::<u32>().is_ok()) || row(),
+        "click_row" => check_click_row(value) || row(),
         "contents_scroll" | "compare_click" | "find_click" => row(),
         "palette_type" => value.chars().count() <= 256,
         "palette_key" => one_of(&["up", "down", "return", "escape"]),
@@ -207,6 +207,13 @@ pub(super) fn check_drive_value(verb: &str, value: &str) -> Result<(), AgentErro
         return Ok(());
     }
     Err(bad(format!("`{}` isn't something `{}` takes.", cleaned(value), verb.replace('_', "-"))))
+}
+
+/// Non-numeric `click_row` targets: `"note"`, `"fold:<row>"`, or `"save:<row>"` (tab unsaved marker).
+fn check_click_row(value: &str) -> bool {
+    value == "note"
+        || value.strip_prefix("fold:").is_some_and(|row| row.parse::<u32>().is_ok())
+        || value.strip_prefix("save:").is_some_and(|row| row.parse::<u32>().is_ok())
 }
 
 /// What a `qa shot` may write: a new `.png`, outside the real home.

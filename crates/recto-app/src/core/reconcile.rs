@@ -221,7 +221,7 @@ pub fn reconcile(inner: &Inner, synced: &mut Synced, events: &mut Vec<Event>) {
     // One look at the session for the whole pass, so what's projected is of one moment: the places the page views moved first, then everything the window shows.
     let mut facts = inner.host.session.with_session(|session| {
         let mut jumps = said.take_in_at_the_look(session, synced, events);
-        let mut facts = crate::read(session, &held);
+        let mut facts = crate::model::read_with_draft(session, &held, inner.tools.text_editor().dirty_draft_tab());
         for snapshot in &mut facts.panes {
             snapshot.jump = places::jump_for(&mut jumps, snapshot.id);
         }
@@ -440,6 +440,7 @@ fn sync_page_editor(
         &host.session,
         events,
     );
+    let dirty_before = tools.text_editor().dirty_draft_tab();
     let text_changed = crate::text_editor::sync_from_reconcile(
         tools.text_editor(),
         tools.page_editor(),
@@ -450,6 +451,42 @@ fn sync_page_editor(
         paper.rgb(),
         tools.tool().is_on(),
     );
+    let dirty_after = tools.text_editor().dirty_draft_tab();
+    if dirty_after != dirty_before {
+        // Acquire the session lock at most ONCE (only for cleared `dirty_before`), locate the 1-2 affected
+        // tabs (O(1) fast-path via `active_index`), and mutate in-place via `Arc::make_mut` when unique (Astra S5).
+        let mut updates = [(0u32, false); 2];
+        let mut len = 0usize;
+        if let Some(d) = dirty_after {
+            updates[len] = (d.0, true);
+            len += 1;
+        }
+        if let Some(prev) = dirty_before.filter(|p| Some(*p) != dirty_after) {
+            updates[len] = (prev.0, host.session.with_session(|s| s.lists().is_edited(prev)));
+            len += 1;
+        }
+        let active_idx = facts.sidebar.view.active_index.map(|i| i as usize);
+        let mut slots = [(0usize, false); 2];
+        let mut slot_len = 0usize;
+        for &(tid, want) in &updates[..len] {
+            let found = active_idx
+                .filter(|&i| facts.sidebar.tabs.get(i).is_some_and(|r| r.tab == tid))
+                .or_else(|| facts.sidebar.tabs.iter().position(|r| r.tab == tid));
+            if let Some(idx) = found
+                && facts.sidebar.tabs[idx].edited != want
+            {
+                slots[slot_len] = (idx, want);
+                slot_len += 1;
+            }
+        }
+        if slot_len > 0 {
+            let tabs = Arc::make_mut(&mut facts.sidebar.tabs);
+            for &(idx, want) in &slots[..slot_len] {
+                tabs[idx].edited = want;
+            }
+            facts.sidebar.view.tabs_version = facts.sidebar.view.tabs_version.saturating_add(1);
+        }
+    }
     let box_changed = tools.text_editor().page_box.sync_from_reconcile(&host.session, keys, core, facts);
     page_changed || text_changed || box_changed
 }

@@ -341,6 +341,7 @@ Restoring::pub(in crate::core) fn new(record: &'a SessionRecord, real: Option<&'
 RowParts (pub struct, derives Clone, Copy)
 RowParts::pub fn arm_snapshot_once(&self) -> bool
 RowParts::pub fn can_save(&self) -> bool
+RowParts::pub fn can_save_tab(&self, tab: TabId) -> bool
 RowParts::pub fn cancel_print(&self)
 RowParts::pub fn cancel_snapshot_once(&self) -> bool
 RowParts::pub fn copy_selection(&self, anyway: bool)

@@ -125,6 +125,7 @@ fn only_the_persons_jump_to_a_place_chosen_by_itself_lets_a_withheld_place_go() 
                 expandable: entry.expandable,
                 expanded: entry.expanded,
                 in_comparison: false,
+                edited: false,
             },
             adding: false,
         });

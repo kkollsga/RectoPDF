@@ -428,3 +428,208 @@ fn assert_comparison_focus_both_panes(app: &HeadlessApp) {
         );
     }
 }
+
+/// Failure (owner, 2026-12-28): unsaved tab marker fails to appear on edited active/inactive/asleep tabs or
+/// dirty text drafts, clicking the marker switches tabs instead of saving that tab, clicking on an inactive
+/// read-only tab or retrying Save As opens Save As for the wrong tab, or a Control agent / release QA build
+/// can trigger tab save.
+#[test]
+fn unsaved_tab_marker_saves_target_tab_including_inactive_draft_readonly_and_guards_authority() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let disk = crate::testkit::headless::Disk::new();
+    let (a, b, ro) = (disk.pdf("alpha.pdf", 2), disk.pdf("beta.pdf", 2), disk.pdf("readonly.pdf", 2));
+    let app = disk.start();
+    app.open(&a);
+    app.open(&b);
+    app.settle();
+
+    let tab_row = |name: &str| app.tabs().into_iter().find(|r| r.text == name).unwrap_or_else(|| panic!("tab {name} missing"));
+    assert!(!tab_row("alpha").edited, "clean tab has no unsaved marker");
+    assert!(!tab_row("beta").edited, "clean tab has no unsaved marker");
+    assert!(tab_row("alpha").action.is_none(), "S5: tab marker must not allocate an action string");
+
+    // 1. Edit alpha, switch to beta, sleep alpha: alpha keeps its unsaved marker even while inactive & asleep!
+    let alpha_id = tab_row("alpha").tab;
+    let beta_id = tab_row("beta").tab;
+    app.person(&format!(r##"{{"cmd":"page_rotate","tab":"#{alpha_id}","pages":"1","degrees":90}}"##));
+    app.person(&format!(r##"{{"cmd":"tap","tab":"#{beta_id}"}}"##));
+    app.settle();
+    assert!(tab_row("alpha").edited, "inactive edited tab shows unsaved marker");
+    assert!(!tab_row("beta").edited, "clean active tab has no unsaved marker");
+    let slept = app
+        .agent(Level::Full, &format!(r##"{{"cmd":"session_sleep","tab":"#{alpha_id}"}}"##))
+        .expect("sleep alpha");
+    assert_eq!(slept["list_asleep"], true);
+    app.settle();
+    assert!(tab_row("alpha").edited, "asleep edited tab still shows unsaved marker");
+
+    // 2. Control-level agent CANNOT save via `palette --run tab.save:<id>` or `menu_rows::for_agent`.
+    assert!(
+        app.recto(Level::Control, &["palette", "--run", &format!("tab.save:{alpha_id}")]).is_err(),
+        "palette must not expose or run tab.save:<id> for Control"
+    );
+    match crate::core::menu_rows::for_agent(app.core(), &format!("tab.save:{alpha_id}"), |_, cmd| Ok(cmd)).expect("for_agent") {
+        crate::core::menu_rows::ForAgent::Command(cmd) => {
+            assert_eq!(
+                cmd.wire(),
+                recto_agent::Command::from(recto_agent::commands::saving::Save {
+                    tab: recto_agent::TabRef::Id(recto_session::TabId(alpha_id)),
+                    out: None,
+                    replace: false,
+                })
+                .wire(),
+                "tab.save:<id> must map to the exact Save command targeting that tab"
+            );
+        }
+        _ => panic!("tab.save:<id> must map to the single Save command for agents"),
+    }
+    assert!(crate::core::qa::qa_commits_text_draft("click_row", "save:0"));
+    assert!(crate::core::qa::is_text_draft_commit_item(&format!("tab.save:{alpha_id}")));
+
+    // 3. Clicking alpha's unsaved marker while beta is active saves alpha WITHOUT switching away from beta!
+    app.act(menu(&format!("tab.save:{alpha_id}")));
+    app.wait_until("inactive alpha saved via tab marker", || !tab_row("alpha").edited);
+    app.settle();
+    assert_eq!(app.reader().shown_tab, beta_id, "saving inactive tab must NOT switch active tab");
+    assert!(!tab_row("alpha").edited, "saved tab clears unsaved marker");
+    let saved_alpha = recto_core::save::open_for_save(&a).expect("reopen alpha");
+    let alpha_box = recto_core::page_box::inspect_page_box(&saved_alpha, 0).expect("inspect alpha p0");
+    assert_eq!(alpha_box.rotate_deg, 90, "alpha's rotation reached disk via tab-marker save");
+
+    // 4. Undoing back to clean clears the unsaved marker without saving.
+    app.person(&format!(r##"{{"cmd":"page_rotate","tab":"#{beta_id}","pages":"1","degrees":90}}"##));
+    app.settle();
+    assert!(tab_row("beta").edited);
+    app.act(menu("edit.undo"));
+    app.settle();
+    assert!(!tab_row("beta").edited, "undoing back to saved state clears unsaved marker");
+
+    // 5. Real dirty Text Editor draft (Astra S6): typing lights up tab marker, cancel clears it,
+    // and clicking the tab marker commits the draft, writes to disk, and clears the marker!
+    assert_dirty_draft_tab_marker_flow(&app, beta_id, &b);
+
+    // 6. Inactive read-only tab (Astra B2): clicking its unsaved marker refuses safely, pins Save As to `ro_id`,
+    // preserves `ro_id` across `appeared_after_answer()` retry, and fails closed when target panel is absent!
+    app.open(&ro);
+    app.settle();
+    let ro_id = tab_row("readonly").tab;
+    app.person(&format!(r##"{{"cmd":"page_rotate","tab":"#{ro_id}","pages":"1","degrees":90}}"##));
+    app.person(&format!(r##"{{"cmd":"tap","tab":"#{beta_id}"}}"##));
+    app.settle();
+    assert!(tab_row("readonly").edited);
+    let ro_bytes_before = std::fs::read(&ro).unwrap();
+    std::fs::set_permissions(&ro, std::fs::Permissions::from_mode(0o444)).unwrap();
+    app.act(menu(&format!("tab.save:{ro_id}")));
+    app.wait_until("save problem sheet shown for inactive read-only tab", || {
+        app.reader().sheet.as_ref().is_some_and(|s| s.kind == crate::core::saving::SHEET_KIND)
+    });
+    assert_eq!(std::fs::read(&ro).unwrap(), ro_bytes_before, "read-only file must remain untouched");
+    let acted = app.core().act(UiAction::SheetAnswered {
+        kind: crate::core::saving::SHEET_KIND.into(),
+        id: 0,
+        button: 1,
+    });
+    assert_eq!(acted.host, crate::menus::HostAction::ShowSavePanel);
+    let panel = app.core().save_panel();
+    assert_eq!(panel.tab, ro_id, "Save As panel must target inactive readonly tab, not beta");
+    assert_eq!(panel.suggested_name, "readonly copy.pdf");
+    app.settle();
+    assert!(app.reader().sheet.is_none(), "first save-problem sheet cleared before retry");
+
+    let raced_dest = ro.parent().unwrap().join("raced-out.pdf");
+    let earlier = std::time::SystemTime::now() - std::time::Duration::from_secs(60);
+    std::fs::write(&raced_dest, b"pre-existing").unwrap();
+    crate::core::saving::start_save(app.core(), recto_session::TabId(ro_id), Some(raced_dest), false, Some(earlier));
+    app.wait_until("appeared_after_answer retry sheet shown", || {
+        app.reader().sheet.as_ref().is_some_and(|s| s.kind == crate::core::saving::SHEET_KIND)
+    });
+    let retry_acted = app.core().act(UiAction::SheetAnswered {
+        kind: crate::core::saving::SHEET_KIND.into(),
+        id: 0,
+        button: 1,
+    });
+    assert_eq!(retry_acted.host, crate::menus::HostAction::ShowSavePanel);
+    assert_eq!(
+        app.core().save_panel().tab,
+        ro_id,
+        "B2: appeared_after_answer retry must stay pinned to inactive readonly tab, not beta"
+    );
+
+    app.core()
+        .tools
+        .save_ui()
+        .set_problem_with_panel(Some(crate::saving::appeared_after_answer()), None);
+    assert!(
+        app.core().tools.save_ui().problem().unwrap().save_as_title.is_none(),
+        "B2: missing target panel must fail closed without offering Save As"
+    );
+    assert!(!app.core().tools.save_ui().answer_problem(true));
+    std::fs::set_permissions(&ro, std::fs::Permissions::from_mode(0o644)).unwrap();
+}
+
+fn assert_dirty_draft_tab_marker_flow(app: &HeadlessApp, beta_id: u32, beta_path: &std::path::Path) {
+    let beta_edited = || app.tabs().into_iter().find(|r| r.tab == beta_id).expect("beta row").edited;
+    app.act(menu("edit_mode.enter"));
+    app.act(menu("edit_tool.text"));
+    app.settle();
+    app.wait_until("text blocks inspected on beta", || !app.core().tools.text_editor().overlay().blocks.is_empty());
+    let blk = app.core().tools.text_editor().overlay().blocks[0].clone();
+    app.act(UiAction::TextEdit {
+        op: "click_block".into(),
+        text: blk.id.clone(),
+        x: 0.0,
+        y: 0.0,
+        flags: 1,
+    });
+    app.settle();
+    assert!(app.core().tools.text_editor().has_active_draft(), "draft opened on beta");
+    assert!(!beta_edited(), "clean draft must not show unsaved marker yet");
+    app.act(UiAction::TextEdit {
+        op: "insert".into(),
+        text: " DraftMarker".into(),
+        x: 0.0,
+        y: 0.0,
+        flags: 0,
+    });
+    app.settle();
+    assert!(beta_edited(), "S6: clean->dirty draft transition must light up tab unsaved marker");
+    app.act(UiAction::TextEdit {
+        op: "cancel".into(),
+        text: String::new(),
+        x: 0.0,
+        y: 0.0,
+        flags: 0,
+    });
+    app.settle();
+    assert!(!beta_edited(), "S6: cancelling dirty draft must clear tab unsaved marker");
+    app.act(UiAction::TextEdit {
+        op: "click_block".into(),
+        text: blk.id,
+        x: 0.0,
+        y: 0.0,
+        flags: 1,
+    });
+    app.act(UiAction::TextEdit {
+        op: "insert".into(),
+        text: " SavedViaDot".into(),
+        x: 0.0,
+        y: 0.0,
+        flags: 0,
+    });
+    app.settle();
+    assert!(beta_edited());
+    app.act(menu(&format!("tab.save:{beta_id}")));
+    app.wait_until("dirty draft committed and saved via tab marker", || {
+        !app.core().tools.text_editor().has_active_draft() && !beta_edited()
+    });
+    app.settle();
+    let saved_beta = recto_core::save::open_for_save(beta_path).expect("reopen saved beta");
+    let beta_blocks = recto_core::text_edit::inspect_page_blocks(&saved_beta, 0).expect("inspect beta blocks");
+    assert!(
+        beta_blocks.iter().any(|b| b.text.contains("SavedViaDot")),
+        "S6: tab-marker save must commit dirty draft to disk, got {beta_blocks:?}"
+    );
+    app.act(menu("edit_mode.done"));
+    app.settle();
+}

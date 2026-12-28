@@ -830,3 +830,122 @@ import QuartzCore
         scopeLabel.frame = NSRect(x: padX + 4, y: y + floor((rowH - labelH) / 2), width: labelW, height: labelH)
     }
 }
+
+/// Compact clickable unsaved-changes marker on a sidebar tab row (owner, 2026-12-28):
+/// draws a crisp 7 pt dot at rest and reveals a subtle hover pill + save glyph on direct pointer hover.
+final class TabSaveMarkerButton: NSButton {
+    var onSave: (() -> Void)?
+    private let dot = CALayer()
+    private let icon = NSImageView()
+    private var pointerOver = false
+    private var tracking: NSTrackingArea?
+
+    override var isFlipped: Bool { true }
+
+    override init(frame: NSRect) {
+        super.init(frame: frame)
+        isBordered = false
+        title = ""
+        focusRingType = .none
+        wantsLayer = true
+        layer?.cornerRadius = 5
+        dot.actions = ["position": NSNull(), "bounds": NSNull(), "hidden": NSNull(), "backgroundColor": NSNull()]
+        dot.cornerRadius = 3.5
+        layer?.addSublayer(dot)
+        let cfg = NSImage.SymbolConfiguration(pointSize: 11.5, weight: .semibold)
+        icon.image = NSImage(systemSymbolName: "square.and.arrow.down", accessibilityDescription: nil)?.withSymbolConfiguration(cfg)
+        icon.imageScaling = .scaleProportionallyDown
+        icon.isHidden = true
+        addSubview(icon)
+        target = self
+        action = #selector(clicked)
+        applyLook()
+    }
+
+    @available(*, unavailable) required init?(coder: NSCoder) { fatalError() }
+
+    override var isHidden: Bool {
+        didSet {
+            if isHidden && pointerOver {
+                pointerOver = false
+                applyLook()
+            }
+        }
+    }
+
+    func configure(tooltip: String) {
+        toolTip = tooltip
+        setAccessibilityLabel(tooltip)
+        applyLook()
+    }
+
+    func applyLook() {
+        dot.backgroundColor = Theme.accent.cg
+        dot.isHidden = pointerOver
+        icon.isHidden = !pointerOver
+        icon.contentTintColor = Theme.accent.ns
+        layer?.backgroundColor = pointerOver ? Theme.accent.ns.withAlphaComponent(0.16).cgColor : nil
+    }
+
+    override func layout() {
+        super.layout()
+        dot.frame = NSRect(x: floor((bounds.width - 7) / 2), y: floor((bounds.height - 7) / 2), width: 7, height: 7)
+        icon.frame = NSRect(x: floor((bounds.width - 14) / 2), y: floor((bounds.height - 14) / 2), width: 14, height: 14)
+    }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let tracking { removeTrackingArea(tracking) }
+        let area = NSTrackingArea(rect: bounds, options: [.mouseEnteredAndExited, .cursorUpdate, .activeInActiveApp, .inVisibleRect], owner: self, userInfo: nil)
+        addTrackingArea(area)
+        tracking = area
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        pointerOver = true
+        applyLook()
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        pointerOver = false
+        applyLook()
+    }
+
+    override func cursorUpdate(with event: NSEvent) {
+        NSCursor.pointingHand.set()
+    }
+
+    @objc private func clicked() {
+        onSave?()
+    }
+}
+
+/// A shortened name in full, over its own row, as Finder and Mail do: past the sidebar's edge if it needs to, gone as the pointer leaves. It takes no clicks, and moves nothing.
+final class RevealLabel: FlippedView {
+    let label = TextLine()
+
+    override init(frame: NSRect) {
+        super.init(frame: frame)
+        wantsLayer = true
+        layer?.cornerRadius = 5
+        layer?.borderWidth = 0.5
+        addSubview(label)
+    }
+
+    @available(*, unavailable) required init?(coder: NSCoder) { fatalError() }
+
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+    func show(_ text: String, font: NSFont, color: NSColor, over place: NSRect, room: CGFloat) {
+        layer?.backgroundColor = Theme.pill.cg
+        layer?.borderColor = Theme.hairline.cg
+        // In the row's own colour (owner, 2026-11-07: "the expanded name should have the color of the title").
+        label.set(text, font: font, color: color, wraps: true)
+        let padding: CGFloat = 4
+        let width = room - place.minX - padding * 2
+        let size = label.size(width: max(width, 40))
+        label.frame = NSRect(x: padding, y: 2, width: size.width + 1, height: size.height)
+        frame = NSRect(x: place.minX - padding, y: place.minY - 2, width: size.width + 1 + padding * 2, height: size.height + 4)
+        isHidden = false
+    }
+}

@@ -161,6 +161,13 @@ fn protected_qa_panel_is_redacted_across_intervening_tab_switch_at_before_decode
     app.open(&plain);
     let plain_tab = app.core().host.session.with_session(|s| s.tabs().active()).expect("plain tab");
     person_unlocks(&app, &locked);
+    let prot_tab = app.core().host.session.with_session(|s| s.tabs().active()).expect("protected tab");
+    let locked2 = plain.parent().unwrap().join("locked2.pdf");
+    std::fs::write(&locked2, crate::core::headless::files::locked_with("open sesame", 1)).unwrap();
+    person_unlocks(&app, &locked2);
+    let prot_tab2 = app.core().host.session.with_session(|s| s.tabs().active()).expect("protected tab 2");
+    assert_ne!(prot_tab, prot_tab2, "two distinct protected tabs open (active + inactive)");
+    let plain_row_idx = app.tabs().iter().position(|r| r.tab == plain_tab.0).expect("plain idx");
     app.act(UiAction::Menu { id: "edit_mode.enter".into() });
     app.act(UiAction::Menu { id: "edit_tool.crop".into() });
     app.settle();
@@ -185,7 +192,13 @@ fn protected_qa_panel_is_redacted_across_intervening_tab_switch_at_before_decode
                 { "id": "crop.landscape", "title": "Landscape", "selected": true, "enabled": true },
                 { "id": "crop.size_a4", "title": "A4", "selected": true, "enabled": true }
             ]
-        }
+        },
+        "unsaved_tabs": [
+            { "row": plain_row_idx, "tab": plain_tab.0 },
+            { "row": 5, "tab": prot_tab.0 },
+            { "row": 6, "tab": prot_tab2.0 },
+            { "row": 9, "tab": 99999 }
+        ]
     })
     .to_string();
 
@@ -225,6 +238,11 @@ fn protected_qa_panel_is_redacted_across_intervening_tab_switch_at_before_decode
         items.iter().find(|v| v["id"] == "crop.fit_content").unwrap()["title"],
         json!("Fit"),
         "B1 race: Uncrop title leaked across tab switch"
+    );
+    assert_eq!(
+        answer["unsaved_tabs"],
+        json!([plain_row_idx]),
+        "B1: active protected, inactive protected, and closed tabs must be stripped from qa state unsaved_tabs"
     );
     drop(app.quit());
 }

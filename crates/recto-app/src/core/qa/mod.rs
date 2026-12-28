@@ -148,6 +148,45 @@ pub(crate) fn redact_protected_qa_panel(value: &mut Value) {
     }
 }
 
+/// Filters `unsaved_tabs` entries (`[{"row": visualRow, "tab": tabId}]`) in agent-facing QA responses,
+/// failing closed on any tab withheld before or after the ask (or closed mid-ask) so protected tabs never
+/// leak edited state through QA (SPEC.md:102; Astra B1). Normalizes surviving entries to visual row indices.
+pub(crate) fn redact_protected_unsaved_tabs(
+    value: &mut Value,
+    withheld_before: &[u32],
+    session: Option<&recto_control::host::SessionHost<recto_agent::DrawableLoader>>,
+) {
+    let Some(entries) = value.get("unsaved_tabs").and_then(Value::as_array) else {
+        return;
+    };
+    let filtered: Vec<Value> = match session {
+        None => Vec::new(),
+        Some(session) => session.with_session(|s| {
+            entries
+                .iter()
+                .filter_map(|entry| {
+                    let row = entry.get("row")?.as_u64()?;
+                    let tab = u32::try_from(entry.get("tab")?.as_u64()?).ok()?;
+                    let id = recto_session::TabId(tab);
+                    if s.tabs().tab(id).is_none() || s.tabs().withheld_from_agents(id) || withheld_before.contains(&tab) {
+                        return None;
+                    }
+                    Some(Value::from(row))
+                })
+                .collect()
+        }),
+    };
+    value["unsaved_tabs"] = Value::Array(filtered);
+}
+
+/// Captures currently withheld tab IDs (0 heap allocations when no protected tab is open).
+fn withheld_tab_ids(session: Option<&recto_control::host::SessionHost<recto_agent::DrawableLoader>>) -> Vec<u32> {
+    let Some(session) = session else {
+        return Vec::new();
+    };
+    session.with_session(|s| s.tabs().iter().filter(|t| recto_session::withheld_tab(t)).map(|t| t.id.0).collect())
+}
+
 /// How long the UI thread may take with a QA request before the answer is that it's stuck.
 const UI_ANSWER_WAIT: Duration = Duration::from_secs(30);
 /// How long a shot waits for the page view to settle before it's taken anyway, saying so.
@@ -393,6 +432,7 @@ impl QaBridge {
         // Capture panel protection state BEFORE asking Swift so a tab switch from protected -> unprotected
         // between capture and decode can never slip a protected Crop panel snapshot past redaction (Astra Round 2 B1).
         let (prot_before, seq_before) = self.panel_protection_snapshot();
+        let withheld_before = withheld_tab_ids(self.inner().as_ref().map(|i| &i.host.session));
         let pending = PendingVerb::admit(self, verb);
         let id = pending.id();
         self.listener.qa_request(id, verb.to_string(), value.to_string());
@@ -412,6 +452,7 @@ impl QaBridge {
                             if prot_before || prot_after || seq_after != seq_before {
                                 redact_protected_qa_panel(&mut val);
                             }
+                            redact_protected_unsaved_tabs(&mut val, &withheld_before, self.inner().as_ref().map(|i| &i.host.session));
                             Ok(val)
                         }
                         Err(words) => Err(AgentError::new(Code::QA_FAILED, words, exit::FAILED)),
@@ -593,7 +634,7 @@ impl QaBridge {
                 return self.ask("state", "");
             }
             "click_row" | "contents_context_menu" => {
-                if verb == "contents_context_menu" {
+                if verb == "contents_context_menu" || (verb == "click_row" && value.starts_with("save:")) {
                     self.check_page_editor_drive(actor, verb, value)?;
                 } else {
                     check_drive_value(verb, value)?;
@@ -989,6 +1030,7 @@ pub(crate) fn is_text_draft_commit_item(id: &str) -> bool {
         || id.starts_with("crop.")
         || id.starts_with("insert.")
         || id.starts_with("thumb.")
+        || id.starts_with(super::saving::TAB_SAVE_PREFIX)
 }
 
 /// Whether a QA verb + value can commit or discard an active in-place text draft as the person (Astra M4 R5 #1).
@@ -996,6 +1038,7 @@ pub(crate) fn qa_commits_text_draft(verb: &str, value: &str) -> bool {
     match verb {
         "menu" | "panel" | "key_action" | "context_menu" => is_text_draft_commit_item(value),
         "pane_context_menu" | "contents_context_menu" => value.split_once(':').is_some_and(|(_, item)| is_text_draft_commit_item(item)),
+        "click_row" => value.starts_with("save:"),
         "button" => value == "save",
         "sheet_answer" => true,
         _ => false,
@@ -1020,6 +1063,7 @@ fn is_page_editor_mutation(id: &str) -> bool {
     id.starts_with("pages.")
         || id.starts_with("crop.")
         || id.starts_with("insert.")
+        || id.starts_with(super::saving::TAB_SAVE_PREFIX)
         || matches!(
             id,
             "edit.copy" | "edit.paste" | "edit.undo" | "edit.redo" | "edit.clear_history" | "rotate.left" | "rotate.right" | "undo" | "redo" | "paste" | "copy"
@@ -1031,6 +1075,7 @@ fn qa_mutation_item<'a>(verb: &str, value: &'a str) -> Option<&'a str> {
     match verb {
         "menu" | "panel" | "key_action" | "context_menu" => Some(value),
         "pane_context_menu" | "contents_context_menu" => value.split_once(':').map(|(_, item)| item),
+        "click_row" if value.starts_with("save:") => Some(super::saving::TAB_SAVE_PREFIX),
         _ => None,
     }
 }
@@ -1219,6 +1264,8 @@ mod tests {
             ("thumb_drag", "1"),
             ("thumb_key", "delete"),
             ("thumb_context", "0:thumb.delete"),
+            ("click_row", "save:0"),
+            ("menu", "tab.save:1"),
             ("thumb_drop_pdf", "0:/tmp/a.pdf"),
             ("menu", "pages.blank"),
             ("menu", "edit.copy"),
@@ -1234,6 +1281,7 @@ mod tests {
             ("key_action", "redo"),
             ("context_menu", "edit.copy"),
             ("pane_context_menu", "0:edit.copy"),
+            ("click_row", "save:0"),
         ] {
             assert_eq!(refused_in_a_release(true, verb, val).unwrap_err().code, "qa_refused", "{verb} {val}");
             assert!(refused_in_a_release(false, verb, val).is_ok(), "{verb} {val} in a development build");
@@ -1274,6 +1322,7 @@ mod tests {
             ("key_action", "redo"),
             ("context_menu", "edit.copy"),
             ("pane_context_menu", "0:edit.copy"),
+            ("click_row", "save:0"),
         ] {
             let err = qa
                 .run(

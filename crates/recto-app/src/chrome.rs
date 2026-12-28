@@ -185,6 +185,7 @@ pub struct AppStrings {
     pub agent_tooltip: String,
     pub sidebar_button_tooltip: String,
     pub notice_mark: String,
+    pub tab_save_tooltip: String,
     pub home_note: String,
 }
 
@@ -200,6 +201,7 @@ impl AppStrings {
             agent_tooltip: "The agent isn't built yet".into(),
             sidebar_button_tooltip: "Show or hide the sidebar (⌃⌘S)".into(),
             notice_mark: "\u{26A0}\u{FE0E}".into(),
+            tab_save_tooltip: "Save changes".into(),
             home_note: crate::privacy::home_note(checks_updates_by_itself).unwrap_or_default().into(),
         }
     }

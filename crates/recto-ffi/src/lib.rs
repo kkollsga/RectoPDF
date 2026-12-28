@@ -37,10 +37,7 @@ use recto_reader::tiles::Viewport;
 use recto_session::record::SettingsWindow;
 use recto_session::{ContentsRowChange, ContentsView, FollowMove, TabId, row_full_text};
 use serde_json::json;
-use std::io::Write;
-use std::path::PathBuf;
-use std::sync::Arc;
-use std::time::Duration;
+use std::{io::Write, path::PathBuf, sync::Arc, time::Duration};
 
 uniffi::setup_scaffolding!();
 
@@ -201,6 +198,7 @@ pub struct SidebarRow {
     pub expandable: bool,
     pub expanded: bool,
     pub in_comparison: bool,
+    pub edited: bool,
 }
 
 #[uniffi::remote(Record)]
@@ -386,6 +384,8 @@ pub struct AppStrings {
     pub sidebar_button_tooltip: String,
     /// What goes beside a tab's name when something's wrong with its file. Its notice is what hovering over it says.
     pub notice_mark: String,
+    /// Tooltip & VoiceOver label for a tab row's clickable unsaved-changes marker.
+    pub tab_save_tooltip: String,
     /// The empty window's quiet line about the daily update check, or empty for none: [`privacy::home_note`].
     pub home_note: String,
 }

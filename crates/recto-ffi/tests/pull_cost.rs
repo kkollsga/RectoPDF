@@ -123,6 +123,7 @@ fn row(tab: u32) -> app::SidebarRow {
         expandable: false,
         expanded: false,
         in_comparison: false,
+        edited: tab.is_multiple_of(2),
     }
 }
 

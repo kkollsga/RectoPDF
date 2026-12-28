@@ -31,6 +31,7 @@ pub fn rail_rows(contents: &[crate::ContentsEntry], rail_filled: u32, current: O
                 expandable: entry.expandable,
                 expanded: entry.expanded,
                 in_comparison: false,
+                edited: false,
             })
         })
         .collect()

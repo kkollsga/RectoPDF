@@ -84,6 +84,33 @@ impl SaveSupport for AppSaving {
     }
 }
 
+/// Dynamic menu/action prefix for clicking a sidebar tab's unsaved marker (`tab.save:<tab_id>`).
+pub const TAB_SAVE_PREFIX: &str = "tab.save:";
+
+/// **Whether Save can be chosen now for a specific tab** (e.g. clicking its sidebar unsaved marker):
+/// never waits, refuses under an open sheet or active save, and requires the tab to be unsaved (or have a
+/// dirty in-place text draft or landing edit).
+pub fn can_save_tab(
+    published: &std::sync::Mutex<super::Published>,
+    life: &super::Lifecycle,
+    lane: &crate::queue::lane::Lane,
+    save_ui: &SaveUi,
+    dirty_draft_tab: Option<TabId>,
+    tab: TabId,
+) -> bool {
+    if tab.0 == 0 || life.sheets_open() > 0 || save_ui.is_busy() {
+        return false;
+    }
+    let pub_guard = super::lock(published);
+    if pub_guard.reader.home {
+        return false;
+    }
+    let Some(row) = pub_guard.tabs.iter().find(|r| r.tab == tab.0) else {
+        return false;
+    };
+    row.edited || dirty_draft_tab == Some(tab) || lane.landing(tab.0)
+}
+
 /// **Whether Save can be chosen now,** from what's published and the person's lane: never waits. With an edit of the tab showing still landing (a
 /// highlight reading its pages) it can, as the Save is ordered behind it (review of the lane, D3). Not under a sheet: the close prompt's own Save is how to
 /// save then.
@@ -166,6 +193,14 @@ pub fn start_save(inner: &Arc<super::Inner>, tab: TabId, out: Option<std::path::
     super::person::Person::of(inner).lane().submit_save(tab, Box::new(save));
 }
 
+/// Builds a tab-pinned `SavePanelModel` for `id` from the session (returns `None` if `id` has closed so callers fail closed — Astra B2).
+fn save_as_panel_for_tab(session: &recto_control::host::SessionHost<recto_agent::DrawableLoader>, id: TabId, note: Option<String>) -> Option<SavePanelModel> {
+    let path = session.with_session(|s| s.tabs().path_of(id))?;
+    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let folder = path.parent().map(|p| p.display().to_string()).unwrap_or_default();
+    Some(panel_for(id.0, &name, &folder, note))
+}
+
 /// The save of the tab the action was for, whichever is showing by now. A Save As's sheet has already asked whether to replace a file that's there, so one
 /// that's there was agreed to; it's looked at here, off the UI thread (review).
 fn run_save(inner: &super::Inner, id: TabId, out: Option<std::path::PathBuf>, close_after: bool, answered: std::time::SystemTime) -> bool {
@@ -178,7 +213,10 @@ fn run_save(inner: &super::Inner, id: TabId, out: Option<std::path::PathBuf>, cl
     } else {
         let replace = match out.as_deref().map(|out| replace_answered(out, answered)) {
             Some(Err(())) => {
-                inner.tools.save_ui().set_problem(Some(app::appeared_after_answer()));
+                inner
+                    .tools
+                    .save_ui()
+                    .set_problem_with_panel(Some(app::appeared_after_answer()), save_as_panel_for_tab(&inner.host.session, id, None));
                 return false;
             }
             Some(Ok(replace)) => replace,
@@ -218,7 +256,19 @@ fn run_save(inner: &super::Inner, id: TabId, out: Option<std::path::PathBuf>, cl
             written
         }
         Err(error) => {
-            inner.tools.save_ui().set_problem(Some(app::problem_for(&error)));
+            let problem = app::problem_for(&error);
+            let panel = problem.save_as_title.as_ref().and_then(|_| {
+                let signed_note = matches!(
+                    error.code,
+                    recto_agent::Code::BREAKS_CERTIFICATION
+                        | recto_agent::Code::LOCKED_BY_SIGNATURE
+                        | recto_agent::Code::SIGNED_NEEDS_COPY
+                        | recto_agent::Code::SIGNED_ORIGINAL
+                )
+                .then(|| crate::saving::UNSIGNED_COPY.to_string());
+                save_as_panel_for_tab(&inner.host.session, id, signed_note)
+            });
+            inner.tools.save_ui().set_problem_with_panel(Some(problem), panel);
             false
         }
     };
@@ -231,6 +281,26 @@ fn run_save(inner: &super::Inner, id: TabId, out: Option<std::path::PathBuf>, cl
 pub fn row<'a>(parts: &super::row_parts::RowParts<'a>, asked: &super::menu_rows::Asked<'_>) -> Option<super::menu_rows::Row<'a>> {
     use super::menu_rows::Row;
     let parts = *parts;
+    if let Some(raw_tab) = asked.id.strip_prefix(TAB_SAVE_PREFIX)
+        && let Ok(tab_id) = raw_tab.parse::<u32>()
+        && tab_id != 0
+    {
+        let target = TabId(tab_id);
+        return Some(Row::own_way(
+            recto_agent::commands::saving::Save {
+                tab: recto_agent::TabRef::Id(target),
+                out: None,
+                replace: false,
+            },
+            "the person's tab-marker Save runs on a thread of its own for that tab, with the window's progress and problems answered in the window",
+            move || {
+                if parts.can_save_tab(target) {
+                    parts.person().save(target);
+                }
+                super::HostAction::None
+            },
+        ));
+    }
     match (asked.action.as_ref()?, asked.id) {
         (crate::menus::Action::Save, _) => Some(Row::own_way(
             recto_agent::commands::saving::Save {
@@ -259,8 +329,11 @@ pub fn row<'a>(parts: &super::row_parts::RowParts<'a>, asked: &super::menu_rows:
 /// **Saving and closing, as the window asks:** Save As's sheet and its answer, what closing a document asks, and a save's problem answered. What they say
 /// is `crate::saving`'s; the save itself, [`start_save`]'s; the prompt's answer, `core/closing.rs`'s.
 impl super::Inner {
-    /// What Save As's sheet says, for the tab showing. Never waits: from what's published.
+    /// What Save As's sheet says, for a tab-pinned save-problem offer if one is pending, else the tab showing. Never waits: from what's published.
     pub fn save_panel(&self) -> SavePanelModel {
+        if let Some(panel) = self.tools.save_ui().take_pending_save_as() {
+            return panel;
+        }
         let reader = super::lock(&self.published).reader.clone();
         panel_for(reader.shown_tab, &reader.document_name, &reader.document_folder, reader.save_as_note)
     }
@@ -309,9 +382,11 @@ pub fn sheet(save_ui: &SaveUi) -> Option<super::sheets::SheetModel> {
     })
 }
 
-/// A save's problem was answered: with Save As (button 1, when it was offered), its sheet opens.
+/// A save's problem was answered: with Save As (button 1, when it was offered), its sheet opens for that tab.
 pub fn sheet_answered(save_ui: &SaveUi, button: u32) -> super::HostAction {
-    let save_as = button == 1 && save_ui.problem().is_some_and(|problem| problem.save_as_title.is_some());
-    save_ui.set_problem(None);
-    if save_as { super::HostAction::ShowSavePanel } else { super::HostAction::None }
+    if save_ui.answer_problem(button == 1) {
+        super::HostAction::ShowSavePanel
+    } else {
+        super::HostAction::None
+    }
 }

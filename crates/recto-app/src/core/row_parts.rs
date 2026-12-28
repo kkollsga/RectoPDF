@@ -125,6 +125,18 @@ impl<'a> RowParts<'a> {
         super::saving::can_save(self.published, self.life, self.core.lane(), self.tools.text_editor().dirty_draft_tab())
     }
 
+    /// Whether Save can be chosen now for a specific tab via its sidebar unsaved marker ([`super::saving::can_save_tab`]).
+    pub fn can_save_tab(&self, tab: TabId) -> bool {
+        super::saving::can_save_tab(
+            self.published,
+            self.life,
+            self.core.lane(),
+            self.tools.save_ui(),
+            self.tools.text_editor().dirty_draft_tab(),
+            tab,
+        )
+    }
+
     /// Whether an edit of `tab` the person asked for is still landing ([`crate::queue::lane::Lane::landing`])
     /// or an active dirty/committing in-place text draft belongs to `tab` (Astra M4 Round 3 B1).
     pub fn edit_landing(&self, tab: TabId) -> bool {

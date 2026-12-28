@@ -284,6 +284,8 @@ pub struct SidebarRow<'a> {
     pub expandable: bool,
     /// Those sections show.
     pub expanded: bool,
+    /// On a tab row, whether that tab has unsaved edits (O(1) lookup, including cold tabs).
+    pub edited: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

@@ -46,6 +46,8 @@ pub struct SidebarRow {
     pub expanded: bool,
     /// A tab side by side with others.
     pub in_comparison: bool,
+    /// On a tab row, whether that tab has unsaved edits or an active dirty draft (0 extra heap allocations).
+    pub edited: bool,
 }
 
 /// Everything the sidebar draws but for the contents' rows, which the host pulls as they come on screen.
@@ -291,14 +293,22 @@ fn count_rows(model: &SidebarModel<'_>) -> RowCounts {
 }
 
 /// The tab rows, and the tabs' version: the held rows and version if nothing a tab row shows has changed, or else new rows and the next version.
-fn tab_rows(model: &SidebarModel<'_>, compared: &impl Fn(TabId) -> bool, count: u32, held: &Held) -> (Arc<Vec<SidebarRow>>, u64) {
+fn tab_rows(
+    model: &SidebarModel<'_>,
+    compared: &impl Fn(TabId) -> bool,
+    dirty_draft_tab: Option<TabId>,
+    count: u32,
+    held: &Held,
+) -> (Arc<Vec<SidebarRow>>, u64) {
     let rows = || model.rows.iter().filter(|row| row.kind == SessionRowKind::Tab);
+    let is_unsaved = |row: &recto_session::SidebarRow<'_>| row.edited || dirty_draft_tab == Some(row.tab);
     let same = held.tabs.len() == count as usize
         && rows().zip(held.tabs.iter()).all(|(row, tab)| {
             row.tab.0 == tab.tab
                 && row.current == tab.current
                 && row.text == tab.text.as_str()
                 && row.notice == tab.notice.as_deref()
+                && is_unsaved(row) == tab.edited
                 && compared(row.tab) == tab.in_comparison
         });
     if same {
@@ -320,6 +330,7 @@ fn tab_rows(model: &SidebarModel<'_>, compared: &impl Fn(TabId) -> bool, count: 
             expandable: false,
             expanded: false,
             in_comparison: compared(row.tab),
+            edited: is_unsaved(row),
         })
         .collect();
     (Arc::new(list), held.sidebar.tabs_version + 1)
@@ -396,13 +407,19 @@ fn contents_note(model: &SidebarModel<'_>) -> Option<SidebarRow> {
         expandable: false,
         expanded: false,
         in_comparison: false,
+        edited: false,
     })
 }
 
 /// **The sidebar,** from the session's model and what was published last: rows are copied only when they've changed.
 pub fn sidebar_parts(model: &SidebarModel<'_>, compared: impl Fn(TabId) -> bool, held: &Held) -> SidebarParts {
+    sidebar_parts_with_draft(model, compared, None, held)
+}
+
+/// [`sidebar_parts`], also marking any tab holding an active dirty in-place text draft as unsaved.
+pub fn sidebar_parts_with_draft(model: &SidebarModel<'_>, compared: impl Fn(TabId) -> bool, dirty_draft_tab: Option<TabId>, held: &Held) -> SidebarParts {
     let counts = count_rows(model);
-    let (tabs, tabs_version) = tab_rows(model, &compared, counts.tabs, held);
+    let (tabs, tabs_version) = tab_rows(model, &compared, dirty_draft_tab, counts.tabs, held);
     let contents = contents_change(model, &counts, held);
     let view = SidebarView {
         contents_note: contents_note(model),
@@ -554,6 +571,11 @@ fn recent_files<L: DocLoader>(session: &Session<L>) -> Vec<RecentFile> {
 
 /// **Reads everything a pass needs of the session,** in one go. Called under the session's one lock, so what it returns is of one moment. Takes nothing out of the session: the caller takes each pane's jump.
 pub fn read<L: DocLoader>(session: &Session<L>, held: &Held) -> Facts {
+    read_with_draft(session, held, None)
+}
+
+/// [`read`], including any active dirty in-place text draft tab so its sidebar tab unsaved marker stays exact without extra reconciles.
+pub fn read_with_draft<L: DocLoader>(session: &Session<L>, held: &Held, dirty_draft_tab: Option<TabId>) -> Facts {
     crate::core::highlight::forget_old_sets(session);
     let active = session.tabs().active();
     let panes = session.panes();
@@ -567,7 +589,7 @@ pub fn read<L: DocLoader>(session: &Session<L>, held: &Held) -> Facts {
     let pane_pages = panes.iter().map(|id| session.pages().count(*id)).collect();
     let model = session.sidebar();
     let compared = |id: TabId| session.comparison().is_some_and(|comparison| comparison.contains(id));
-    let sidebar = sidebar_parts(&model, compared, held);
+    let sidebar = sidebar_parts_with_draft(&model, compared, dirty_draft_tab, held);
     let recent_key = (session.recent().version(), sidebar.view.tabs_version);
     let recent = (held.recent_key != Some(recent_key)).then(|| recent_files(session));
     let view = session.viewing().view();

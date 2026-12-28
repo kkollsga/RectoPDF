@@ -27,6 +27,7 @@ impl<L: DocLoader> Session<L> {
                 top: 0,
                 expandable: false,
                 expanded: false,
+                edited: self.lists.is_edited(tab.id),
             });
             if !is_active {
                 continue;
@@ -52,6 +53,7 @@ impl<L: DocLoader> Session<L> {
                         top: 0,
                         expandable: false,
                         expanded: false,
+                        edited: false,
                     });
                 }
                 let shown = match view {
@@ -303,6 +305,7 @@ fn contents_rows<'a>(toc: &'a Toc, tab: &TabRecord, order: Order<'_>, reading: &
             top: entry_place(entry, &placed),
             expandable,
             expanded,
+            edited: false,
         });
     }
     // The entry being read, or when a fold hides it the nearest section above it that shows: the usual outline convention.

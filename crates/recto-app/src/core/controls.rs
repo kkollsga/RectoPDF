@@ -334,8 +334,12 @@ fn act_text_edit(
     tools: &super::Tools,
     (op, text, x, y, flags): (&str, &str, f64, f64, u32),
 ) -> Acted {
+    let was_dirty = tools.text_editor().dirty_draft_tab();
     let out = crate::text_editor::dispatch_ui_action(tools.text_editor(), tools.page_editor(), reading, tools.save_ui(), op, text, x, y, flags);
     let _ = handle_text_outcome(window, core, listener, person, tools.text_editor(), out);
+    if tools.text_editor().dirty_draft_tab() != was_dirty {
+        core.push(super::CoreCall::Reconcile);
+    }
     Acted::DONE
 }
 
