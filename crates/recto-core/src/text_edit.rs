@@ -3,6 +3,7 @@
 //! TrueType fallback subsetting (`Tuffy.ttf` + `subsetter`), and true operator replacement via `lopdf`
 //! copy-on-write rewrite (never white-box masking).
 
+mod add_box;
 mod fonts;
 mod inspect;
 mod model;
@@ -14,6 +15,10 @@ mod style_fonts;
 #[cfg(test)]
 mod tests;
 
+pub use add_box::{
+    ADDED_BLOCK_PREFIX, DEFAULT_ADDED_FONT_SIZE_PT, MIN_ADDED_BOX_HEIGHT_PT, MIN_ADDED_BOX_WIDTH_PT, is_added_block_id, make_added_block_id,
+    preview_added_text_box, preview_added_text_box_with_clip, rect_to_tenths, synthetic_added_block, tenths_to_rect, validate_added_rect,
+};
 pub use fonts::bundled_fallback_ttf;
 pub use model::{
     BlockGeometry, BlockKind, EditRefusal, EditableBlock, MAX_BLOCK_LINES, MAX_BLOCKS_PER_PAGE, MAX_CMAP_BYTES, MAX_EDIT_TEXT_BYTES, MAX_FONT_SIZE_TENTHS,
@@ -303,6 +308,7 @@ pub fn fuzz_inspect_and_rewrite_bytes(bytes: &[u8]) {
             original_hash: block.original_hash,
             new_text: "Fuzz Ω".into(),
             style: TextStyleOverride::default(),
+            added_rect: None,
         };
         let mut next_id = 10_000u32;
         let _ = rewrite::apply_replacements_to_page(
@@ -342,11 +348,12 @@ pub fn apply_page_text_edits_overlay<E>(
     reader: &IndexedReader,
     page_index: usize,
     replacements: &[TextReplacement],
+    box_override: Option<crate::page_box::PageBoxEdit>,
     add_obj: impl FnMut(Object) -> Result<ObjectId, E>,
     map_err: impl FnMut(E) -> TextEditError,
 ) -> Result<TextOverlay, TextEditError> {
     let page = inspect::decode_page(reader, page_index)?;
-    rewrite::apply_replacements_overlay(&page, replacements, add_obj, map_err)
+    rewrite::apply_replacements_overlay(&page, replacements, box_override, add_obj, map_err)
 }
 
 /// Strips ONLY `block_id`'s text-drawing operators from `page_index` (0-based), returning freshly encoded

@@ -158,13 +158,15 @@ import QuartzCore
             layer?.cornerRadius = 6
             if pressed {
                 layer?.backgroundColor = (destructiveActive ? Theme.destructive.ns.withAlphaComponent(0.14) : Theme.rowActive.ns).cgColor
+            } else if item.selected && item.enabled {
+                layer?.backgroundColor = Theme.accent.ns.withAlphaComponent(Theme.dark ? 0.24 : 0.14).cgColor
             } else if hovered {
                 layer?.backgroundColor = (destructiveActive ? Theme.destructive.ns.withAlphaComponent(0.09) : Theme.rowActive.ns.withAlphaComponent(0.65)).cgColor
             } else {
                 layer?.backgroundColor = nil
             }
-            let fg = destructiveActive ? Theme.destructive.ns : bodyColor
-            if let img = symbolImage(pointSize: 15, weight: .regular) {
+            let fg = destructiveActive ? Theme.destructive.ns : (item.selected && item.enabled ? Theme.accent.ns : bodyColor)
+            if let img = symbolImage(pointSize: 15, weight: item.selected ? .medium : .regular) {
                 image = img
                 imagePosition = .imageAbove
                 contentTintColor = fg
@@ -176,8 +178,8 @@ import QuartzCore
             para.alignment = .center
             para.lineBreakMode = .byTruncatingTail
             attributedTitle = NSAttributedString(string: shownTitle, attributes: [
-                .font: NSFont.systemFont(ofSize: 11, weight: .regular),
-                .foregroundColor: destructiveActive ? Theme.destructive.ns : (item.enabled ? Theme.textBody.ns : quietColor),
+                .font: NSFont.systemFont(ofSize: 11, weight: item.selected ? .semibold : .regular),
+                .foregroundColor: destructiveActive ? Theme.destructive.ns : (item.selected && item.enabled ? Theme.accent.ns : (item.enabled ? Theme.textBody.ns : quietColor)),
                 .paragraphStyle: para,
             ])
 
@@ -212,22 +214,33 @@ import QuartzCore
 
 /// Clean, compact Text formatting strip docked inside the Edit Mode card when the Text tool is active
 /// (owner, 2026-12-28): embedded-only Font menu with "Add Font to PDF…" submenu, compact size pill, and
-/// editorial colour swatches. Zero font lists or policy live here — everything comes from Rust's `TextFormatModel`.
+/// active colour button opening a 4×4 modern rainbow popover. Zero font lists or policy live here — everything
+/// comes from Rust's `TextFormatModel`.
 @MainActor final class TextFormatBarView: FlippedView {
     var onAction: ((String, String, UInt32) -> Void)?
 
+    private let addBoxButton = NSButton(title: "", target: nil, action: nil)
     private let fontButton = NSButton(title: "", target: nil, action: nil)
     private let sizePill = FlippedView()
     private let sizeDownBtn = NSButton(title: "", target: nil, action: nil)
     private let sizeLabel = TextLine()
     private let sizeUpBtn = NSButton(title: "", target: nil, action: nil)
-    private let swatchStrip = FlippedView()
-    private var swatchButtons: [SwatchButton] = []
+    private let colorButton = ActiveColorButton(frame: .zero)
     private var format: TextFormatModel?
 
     override init(frame: NSRect) {
         super.init(frame: frame)
         wantsLayer = true
+
+        addBoxButton.isBordered = false
+        addBoxButton.wantsLayer = true
+        addBoxButton.layer?.cornerRadius = 6
+        addBoxButton.layer?.borderWidth = 0.5
+        addBoxButton.imagePosition = .imageLeading
+        addBoxButton.imageHugsTitle = true
+        addBoxButton.target = self
+        addBoxButton.action = #selector(toggleAddBox)
+        addSubview(addBoxButton)
 
         fontButton.isBordered = false
         fontButton.wantsLayer = true
@@ -263,10 +276,10 @@ import QuartzCore
         }
         sizePill.addSubview(sizeLabel)
 
-        swatchStrip.wantsLayer = true
-        swatchStrip.layer?.cornerRadius = 6
-        swatchStrip.layer?.borderWidth = 0.5
-        addSubview(swatchStrip)
+        colorButton.onPick = { [weak self] hex, rgb in
+            self?.onAction?("set_color", hex, rgb)
+        }
+        addSubview(colorButton)
     }
 
     @available(*, unavailable) required init?(coder: NSCoder) { fatalError() }
@@ -274,20 +287,39 @@ import QuartzCore
     func update(_ next: TextFormatModel?) {
         format = next
         applyAppearance()
-        rebuildSwatches()
         needsLayout = true
     }
 
     func applyAppearance() {
         let enabled = format?.enabled ?? false
+        let placing = format?.placeBoxMode ?? false
         let bg = Theme.segmentTrack.cg
         let border = Theme.panelBorder.ns.withAlphaComponent(Theme.dark ? 0.55 : 0.75).cgColor
+        addBoxButton.layer?.backgroundColor = placing
+            ? Theme.accent.ns.withAlphaComponent(Theme.dark ? 0.25 : 0.14).cgColor
+            : bg
+        addBoxButton.layer?.borderColor = placing
+            ? Theme.accent.ns.withAlphaComponent(0.75).cgColor
+            : border
+        let boxSymCfg = NSImage.SymbolConfiguration(pointSize: 11.5, weight: .medium)
+        let boxImg = NSImage(systemSymbolName: "textbox", accessibilityDescription: nil)?.withSymbolConfiguration(boxSymCfg)
+        boxImg?.isTemplate = true
+        addBoxButton.image = boxImg
+        addBoxButton.contentTintColor = placing ? Theme.accent.ns : Theme.textStrong.ns
+        addBoxButton.attributedTitle = NSAttributedString(
+            string: " " + (format?.addBoxLabel ?? "+ Text Box"),
+            attributes: [
+                .font: NSFont.systemFont(ofSize: 11.5, weight: placing ? .semibold : .medium),
+                .foregroundColor: placing ? Theme.accent.ns : Theme.textStrong.ns,
+            ]
+        )
+        addBoxButton.isEnabled = (format != nil)
+        addBoxButton.toolTip = "Add a new text box on this page"
+
         fontButton.layer?.backgroundColor = bg
         fontButton.layer?.borderColor = border
         sizePill.layer?.backgroundColor = bg
         sizePill.layer?.borderColor = border
-        swatchStrip.layer?.backgroundColor = bg
-        swatchStrip.layer?.borderColor = border
 
         let fg = enabled ? Theme.textStrong.ns : Theme.textQuiet.ns.withAlphaComponent(0.65)
         let titleText = format?.selectedFontLabel ?? "Font"
@@ -318,56 +350,45 @@ import QuartzCore
         sizeDownBtn.toolTip = format?.sizeDownHelp ?? "Decrease font size"
         sizeUpBtn.toolTip = format?.sizeUpHelp ?? "Increase font size"
 
-        for btn in swatchButtons {
-            btn.refreshAppearance()
-        }
-    }
-
-    private func rebuildSwatches() {
-        swatchButtons.forEach { $0.removeFromSuperview() }
-        swatchButtons = []
-        guard let format else { return }
-        for swatch in format.swatches {
-            let btn = SwatchButton(swatch: swatch, enabled: format.enabled) { [weak self] hex, rgb in
-                self?.onAction?("set_color", hex, rgb)
-            }
-            swatchButtons.append(btn)
-            swatchStrip.addSubview(btn)
-        }
+        colorButton.update(
+            rgb: format?.colorRgb,
+            hex: format?.colorHex ?? "",
+            swatches: format?.swatches ?? [],
+            enabled: enabled
+        )
     }
 
     override func layout() {
         super.layout()
         let w = bounds.width
         guard w > 40 else { return }
+        let row0H: CGFloat = 24
+        let gapY: CGFloat = 5
+        let row1Y = row0H + gapY
         let row1H: CGFloat = 26
-        let gapY: CGFloat = 6
-        let row2H: CGFloat = 26
-        let pillW: CGFloat = w < 195 ? 74 : 84
-        let colGap: CGFloat = 6
-        let fontW = max(w - pillW - colGap, 60)
+        let colGap: CGFloat = 5
+        let colorW: CGFloat = 28
+        let pillW: CGFloat = w < 195 ? 68 : 78
+        let fontW = max(w - pillW - colorW - colGap * 2, 56)
 
-        fontButton.frame = NSRect(x: 0, y: 0, width: fontW, height: row1H)
-        sizePill.frame = NSRect(x: fontW + colGap, y: 0, width: pillW, height: row1H)
-        let stepW: CGFloat = 22
+        addBoxButton.frame = NSRect(x: 0, y: 0, width: w, height: row0H)
+        fontButton.frame = NSRect(x: 0, y: row1Y, width: fontW, height: row1H)
+        sizePill.frame = NSRect(x: fontW + colGap, y: row1Y, width: pillW, height: row1H)
+        let stepW: CGFloat = w < 195 ? 19 : 21
         sizeDownBtn.frame = NSRect(x: 1, y: 1, width: stepW, height: row1H - 2)
         sizeUpBtn.frame = NSRect(x: pillW - stepW - 1, y: 1, width: stepW, height: row1H - 2)
         let lblW = max(pillW - stepW * 2 - 2, 24)
         sizeLabel.frame = NSRect(x: stepW + 1, y: floor((row1H - 14) / 2), width: lblW, height: 14)
 
-        let row2Y = row1H + gapY
-        swatchStrip.frame = NSRect(x: 0, y: row2Y, width: w, height: row2H)
-        let count = swatchButtons.count
-        if count > 0 {
-            let side: CGFloat = 22
-            let insetX: CGFloat = 8
-            let avail = max(w - insetX * 2, side)
-            let spacing = count > 1 ? (avail - side * CGFloat(count)) / CGFloat(count - 1) : 0
-            let y = floor((row2H - side) / 2)
-            for (i, btn) in swatchButtons.enumerated() {
-                btn.frame = NSRect(x: insetX + CGFloat(i) * (side + max(spacing, 2)), y: y, width: side, height: side)
-            }
-        }
+        colorButton.frame = NSRect(x: fontW + colGap + pillW + colGap, y: row1Y, width: colorW, height: row1H)
+    }
+
+    func toggleColorPopover() {
+        colorButton.togglePopover()
+    }
+
+    @objc private func toggleAddBox() {
+        onAction?("toggle_place_box", "", 0)
     }
 
     @objc private func stepDown() {
@@ -427,92 +448,8 @@ import QuartzCore
     }
 }
 
-/// Crisp circular colour swatch button with active selection ring and hover ring.
-@MainActor private final class SwatchButton: NSButton {
-    private let swatch: TextColorSwatch
-    private let enabledFlag: Bool
-    private let onPick: (String, UInt32) -> Void
-    private var hovered = false
-    private var tracking: NSTrackingArea?
-
-    init(swatch: TextColorSwatch, enabled: Bool, onPick: @escaping (String, UInt32) -> Void) {
-        self.swatch = swatch
-        self.enabledFlag = enabled
-        self.onPick = onPick
-        super.init(frame: .zero)
-        isBordered = false
-        title = ""
-        wantsLayer = true
-        isEnabled = enabled
-        toolTip = swatch.label
-        setAccessibilityLabel(swatch.label)
-        setAccessibilityValue(swatch.selected ? 1 : 0)
-        target = self
-        action = #selector(clicked)
-    }
-
-    @available(*, unavailable) required init?(coder: NSCoder) { fatalError() }
-
-    override func updateTrackingAreas() {
-        super.updateTrackingAreas()
-        if let tracking { removeTrackingArea(tracking) }
-        let area = NSTrackingArea(rect: bounds, options: [.mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect], owner: self, userInfo: nil)
-        addTrackingArea(area)
-        tracking = area
-    }
-
-    override func mouseEntered(with event: NSEvent) {
-        guard isEnabled else { return }
-        hovered = true
-        needsDisplay = true
-    }
-
-    override func mouseExited(with event: NSEvent) {
-        hovered = false
-        needsDisplay = true
-    }
-
-    func refreshAppearance() {
-        needsDisplay = true
-    }
-
-    @objc private func clicked() {
-        onPick(swatch.hex, swatch.rgb)
-    }
-
-    override func draw(_ dirtyRect: NSRect) {
-        guard let ctx = NSGraphicsContext.current?.cgContext else { return }
-        let alpha: CGFloat = enabledFlag ? 1.0 : 0.42
-        let center = CGPoint(x: bounds.midX, y: bounds.midY)
-        let dotR: CGFloat = 6.5
-
-        if swatch.selected || hovered {
-            let ringR = dotR + 2.5
-            let ringRect = CGRect(x: center.x - ringR, y: center.y - ringR, width: ringR * 2, height: ringR * 2)
-            let ringColor = swatch.selected
-                ? Theme.accent.ns.withAlphaComponent(alpha)
-                : Theme.textQuiet.ns.withAlphaComponent(0.55 * alpha)
-            ctx.setStrokeColor(ringColor.cgColor)
-            ctx.setLineWidth(swatch.selected ? 1.75 : 1.0)
-            ctx.strokeEllipse(in: ringRect)
-        }
-
-        let dotRect = CGRect(x: center.x - dotR, y: center.y - dotR, width: dotR * 2, height: dotR * 2)
-        // Show Black swatch clearly in Dark Mode with subtle light rim so it never blends into dark cards.
-        let fillColor = Theme.rgb(swatch.rgb).withAlphaComponent(alpha)
-        ctx.setFillColor(fillColor.cgColor)
-        ctx.fillEllipse(in: dotRect)
-
-        let rimAlpha: CGFloat = (Theme.dark && swatch.rgb <= 0x222222) ? 0.55 : 0.16
-        let rimColor = (Theme.dark ? NSColor.white : NSColor.black).withAlphaComponent(rimAlpha * alpha)
-        ctx.setStrokeColor(rimColor.cgColor)
-        ctx.setLineWidth(0.75)
-        ctx.strokeEllipse(in: dotRect)
-    }
-}
-
 /// Compact rounded tool card docked above the sidebar's `⋯` footer (Astra 2026-12-28 design).
-/// Reading Mode = 80 pt; Edit Mode (Pages) = 138 pt; Edit Mode (Text) = 156 pt.
+/// Reading Mode = 80 pt; Edit Mode (Pages) = 138 pt; Edit Mode (Text) = 153 pt.
 @MainActor final class PanelView: FlippedView {
     private(set) var buttons: [String: NSButton] = [:]
     var onTextFormatAction: ((String, String, UInt32) -> Void)?
@@ -534,6 +471,7 @@ import QuartzCore
     private var doneBtn: SidebarPanelButton?
     private var segmentBtns: [SidebarPanelButton] = []
     private var actionBtns: [SidebarPanelButton] = []
+    private var secondaryBtns: [SidebarPanelButton] = []
     private var rotateBtns: [SidebarPanelButton] = []
     private var utilityToggleBtn: SidebarPanelButton?
     private var guidanceSection: PanelSection?
@@ -542,11 +480,16 @@ import QuartzCore
 
     private static let readingHeight: CGFloat = 80
     private static let editingPagesHeight: CGFloat = 138
-    private static let editingTextHeight: CGFloat = 156
+    private static let editingWithSecondaryHeight: CGFloat = 168
+    private static let editingTextHeight: CGFloat = 153
 
     func updateTextFormat(_ format: TextFormatModel?) {
         textFormatBar.onAction = onTextFormatAction
         textFormatBar.update(format)
+    }
+
+    func toggleColorPopover() {
+        textFormatBar.toggleColorPopover()
     }
 
     func show(_ model: PanelModel, target: AnyObject, action: Selector, width: CGFloat) -> CGFloat {
@@ -560,6 +503,7 @@ import QuartzCore
         doneBtn = nil
         segmentBtns = []
         actionBtns = []
+        secondaryBtns = []
         rotateBtns = []
         utilityToggleBtn = nil
         guidanceSection = nil
@@ -630,6 +574,13 @@ import QuartzCore
                     buttons[item.id] = btn
                     card.addSubview(btn)
                 }
+            case "secondary_strip":
+                for item in section.items {
+                    let btn = SidebarPanelButton(item: item, look: .readingAction(accentIcon: false), target: target, action: action)
+                    secondaryBtns.append(btn)
+                    buttons[item.id] = btn
+                    card.addSubview(btn)
+                }
             case "text_format":
                 textFormatBar.onAction = onTextFormatAction
                 card.addSubview(textFormatBar)
@@ -670,7 +621,9 @@ import QuartzCore
             card.addSubview(vSep)
         }
 
-        let totalHeight = !isEditCard ? Self.readingHeight : (hasTextFormat ? Self.editingTextHeight : Self.editingPagesHeight)
+        let totalHeight = !isEditCard
+            ? Self.readingHeight
+            : (hasTextFormat ? Self.editingTextHeight : (secondaryBtns.isEmpty ? Self.editingPagesHeight : Self.editingWithSecondaryHeight))
         layoutForWidth(width, height: totalHeight)
         return totalHeight
     }
@@ -744,7 +697,7 @@ import QuartzCore
             guidanceLabel.frame = NSRect(x: padX + 2, y: guideY, width: innerW - 4, height: 15)
 
             let stripY = headerY + headerH + 20
-            let stripH: CGFloat = hasTextFormat ? 58 : 40
+            let stripH: CGFloat = hasTextFormat ? 55 : (secondaryBtns.isEmpty ? 40 : 70)
             if hasTextFormat {
                 textFormatBar.frame = NSRect(x: padX, y: stripY, width: innerW, height: stripH)
             } else {
@@ -752,7 +705,16 @@ import QuartzCore
                 let cellGap: CGFloat = 4
                 let cellW = (innerW - cellGap * CGFloat(cellCount - 1)) / CGFloat(cellCount)
                 for (i, btn) in actionBtns.enumerated() {
-                    btn.frame = NSRect(x: padX + CGFloat(i) * (cellW + cellGap), y: stripY, width: cellW, height: stripH)
+                    btn.frame = NSRect(x: padX + CGFloat(i) * (cellW + cellGap), y: stripY, width: cellW, height: 40)
+                }
+                if !secondaryBtns.isEmpty {
+                    let secY = stripY + 44
+                    let secCount = secondaryBtns.count
+                    let secGap: CGFloat = 4
+                    let secW = (innerW - secGap * CGFloat(secCount - 1)) / CGFloat(secCount)
+                    for (i, btn) in secondaryBtns.enumerated() {
+                        btn.frame = NSRect(x: padX + CGFloat(i) * (secW + secGap), y: secY, width: secW, height: 24)
+                    }
                 }
             }
 

@@ -107,6 +107,20 @@ pub enum Action {
     PageDelete,
     /// Move selected pages up (`-1`) or down (`1`).
     PageMoveStep(i32),
+    /// Toggle optional central Page Grid overview (`view --grid toggle`, M5).
+    TogglePageGrid,
+    /// Open image file picker to insert PNG/JPEG as a page (`page insert-image`, M5).
+    PageInsertImage,
+    /// Open save panel to extract selected page(s) to a new PDF (`page extract`, M5).
+    PageExtract,
+    /// Crop tool: fit/uncrop page box to actual content bounds (`page box --fit-content`, M5).
+    CropFitContent,
+    /// Crop tool: swap page box width and height (`page box --swap-orientation`, M5).
+    CropSwapOrientation,
+    /// Crop tool: reset page box to original `/MediaBox` & `/CropBox` (`page box --reset`, M5).
+    CropReset,
+    /// Crop tool: toggle applying crop actions to all pages vs current/selected page(s).
+    CropApplyAll,
     /// Back in the tab being read's trail, or forward: ⌘[ and ⌘].
     Step(bool),
 }
@@ -273,7 +287,8 @@ pub fn enable_rule(id: &str) -> Option<Enable> {
         | "find.previous"
         | "layout.single"
         | "layout.two_up"
-        | "layout.two_up_cover" => Enable::Document,
+        | "layout.two_up_cover"
+        | "view.page_grid" => Enable::Document,
         "app.update" => Enable::Update,
         "file.save" => Enable::Save,
         "file.print" => Enable::Print,
@@ -285,8 +300,15 @@ pub fn enable_rule(id: &str) -> Option<Enable> {
         "edit.paste" => Enable::Paste,
         "go.back" => Enable::Back,
         "go.forward" => Enable::Forward,
-        "edit_mode.enter" | "edit_mode.toggle" | "edit_tool.pages" | "edit_tool.text" | "rotate.left" | "rotate.right" => Enable::EditPages,
-        "pages.blank" | "pages.duplicate" => Enable::EditModePages,
+        "edit_mode.enter" | "edit_mode.toggle" | "edit_tool.pages" | "edit_tool.text" | "edit_tool.crop" | "rotate.left" | "rotate.right" => Enable::EditPages,
+        "pages.blank"
+        | "pages.duplicate"
+        | "pages.insert_image"
+        | "pages.extract"
+        | "crop.fit_content"
+        | "crop.swap_orientation"
+        | "crop.reset"
+        | "crop.apply_all" => Enable::EditModePages,
         "pages.delete" => Enable::PageDelete,
         "pages.move_up" => Enable::PageMoveUp,
         "pages.move_down" => Enable::PageMoveDown,
@@ -413,9 +435,12 @@ pub fn menu_bar_with(view: ViewSettings, shown: Option<Spread>, update_title: &s
                 entry("edit_mode.toggle", "Edit PDF", "e"),
                 entry("edit_tool.pages", "Edit Pages", ""),
                 entry("edit_tool.text", "Edit Text", ""),
+                entry("edit_tool.crop", "Crop Pages", ""),
                 line(),
                 entry("pages.blank", "Insert Blank Page", "N"),
+                entry("pages.insert_image", "Insert Image…", ""),
                 entry("pages.duplicate", "Duplicate Pages", "d"),
+                entry("pages.extract", "Extract Pages…", ""),
                 entry("pages.delete", "Delete Pages", ""),
                 line(),
                 entry("pages.move_up", "Move Up", ""),
@@ -441,6 +466,10 @@ pub fn menu_bar_with(view: ViewSettings, shown: Option<Spread>, update_title: &s
                 MenuEntry {
                     with_control: true,
                     ..entry("view.sidebar", if view.sidebar_hidden { "Show Sidebar" } else { "Hide Sidebar" }, "s")
+                },
+                MenuEntry {
+                    checked: view.page_grid,
+                    ..entry("view.page_grid", "Page Grid", "")
                 },
                 line(),
             ]
@@ -503,6 +532,7 @@ pub mod panel_style {
     pub const PRIMARY: &str = "primary";
     pub const SEGMENTS: &str = "segments";
     pub const ACTION_STRIP: &str = "action_strip";
+    pub const SECONDARY_STRIP: &str = "secondary_strip";
     pub const TEXT_FORMAT: &str = "text_format";
     pub const ROTATION: &str = "rotation";
     pub const UTILITY_TOGGLE: &str = "utility_toggle";
@@ -553,6 +583,14 @@ pub fn panel_with_tool(open: bool, edit_mode: bool, edit_tool: EditTool, can_rot
     panel_with_tool_and_scope(open, edit_mode, edit_tool, can_rotate, can_delete, false)
 }
 
+/// M5 extra state for the sidebar tool card (Page Grid toggle + Crop tool clipped-content highlight & scope).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct PanelExtras {
+    pub page_grid: bool,
+    pub has_clipped_content: bool,
+    pub crop_apply_all: bool,
+}
+
 /// Complete window panel composer (moved out of `recto-ffi`), combining Edit/Reading tools, Snapshot, and selection-aware rotation scope.
 pub fn window_panel(
     open: bool,
@@ -563,14 +601,43 @@ pub fn window_panel(
     multi_selected: bool,
     snapshot_on: bool,
 ) -> PanelModel {
-    let mut panel = panel_with_tool_and_scope(open, edit_mode, edit_tool, can_rotate, can_delete, multi_selected);
+    window_panel_with_extras(
+        open,
+        edit_mode,
+        edit_tool,
+        can_rotate,
+        can_delete,
+        multi_selected,
+        snapshot_on,
+        PanelExtras::default(),
+    )
+}
+
+/// Complete window panel composer including M5 Page Grid & Crop tool status.
+#[allow(clippy::too_many_arguments)]
+pub fn window_panel_with_extras(
+    open: bool,
+    edit_mode: bool,
+    edit_tool: EditTool,
+    can_rotate: bool,
+    can_delete: bool,
+    multi_selected: bool,
+    snapshot_on: bool,
+    extras: PanelExtras,
+) -> PanelModel {
+    let mut panel = panel_with_extras(open, edit_mode, edit_tool, can_rotate, can_delete, multi_selected, extras);
     crate::snapshot_menu::add_to_panel(&mut panel, snapshot_on, edit_mode);
     panel
 }
 
 /// Builds the compact rounded tool card model (Astra 2026-12-28 sidebar menu redesign).
 pub fn panel_with_tool_and_scope(open: bool, edit_mode: bool, edit_tool: EditTool, can_rotate: bool, can_delete: bool, multi_selected: bool) -> PanelModel {
-    let item = |id: &str, title: &str, compact_title: &str, symbol: &str, help: &str, selected: bool, enabled: bool, destructive: bool| PanelItem {
+    panel_with_extras(open, edit_mode, edit_tool, can_rotate, can_delete, multi_selected, PanelExtras::default())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn panel_item(id: &str, title: &str, compact_title: &str, symbol: &str, help: &str, selected: bool, enabled: bool, destructive: bool) -> PanelItem {
+    PanelItem {
         id: id.into(),
         title: title.into(),
         compact_title: compact_title.into(),
@@ -579,102 +646,232 @@ pub fn panel_with_tool_and_scope(open: bool, edit_mode: bool, edit_tool: EditToo
         symbol: symbol.into(),
         help: help.into(),
         destructive,
+    }
+}
+
+fn crop_tool_sections(can_rotate: bool, extras: PanelExtras) -> [PanelSection; 2] {
+    let (fit_title, fit_compact) = if extras.has_clipped_content {
+        ("Uncrop", "Uncrop")
+    } else {
+        ("Fit content", "Fit")
     };
-    let open = open || edit_mode;
-    let mut sections = Vec::new();
-    if edit_mode {
-        sections.push(PanelSection {
-            title: "Editing".into(),
-            compact_title: "Editing".into(),
-            items: vec![item(
-                "edit_mode.done",
-                "Done",
-                "Done",
-                "",
-                "Finish editing and return to reading",
-                false,
-                true,
-                false,
-            )],
-            style: panel_style::PRIMARY.into(),
-        });
-        let (guidance, compact_guidance) = match edit_tool {
-            EditTool::Pages => ("Drag pages to reorder", "Drag to reorder"),
-            EditTool::Text => ("Click a text block to edit", "Click text to edit"),
-        };
-        sections.push(PanelSection {
-            title: guidance.into(),
-            compact_title: compact_guidance.into(),
+    [
+        PanelSection {
+            title: "Crop".into(),
+            compact_title: "Crop".into(),
             items: vec![
-                item(
-                    "edit_tool.pages",
-                    "Pages",
-                    "Pages",
-                    "",
-                    "Organize pages",
-                    edit_tool == EditTool::Pages,
+                panel_item(
+                    "crop.fit_content",
+                    fit_title,
+                    fit_compact,
+                    "viewfinder",
+                    "Fit or uncrop page box to actual content bounds",
+                    extras.has_clipped_content,
                     can_rotate,
                     false,
                 ),
-                item(
-                    "edit_tool.text",
-                    "Text",
-                    "Text",
-                    "",
-                    "Edit text on the page",
-                    edit_tool == EditTool::Text,
+                panel_item(
+                    "crop.swap_orientation",
+                    "Swap box",
+                    "Swap",
+                    "arrow.triangle.2.circlepath",
+                    "Swap page box width and height without rotating content",
+                    false,
+                    can_rotate,
+                    false,
+                ),
+                panel_item(
+                    "crop.reset",
+                    "Reset",
+                    "Reset",
+                    "arrow.uturn.backward",
+                    "Reset page crop box to original document bounds",
+                    false,
                     can_rotate,
                     false,
                 ),
             ],
-            style: panel_style::SEGMENTS.into(),
-        });
-        match edit_tool {
-            EditTool::Pages => {
-                sections.push(PanelSection {
-                    title: "Pages".into(),
-                    compact_title: "Pages".into(),
-                    items: vec![
-                        item(
-                            "pages.blank",
-                            "Blank page",
-                            "Blank",
-                            "doc.badge.plus",
-                            "Insert a blank page after the active page",
-                            false,
-                            can_rotate,
-                            false,
-                        ),
-                        item(
-                            "pages.duplicate",
-                            "Duplicate",
-                            "Copy",
-                            "doc.on.doc",
-                            "Duplicate selected pages",
-                            false,
-                            can_rotate,
-                            false,
-                        ),
-                        item("pages.delete", "Delete", "Delete", "trash", "Delete selected pages", false, can_delete, true),
-                    ],
-                    style: panel_style::ACTION_STRIP.into(),
-                });
-            }
-            EditTool::Text => {
-                // Owner (2026-12-28): hide Pages actions when Text tool is active; show Text formatting controls instead.
-                sections.push(PanelSection {
-                    title: "Text format".into(),
-                    compact_title: "Text".into(),
-                    items: Vec::new(),
-                    style: panel_style::TEXT_FORMAT.into(),
-                });
-            }
+            style: panel_style::ACTION_STRIP.into(),
+        },
+        PanelSection {
+            title: "Scope".into(),
+            compact_title: "Scope".into(),
+            items: vec![panel_item(
+                "crop.apply_all",
+                if extras.crop_apply_all {
+                    "Applying to all pages"
+                } else {
+                    "Apply to all pages"
+                },
+                "All pages",
+                if extras.crop_apply_all { "checkmark.square.fill" } else { "square" },
+                "Apply crop, uncrop, or box swap to every page in the document",
+                extras.crop_apply_all,
+                can_rotate,
+                false,
+            )],
+            style: panel_style::SECONDARY_STRIP.into(),
+        },
+    ]
+}
+
+fn edit_mode_sections(edit_tool: EditTool, can_rotate: bool, can_delete: bool, extras: PanelExtras) -> Vec<PanelSection> {
+    let mut sections = vec![PanelSection {
+        title: "Editing".into(),
+        compact_title: "Editing".into(),
+        items: vec![panel_item(
+            "edit_mode.done",
+            "Done",
+            "Done",
+            "",
+            "Finish editing and return to reading",
+            false,
+            true,
+            false,
+        )],
+        style: panel_style::PRIMARY.into(),
+    }];
+    let (guidance, compact_guidance) = match edit_tool {
+        EditTool::Pages => ("Drag pages to reorder", "Drag to reorder"),
+        EditTool::Text => ("Click text to edit, or add a box", "Click text or add box"),
+        EditTool::Crop if extras.has_clipped_content => ("Content clipped outside page box", "Content clipped"),
+        EditTool::Crop => ("Drag handles to crop or expand", "Drag to crop/expand"),
+    };
+    sections.push(PanelSection {
+        title: guidance.into(),
+        compact_title: compact_guidance.into(),
+        items: vec![
+            panel_item(
+                "edit_tool.pages",
+                "Pages",
+                "Pages",
+                "",
+                "Organize pages",
+                edit_tool == EditTool::Pages,
+                can_rotate,
+                false,
+            ),
+            panel_item(
+                "edit_tool.text",
+                "Text",
+                "Text",
+                "",
+                "Edit or add text on the page",
+                edit_tool == EditTool::Text,
+                can_rotate,
+                false,
+            ),
+            panel_item(
+                "edit_tool.crop",
+                "Crop",
+                "Crop",
+                "",
+                "Crop, uncrop, or resize page box",
+                edit_tool == EditTool::Crop,
+                can_rotate,
+                false,
+            ),
+        ],
+        style: panel_style::SEGMENTS.into(),
+    });
+    match edit_tool {
+        EditTool::Pages => {
+            sections.push(PanelSection {
+                title: "Pages".into(),
+                compact_title: "Pages".into(),
+                items: vec![
+                    panel_item(
+                        "pages.blank",
+                        "Blank page",
+                        "Blank",
+                        "doc.badge.plus",
+                        "Insert a blank page after the active page",
+                        false,
+                        can_rotate,
+                        false,
+                    ),
+                    panel_item(
+                        "pages.duplicate",
+                        "Duplicate",
+                        "Copy",
+                        "doc.on.doc",
+                        "Duplicate selected pages",
+                        false,
+                        can_rotate,
+                        false,
+                    ),
+                    panel_item("pages.delete", "Delete", "Delete", "trash", "Delete selected pages", false, can_delete, true),
+                ],
+                style: panel_style::ACTION_STRIP.into(),
+            });
+            sections.push(PanelSection {
+                title: "More".into(),
+                compact_title: "More".into(),
+                items: vec![
+                    panel_item(
+                        "pages.insert_image",
+                        "Image…",
+                        "Image",
+                        "photo.badge.plus",
+                        "Insert a PNG or JPEG image as a page",
+                        false,
+                        can_rotate,
+                        false,
+                    ),
+                    panel_item(
+                        "pages.extract",
+                        "Extract…",
+                        "Split",
+                        "rectangle.portrait.and.arrow.right",
+                        "Extract selected pages to a new PDF",
+                        false,
+                        can_rotate,
+                        false,
+                    ),
+                    panel_item(
+                        "view.page_grid",
+                        "Grid",
+                        "Grid",
+                        "square.grid.2x2",
+                        "Toggle overview page grid",
+                        extras.page_grid,
+                        can_rotate,
+                        false,
+                    ),
+                ],
+                style: panel_style::SECONDARY_STRIP.into(),
+            });
         }
+        EditTool::Text => {
+            sections.push(PanelSection {
+                title: "Text format".into(),
+                compact_title: "Text".into(),
+                items: Vec::new(),
+                style: panel_style::TEXT_FORMAT.into(),
+            });
+        }
+        EditTool::Crop => sections.extend(crop_tool_sections(can_rotate, extras)),
+    }
+    sections
+}
+
+fn panel_with_extras(
+    open: bool,
+    edit_mode: bool,
+    edit_tool: EditTool,
+    can_rotate: bool,
+    can_delete: bool,
+    multi_selected: bool,
+    extras: PanelExtras,
+) -> PanelModel {
+    let open = open || edit_mode;
+    let mut sections = if edit_mode {
+        edit_mode_sections(edit_tool, can_rotate, can_delete, extras)
     } else if open {
-        sections.push(PanelSection {
+        vec![PanelSection {
             title: "Editing".into(),
             compact_title: "Editing".into(),
-            items: vec![item(
+            items: vec![panel_item(
                 "edit_mode.enter",
                 "Edit PDF",
                 "Edit",
@@ -685,8 +882,10 @@ pub fn panel_with_tool_and_scope(open: bool, edit_mode: bool, edit_tool: EditToo
                 false,
             )],
             style: panel_style::TRAILING_ACTION.into(),
-        });
-    }
+        }]
+    } else {
+        Vec::new()
+    };
     if open {
         let (scope, compact_scope, left_help, right_help) = if !edit_mode {
             ("Rotate all pages", "Rotate all", "Rotate all pages left", "Rotate all pages right")
@@ -699,8 +898,8 @@ pub fn panel_with_tool_and_scope(open: bool, edit_mode: bool, edit_tool: EditToo
             title: scope.into(),
             compact_title: compact_scope.into(),
             items: vec![
-                item("rotate.left", "Rotate left", "Left", "rotate.left", left_help, false, can_rotate, false),
-                item("rotate.right", "Rotate right", "Right", "rotate.right", right_help, false, can_rotate, false),
+                panel_item("rotate.left", "Rotate left", "Left", "rotate.left", left_help, false, can_rotate, false),
+                panel_item("rotate.right", "Rotate right", "Right", "rotate.right", right_help, false, can_rotate, false),
             ],
             style: panel_style::ROTATION.into(),
         });
@@ -772,11 +971,19 @@ pub fn action(id: &str) -> Option<Action> {
         "edit_mode.toggle" => Action::ToggleEditMode,
         "edit_tool.pages" => Action::EditTool(EditTool::Pages),
         "edit_tool.text" => Action::EditTool(EditTool::Text),
+        "edit_tool.crop" => Action::EditTool(EditTool::Crop),
         "pages.blank" => Action::PageBlank,
+        "pages.insert_image" => Action::PageInsertImage,
         "pages.duplicate" => Action::PageDuplicate,
+        "pages.extract" => Action::PageExtract,
         "pages.delete" => Action::PageDelete,
         "pages.move_up" => Action::PageMoveStep(-1),
         "pages.move_down" => Action::PageMoveStep(1),
+        "view.page_grid" => Action::TogglePageGrid,
+        "crop.fit_content" => Action::CropFitContent,
+        "crop.swap_orientation" => Action::CropSwapOrientation,
+        "crop.reset" => Action::CropReset,
+        "crop.apply_all" => Action::CropApplyAll,
         "find.open" => Action::FindOpen,
         "find.next" => Action::FindStep(true),
         "find.previous" => Action::FindStep(false),
@@ -901,11 +1108,12 @@ mod tests {
                 panel_style::UTILITY_TOGGLE,
                 panel_style::SEGMENTS,
                 panel_style::ACTION_STRIP,
+                panel_style::SECONDARY_STRIP,
                 panel_style::ROTATION,
             ]
         );
         assert!(edit_pages.sections[3].items[2].destructive);
-        assert_eq!(edit_pages.sections[4].title, "Rotate selection");
+        assert_eq!(edit_pages.sections[5].title, "Rotate selection");
 
         let edit_text = window_panel(false, true, EditTool::Text, true, true, true, false);
         let edit_styles: Vec<&str> = edit_text.sections.iter().map(|s| s.style.as_str()).collect();
@@ -924,7 +1132,7 @@ mod tests {
             "Text tool must hide all Pages actions (owner, 2026-12-28)"
         );
         assert_eq!(edit_text.sections[1].items[0].symbol, "camera");
-        assert_eq!(edit_text.sections[2].title, "Click a text block to edit");
+        assert_eq!(edit_text.sections[2].title, "Click text to edit, or add a box");
         assert!(edit_text.sections[2].items[1].selected && !edit_text.sections[2].items[0].selected);
         assert_eq!(edit_text.sections[4].title, "Rotate selection");
         let ids: Vec<&str> = edit_text.sections.iter().flat_map(|s| &s.items).map(|i| i.id.as_str()).collect();

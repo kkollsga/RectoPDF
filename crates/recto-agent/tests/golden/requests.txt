@@ -1050,3 +1050,17 @@ null
 {"cmd":"text_edit_delete","tab":"#2","block":"blk-0123456789abcdef","page":2}
 {"cmd":"text_edit_delete","block":"blk-0123456789abcdef","page":1,"extra":1}
 {"cmd":"text_edit_delete","page":1}
+{"cmd":"page_box_info","page":1}
+{"cmd":"page_box_info","page":1,"extra":1}
+{"cmd":"page_box","pages":"1","fit_content":true}
+{"cmd":"page_box","pages":"1","swap_orientation":true,"extra":1}
+{"cmd":"page_insert_image","path":"/d/photo.png","at":2,"fit":"median"}
+{"cmd":"page_insert_image","path":"/d/photo.png","extra":1}
+{"cmd":"page_extract","pages":"1-2","out":"/d/out.pdf"}
+{"cmd":"page_extract","pages":"1-2","out":"/d/out.pdf","replace":true,"extra":1}
+{"cmd":"page_transfer","from":"#1","pages":"1-2","to":"#2","at":1}
+{"cmd":"page_transfer","from":"#1","pages":"1-2","extra":1}
+{"cmd":"text_edit_add","page":1,"rect":"72,620,420,720","text":"Hello","size":"14","color":"#1E40AF"}
+{"cmd":"text_edit_add","page":1,"rect":"72,620,420,720","text":"Hello","extra":1}
+{"cmd":"view","grid":"toggle"}
+{"cmd":"edit_tool","tool":"crop"}

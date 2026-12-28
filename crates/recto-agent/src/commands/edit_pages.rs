@@ -45,7 +45,10 @@ impl TryFrom<line::EditTool> for EditTool {
         let tool = SessionEditTool::from_name(&line.tool).ok_or_else(|| {
             AgentError::new(
                 Code::USAGE,
-                format!("`{}` isn't an edit tool. Choose `pages` or `text`.", recto_core::clean_line(&line.tool)),
+                format!(
+                    "`{}` isn't an edit tool. Choose `pages`, `text`, or `crop`.",
+                    recto_core::clean_line(&line.tool)
+                ),
                 exit::USAGE,
             )
         })?;
@@ -101,7 +104,7 @@ impl Cmd for EditTool {
         Ok(cx.access.with(|s| {
             let was_tool = s.viewing().edit_tool();
             let was_mode = s.viewing().edit_mode();
-            if tool == SessionEditTool::Text && !was_mode {
+            if tool != SessionEditTool::Pages && !was_mode {
                 s.viewing_mut().set_edit_mode(true);
             }
             s.viewing_mut().set_edit_tool(tool);
@@ -127,16 +130,16 @@ pub(crate) const ROWS_EDIT_TOOL: &[Spec] = &[Spec {
     tag: "edit_tool",
     group: GROUP_EDIT,
     access: Access::At(Level::Control),
-    summary: "Selects the active tool inside Edit Mode: `pages` (sidebar page organization) or `text` (in-place text editing). Switching to `text` enables Edit Mode if it was off.",
+    summary: "Selects the active tool inside Edit Mode: `pages` (sidebar page organization), `text` (in-place text editing), or `crop` (lossless page box crop/uncrop). Switching to `text` or `crop` enables Edit Mode if it was off.",
     args: &[Arg {
         key: "tool",
         flag: None,
         kind: Kind::Choice(SessionEditTool::WORDS),
         required: true,
-        help: "`pages` or `text`.",
+        help: "`pages`, `text`, or `crop`.",
     }],
     data: "`{ tool, edit_mode, changed }`: the active edit tool, whether edit mode is on, and whether that changed.",
-    examples: &["recto edit tool pages", "recto edit tool text"],
+    examples: &["recto edit tool pages", "recto edit tool text", "recto edit tool crop"],
     ..BASE
 }];
 
@@ -221,31 +224,11 @@ impl Cmd for PageBlank {
             let mut owned_sources: HashMap<u16, (PathBuf, Option<recto_platform::FileStamp>)> = HashMap::new();
             owned_sources.insert(0, (own_path, own_stamp));
             let pinned = page_clipboard::PinnedTarget::capture(s, id);
-            let slots: Vec<(u16, u32, u8, Option<[f32; 2]>)> = match s.lists().get(id) {
-                None => (0..tab.page_count).map(|page| (0, page, 0, None)).collect(),
-                Some(edits) => {
-                    for (idx, added) in edits.added_sources().iter().enumerate() {
-                        if added.blank.is_none() {
-                            owned_sources.insert(u16::try_from(idx + 1).unwrap_or(u16::MAX), (added.path.to_path_buf(), added.stamp));
-                        }
-                    }
-                    edits
-                        .slots()
-                        .iter()
-                        .map(|slot| {
-                            let blank = (slot.source != 0)
-                                .then(|| {
-                                    edits
-                                        .added_sources()
-                                        .get(usize::from(slot.source) - 1)
-                                        .and_then(|a| a.blank.map(BlankSize::to_pt))
-                                })
-                                .flatten();
-                            (slot.source, slot.page, slot.quarter_turns, blank)
-                        })
-                        .collect()
-                }
-            };
+            // S18: Share the exact same staged-box + native `/Rotate` + `/UserUnit` median descriptor builder as `page insert-image`.
+            let (slots, added_meta) = super::image_page::collect_median_slots(s.lists().get(id), tab.page_count);
+            for (src_idx, path, stamp) in added_meta {
+                owned_sources.insert(src_idx, (path, stamp));
+            }
             Ok::<_, AgentError>((pinned, slots, owned_sources, own_password))
         })?;
 
@@ -263,7 +246,7 @@ impl Cmd for PageBlank {
                 )
             })
             .collect();
-        let median_pt = recto_core::blank::median_for_slots(&slots, &source_refs);
+        let median_pt = recto_core::blank::median_for_slots_with_boxes(&slots, &source_refs);
         let size = BlankSize::from_pt(median_pt[0], median_pt[1])
             .unwrap_or_else(|| BlankSize::from_pt(recto_core::blank::DEFAULT_PAGE_SIZE[0], recto_core::blank::DEFAULT_PAGE_SIZE[1]).unwrap());
         let [w, h] = size.to_pt();

@@ -442,6 +442,10 @@ final class CenteringClipView: NSClipView {
         takeKeyboardFromSidebar()
         measured {
             let point = documentView.convert(place, from: nil)
+            if textOverlay.beginM5Drag(atDocument: point, pageLayers: pageLayers, documentView: documentView) {
+                syncTextEditorOverlay(forceRedraw: true)
+                return
+            }
             if textOverlay.shouldInterceptPointer(atDocument: point, pageLayers: pageLayers, documentView: documentView) {
                 textOverlay.handleClick(atDocument: point, clicks: clicks, shift: shift)
                 syncTextEditorOverlay()
@@ -454,9 +458,10 @@ final class CenteringClipView: NSClipView {
 
     func pointerDragged(atWindow place: NSPoint) {
         measured {
+            let point = documentView.convert(place, from: nil)
+            if textOverlay.updateM5Drag(atDocument: point, pageLayers: pageLayers, documentView: documentView) { return }
             if textOverlay.acceptsPointer && textOverlay.hasDraft { return }
             dragInWindow = place
-            let point = documentView.convert(place, from: nil)
             apply(core.selectionDrag(pane: pane, x: point.x, y: point.y))
             keepScrollingIfPastTheEdge()
         }
@@ -464,6 +469,10 @@ final class CenteringClipView: NSClipView {
 
     func pointerUp() {
         measured {
+            if textOverlay.endM5Drag() {
+                syncTextEditorOverlay(forceRedraw: true)
+                return
+            }
             if textOverlay.acceptsPointer && textOverlay.hasDraft && dragInWindow == nil { return }
             dragInWindow = nil
             autoscrollTimer?.invalidate()
@@ -480,6 +489,11 @@ final class CenteringClipView: NSClipView {
             let onPage = scrollView.hitTest(inFrame) === documentView || isQuiet
             let point = documentView.convert(place, from: nil)
             if textOverlay.acceptsPointer && pane == core.readingPane() && onPage {
+                if textOverlay.isPlaceBoxMode || textOverlay.isCropActive {
+                    setCursor("crosshair")
+                    setLinkHint(nil)
+                    return
+                }
                 textOverlay.handleHover(atDocument: point)
                 syncTextEditorOverlay()
                 setCursor(textOverlay.hoveredEditable ? "ibeam" : "arrow")
@@ -494,6 +508,8 @@ final class CenteringClipView: NSClipView {
 
     /// Called whenever the reading pane's text editor overlay updates its formatting model.
     var onTextFormatChanged: ((TextFormatModel?) -> Void)?
+    /// Called whenever the reading pane's M5 overlay updates `pageGrid` or requests an open/save dialog.
+    var onM5OverlayChanged: ((Bool, String?) -> Void)?
 
     /// Synchronizes Rust's in-place text editor overlay & `NSTextInputClient` onto this pane's page layers.
     func syncTextEditorOverlay(forceRedraw: Bool = false) {
@@ -509,6 +525,7 @@ final class CenteringClipView: NSClipView {
         )
         if isReading {
             onTextFormatChanged?(textOverlay.model?.format)
+            onM5OverlayChanged?(textOverlay.model?.pageGrid ?? false, textOverlay.model?.dialog)
         }
     }
 

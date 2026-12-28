@@ -55,12 +55,20 @@ fn user_unit_of(reader: &IndexedReader, entry: &PageMapEntry) -> f32 {
     if unit.is_finite() && unit > 0.0 && unit <= 75_000.0 { unit } else { 1.0 }
 }
 
-/// Displayed physical size `(width_pt, height_pt)` of one PDF page after `/MediaBox` ∩ `/CropBox`,
-/// native `/Rotate` + `extra_quarter_turns`, and `/UserUnit` scaling.
-pub fn displayed_page_size(reader: &IndexedReader, entry: &PageMapEntry, extra_quarter_turns: u8) -> Option<[f32; 2]> {
+/// Displayed physical size `(width_pt, height_pt)` of one PDF page, honoring an optional staged visible-box
+/// user-space override `[w, h]` together with the page's native `/Rotate`, `/UserUnit`, and `extra_quarter_turns`
+/// (Astra M5 S18).
+pub fn displayed_page_size_with_box(
+    reader: &IndexedReader,
+    entry: &PageMapEntry,
+    extra_quarter_turns: u8,
+    staged_box_size: Option<[f32; 2]>,
+) -> Option<[f32; 2]> {
     let frame = frame_of(reader, entry);
-    let raw_w = frame.right - frame.left;
-    let raw_h = frame.top - frame.bottom;
+    let (raw_w, raw_h) = match staged_box_size {
+        Some([sw, sh]) => (sw, sh),
+        None => (frame.right - frame.left, frame.top - frame.bottom),
+    };
     if !(raw_w.is_finite() && raw_h.is_finite()) || raw_w <= 0.0 || raw_h <= 0.0 {
         return None;
     }
@@ -72,6 +80,12 @@ pub fn displayed_page_size(reader: &IndexedReader, entry: &PageMapEntry, extra_q
     let total_turns = (frame.turns.wrapping_add(extra_quarter_turns)) & 3;
     let (shown_w, shown_h) = if total_turns & 1 == 1 { (h, w) } else { (w, h) };
     Some([shown_w.clamp(MIN_PAGE_PT, MAX_PAGE_PT), shown_h.clamp(MIN_PAGE_PT, MAX_PAGE_PT)])
+}
+
+/// Displayed physical size `(width_pt, height_pt)` of one PDF page after `/MediaBox` ∩ `/CropBox`,
+/// native `/Rotate` + `extra_quarter_turns`, and `/UserUnit` scaling.
+pub fn displayed_page_size(reader: &IndexedReader, entry: &PageMapEntry, extra_quarter_turns: u8) -> Option<[f32; 2]> {
+    displayed_page_size_with_box(reader, entry, extra_quarter_turns, None)
 }
 
 /// Computes exact independent medians of displayed page widths and heights in physical PDF points using
@@ -110,38 +124,46 @@ pub struct SourceSpec<'a> {
     pub expected_stamp: Option<FileStamp>,
 }
 
-/// Computes the exact independent medians of displayed page widths and heights across an edited document's
-/// surviving pages (up to [`MAX_MEDIAN_PAGES`]).
-/// `slots` yields `(source_index, page_in_source, extra_quarter_turns, optional_blank_size)`.
-/// `sources` maps `source_index` (`0` = own file, `1..` = added files) to its [`SourceSpec`].
-///
-/// Deduplicates unique `(source, page)` entries per source and opens at most ONE reader at a time (verifying
-/// `expected_stamp` before trusting its dimensions) so peak memory and I/O stay tightly bounded even on
-/// 200,000-page or periodic alternating-orientation documents.
-pub fn median_for_slots(slots: &[(u16, u32, u8, Option<[f32; 2]>)], sources: &HashMap<u16, SourceSpec<'_>>) -> [f32; 2] {
+/// Slot descriptor for [`median_for_slots_with_boxes`].
+#[derive(Clone, Copy, Debug)]
+pub struct MedianSlot {
+    pub source: u16,
+    pub page: u32,
+    pub turns: u8,
+    pub blank_pt: Option<[f32; 2]>,
+    pub staged_box_pt: Option<[f32; 2]>,
+}
+
+/// Computes exact independent medians of displayed page widths and heights, combining staged page-box
+/// user-space dimensions with each PDF page's native `/Rotate`, `/UserUnit`, and edit quarter-turns (Astra M5 S18).
+pub fn median_for_slots_with_boxes(slots: &[MedianSlot], sources: &HashMap<u16, SourceSpec<'_>>) -> [f32; 2] {
     let count = slots.len().min(MAX_MEDIAN_PAGES);
     if count == 0 {
         return DEFAULT_PAGE_SIZE;
     }
-    // Per source, map `page -> [unswapped_count, swapped_count]` so each unique PDF page is read once
-    // while preserving exact multiplicities and rotation parity across all surviving slots.
-    let mut by_source: HashMap<u16, HashMap<u32, [u32; 2]>> = HashMap::new();
+    // Group non-blank slots by `(source, page)` and store `(turns_parity, optional_staged_box_pt)` so each
+    // unique source reader & page map is opened once while preserving native `/Rotate` + `/UserUnit`!
+    type PageSlotEntries = Vec<(u8, Option<[f32; 2]>)>;
+    let mut by_source: HashMap<u16, HashMap<u32, PageSlotEntries>> = HashMap::new();
     let mut sizes = Vec::with_capacity(count);
 
-    for &(source, page, turns, blank) in &slots[..count] {
-        if let Some(size) = blank {
-            if is_valid_size(size) {
-                let (w, h) = if turns & 1 == 1 { (size[1], size[0]) } else { (size[0], size[1]) };
+    for slot in &slots[..count] {
+        if let Some(blank) = slot.blank_pt {
+            let eff = slot.staged_box_pt.unwrap_or(blank);
+            if is_valid_size(eff) {
+                let (w, h) = if slot.turns & 1 == 1 { (eff[1], eff[0]) } else { (eff[0], eff[1]) };
                 sizes.push([w, h]);
             }
             continue;
         }
-        let counts = by_source.entry(source).or_default().entry(page).or_insert([0, 0]);
-        let parity = usize::from(turns & 1);
-        counts[parity] = counts[parity].saturating_add(1);
+        by_source
+            .entry(slot.source)
+            .or_default()
+            .entry(slot.page)
+            .or_default()
+            .push((slot.turns & 1, slot.staged_box_pt));
     }
 
-    // Open at most ONE source reader at a time so multi-source documents never accumulate open readers.
     let mut source_ids: Vec<u16> = by_source.keys().copied().collect();
     source_ids.sort_unstable();
     for source in source_ids {
@@ -163,21 +185,42 @@ pub fn median_for_slots(slots: &[(u16, u32, u8, Option<[f32; 2]>)], sources: &Ha
             continue;
         };
         if let Some(pages) = by_source.get(&source) {
-            for (&page, &[unswapped, swapped]) in pages {
-                if let Some(page_entry) = map.get(page as usize)
-                    && let Some([w, h]) = displayed_page_size(&reader, page_entry, 0)
-                {
-                    for _ in 0..unswapped {
-                        sizes.push([w, h]);
-                    }
-                    for _ in 0..swapped {
-                        sizes.push([h, w]);
+            for (&page, entries) in pages {
+                let Some(page_entry) = map.get(page as usize) else {
+                    continue;
+                };
+                for &(turns_parity, staged_box) in entries {
+                    if let Some(sz) = displayed_page_size_with_box(&reader, page_entry, turns_parity, staged_box) {
+                        sizes.push(sz);
                     }
                 }
             }
         }
     }
     median_page_size(&sizes)
+}
+
+/// Computes the exact independent medians of displayed page widths and heights across an edited document's
+/// surviving pages (up to [`MAX_MEDIAN_PAGES`]).
+/// `slots` yields `(source_index, page_in_source, extra_quarter_turns, optional_blank_size)`.
+/// `sources` maps `source_index` (`0` = own file, `1..` = added files) to its [`SourceSpec`].
+///
+/// Deduplicates unique `(source, page)` entries per source and opens at most ONE reader at a time (verifying
+/// `expected_stamp` before trusting its dimensions) so peak memory and I/O stay tightly bounded even on
+/// 200,000-page or periodic alternating-orientation documents.
+pub fn median_for_slots(slots: &[(u16, u32, u8, Option<[f32; 2]>)], sources: &HashMap<u16, SourceSpec<'_>>) -> [f32; 2] {
+    let wrapped: Vec<MedianSlot> = slots
+        .iter()
+        .take(MAX_MEDIAN_PAGES)
+        .map(|&(source, page, turns, blank_pt)| MedianSlot {
+            source,
+            page,
+            turns,
+            blank_pt,
+            staged_box_pt: None,
+        })
+        .collect();
+    median_for_slots_with_boxes(&wrapped, sources)
 }
 
 /// Deterministic filename for a blank page of `[width_pt, height_pt]`.
@@ -448,5 +491,59 @@ mod tests {
             }
         });
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Failure (Astra M5 S18): staged page-box dimensions passed through the synthetic-blank branch lose
+    /// native `/Rotate 90` and `/UserUnit 2`, returning `100×200` instead of `400×200` physical points.
+    #[test]
+    fn median_for_slots_with_boxes_preserves_native_rotate_and_user_unit() {
+        use lopdf::{Dictionary, Document, Object};
+        use recto_testpdf::TempPdf;
+
+        let mut doc = Document::with_version("1.7");
+        let pages_id = doc.new_object_id();
+        let pid = doc.add_object(Dictionary::from_iter([
+            ("Type", Object::Name(b"Page".to_vec())),
+            ("Parent", Object::Reference(pages_id)),
+            ("MediaBox", Object::Array(vec![0.into(), 0.into(), 300.into(), 400.into()])),
+            ("Rotate", Object::Integer(90)),
+            ("UserUnit", Object::Real(2.0)),
+        ]));
+        doc.objects.insert(
+            pages_id,
+            Object::Dictionary(Dictionary::from_iter([
+                ("Type", Object::Name(b"Pages".to_vec())),
+                ("Kids", Object::Array(vec![Object::Reference(pid)])),
+                ("Count", Object::Integer(1)),
+            ])),
+        );
+        let cat = doc.add_object(Dictionary::from_iter([
+            ("Type", Object::Name(b"Catalog".to_vec())),
+            ("Pages", Object::Reference(pages_id)),
+        ]));
+        doc.trailer.set("Root", cat);
+        let mut bytes = Vec::new();
+        #[allow(clippy::disallowed_methods)]
+        doc.save_to(&mut bytes).unwrap();
+        let pdf = TempPdf::new("m5_s18_rotate_userunit.pdf", &bytes);
+        let stamp = recto_platform::file_stamp(&pdf.0).unwrap();
+
+        let slots = [MedianSlot {
+            source: 0,
+            page: 0,
+            turns: 0,
+            blank_pt: None,
+            staged_box_pt: Some([100.0, 200.0]),
+        }];
+        let mut sources = HashMap::new();
+        sources.insert(
+            0u16,
+            SourceSpec {
+                path: &pdf.0,
+                password: None,
+                expected_stamp: Some(stamp),
+            },
+        );
+        assert_eq!(median_for_slots_with_boxes(&slots, &sources), [400.0, 200.0]);
     }
 }

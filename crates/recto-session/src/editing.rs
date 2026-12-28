@@ -65,6 +65,23 @@ impl crate::parts::PartMut<'_, PageEdits> {
         crate::edit::text::replace_block_with_style(self.0, position, block_id, original_hash, new_text, style)
     }
 
+    /// [`crate::edit::text::add_or_update_text_box`]: stages a new added text box (or updates/removes an existing one).
+    pub fn add_text_box(
+        &mut self,
+        position: u32,
+        block_id: String,
+        rect_tenths: [i32; 4],
+        new_text: Option<String>,
+        style: recto_core::text_edit::TextStyleOverride,
+    ) -> Result<bool, EditError> {
+        crate::edit::text::add_or_update_text_box(self.0, position, block_id, rect_tenths, new_text, style)
+    }
+
+    /// [`crate::edit::page_box::set_page_boxes`]: stages one or more lossless page-box edits atomically.
+    pub fn set_page_boxes(&mut self, changes: &[(u32, Option<recto_core::page_box::PageBoxEdit>)]) -> Result<bool, EditError> {
+        crate::edit::page_box::set_page_boxes(self.0, changes)
+    }
+
     /// Which page is at a position, by what it is (`source`, page there): what a highlight is held by.
     pub fn page_at(&self, position: u32) -> Option<(u16, u32)> {
         self.0.slots().get(position as usize).map(|slot| (slot.source, slot.page))

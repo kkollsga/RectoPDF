@@ -496,6 +496,7 @@ pub struct Facts {
     pub chosen_paper: Option<Paper>,
     pub sidebar_hidden: bool,
     pub agent_icon_hidden: bool,
+    pub page_grid: bool,
     pub reading: ReadingFacts,
     pub compare_synced: bool,
     /// What Open Recent was built from, and the list if that has changed since the last pass.
@@ -581,6 +582,7 @@ pub fn read<L: DocLoader>(session: &Session<L>, held: &Held) -> Facts {
         chosen_paper: view.paper,
         sidebar_hidden: view.sidebar_hidden,
         agent_icon_hidden: view.agent_icon_hidden,
+        page_grid: view.page_grid,
         reading: ReadingFacts::none(false),
         compare_synced,
         recent_key,
@@ -1659,6 +1661,7 @@ mod tests {
             paper: Some(Paper::Warm),
             sidebar_hidden: true,
             agent_icon_hidden: true,
+            page_grid: false,
         });
         let facts = read(&s, &nothing_held());
         assert_eq!(facts.chosen_paper, Some(Paper::Warm));

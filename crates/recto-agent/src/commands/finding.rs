@@ -17,6 +17,9 @@ pub struct Find {
     pub ask: FindAsk,
     /// Most hits in the answer: at least one.
     pub limit: Option<NonZeroU32>,
+    /// Internal active-tab pin populated by `execute` so an intervening tab switch cannot redirect Find onto a
+    /// protected tab (never serialized on the wire — Astra M5 B11 Round 4).
+    pub bound_tab: Option<TabId>,
 }
 
 /// What `find` is asked to do.
@@ -99,7 +102,7 @@ impl TryFrom<line::Find> for Find {
             (None, None) if close => FindAsk::Close,
             (None, None) => FindAsk::Look,
         };
-        Ok(Self { ask, limit })
+        Ok(Self { ask, limit, bound_tab: None })
     }
 }
 
@@ -139,7 +142,11 @@ impl std::fmt::Debug for Find {
 
 impl From<FindAsk> for Find {
     fn from(ask: FindAsk) -> Self {
-        Self { ask, limit: None }
+        Self {
+            ask,
+            limit: None,
+            bound_tab: None,
+        }
     }
 }
 
@@ -188,7 +195,7 @@ impl Cmd for Find {
         json!({ "query": query.is_some(), "next": next, "previous": previous, "jump": jump, "hit": hit, "open": open, "close": close })
     }
     fn run<A: SessionAccess>(&self, cx: &mut Cx<'_, A>) -> Result<Value, AgentError> {
-        find::command(cx.access, cx.actor, &self.ask, self.limit, cx.events)
+        find::command(cx.access, cx.actor, &self.ask, self.limit, self.bound_tab, cx.events)
     }
     fn human(data: &Value) -> String {
         words(data)

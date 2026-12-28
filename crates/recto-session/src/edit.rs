@@ -20,6 +20,7 @@ pub mod instances;
 pub mod marks;
 pub mod matcher;
 pub mod multi;
+pub mod page_box;
 pub mod rebase;
 mod step;
 pub mod text;
@@ -197,6 +198,8 @@ pub struct PageEdits {
     instances: Option<Box<Instances>>,
     /// Staged logical in-place text edits per page instance ([`text`]). `None` until a text edit is staged.
     text: Option<Box<text::TextEdits>>,
+    /// Staged lossless page-box edits per page instance ([`page_box`]). `None` until a box edit is staged.
+    boxes: Option<Box<page_box::BoxEdits>>,
 }
 
 /// **A list's undo and redo,** and what they hold against the caps. One part of [`PageEdits`], so the list's fields say what it is (R4.3: the
@@ -307,6 +310,7 @@ impl PageEdits {
             identities: None,
             instances: None,
             text: None,
+            boxes: None,
         }
     }
 
@@ -380,6 +384,7 @@ impl PageEdits {
             next_instance_id: self.instances.as_deref().map_or(0, Instances::next_id),
             next_mark_id: self.marks.next_id(),
             text_edits: text::to_records(self),
+            box_edits: page_box::to_records(self),
         }
     }
 
@@ -404,6 +409,7 @@ impl PageEdits {
         marks.count_past_raw(record.next_mark_id);
         let slots = slots_of(&record.pages);
         let text = text::from_records(&record.text_edits);
+        let boxes = page_box::from_records(&record.box_edits);
         let slot_instances =
             (!record.slot_instances.is_empty()).then(|| Box::new(Instances::from_ids(instances::ids_of(&record.slot_instances), record.next_instance_id)));
         // A highlight the history can bring back keeps its number: a new one starts past every number named.
@@ -433,6 +439,7 @@ impl PageEdits {
             identities: None,
             instances: slot_instances,
             text,
+            boxes,
         };
         instances::sync_after_load(&mut edits);
         edits.flags.differs = edits.differs_from_the_file();
@@ -468,6 +475,7 @@ impl PageEdits {
             }
         }
         text::hash_active(self, &mut hash);
+        page_box::hash_active(self, &mut hash);
         (u64::from(hash.finalize()) << 32) | u64::from(low) | 1
     }
 
@@ -583,6 +591,7 @@ impl PageEdits {
                 multi::insert_blank(self, *at, multi::BlankSize(*w, *h))
             }
             JournalOp::Text(op) => text::apply_op(self, op).then_some(()).ok_or(EditError::OutOfRange),
+            JournalOp::PageBox(op) => page_box::apply_op(self, op).then_some(()).ok_or(EditError::OutOfRange),
             JournalOp::Undo => self.undo().then_some(()).ok_or(EditError::OutOfRange),
             JournalOp::Redo => self.redo().then_some(()).ok_or(EditError::OutOfRange),
             JournalOp::Saving(target) => {
@@ -695,8 +704,9 @@ impl PageEdits {
     fn differs_from_the_file(&self) -> bool {
         #[cfg(test)]
         tests::count_look();
-        // Every page in its own place, from its own file, with no turn and no staged text edits.
+        // Every page in its own place, from its own file, with no turn, no staged text edits, and no staged box edits.
         text::has_any_on_active_slots(self)
+            || page_box::has_any_on_active_slots(self)
             || self
                 .slots
                 .iter()
@@ -850,6 +860,7 @@ impl PageEdits {
         }
         out.rolled_off += marks::saved(self, own_pages_at.map(|source| (source, holds.as_deref())), marks);
         out.rolled_off += text::saved(self, own_pages_at.map(|source| (source, holds.as_deref())));
+        out.rolled_off += page_box::saved(self, own_pages_at.map(|source| (source, holds.as_deref())));
         self.file_pages = pages as usize;
         self.changes += 1;
         // The saved file is what the edits are about now: each page named goes to its place in it, to be read again there.
@@ -948,20 +959,11 @@ impl PageEdits {
         if let Some(store) = self.text.as_deref() {
             store.iter().for_each(|entry| note(entry.source));
         }
+        if let Some(store) = self.boxes.as_deref() {
+            store.iter().for_each(|entry| note(entry.source));
+        }
         for entry in self.history.undo.iter().chain(&self.history.redo) {
-            match &entry.step {
-                Step::Restore { restored, .. } => restored.slots.iter().for_each(|slot| note(slot.source)),
-                Step::Multi(multi) => {
-                    if let multi::MultiStep::RestoreRuns { runs } = &**multi {
-                        for (_, restored) in runs {
-                            restored.slots.iter().for_each(|slot| note(slot.source));
-                        }
-                    }
-                }
-                Step::Mark(step) => step.adds().iter().for_each(|mark| note(mark.source)),
-                Step::Text(step) => note(step.source),
-                _ => {}
-            }
+            entry.step.visit_sources(&mut note);
         }
         if used.iter().all(|used| *used) {
             return Vec::new();
@@ -984,20 +986,11 @@ impl PageEdits {
         if let Some(store) = self.text.as_deref_mut() {
             store.sources_mut().for_each(renumber);
         }
+        if let Some(store) = self.boxes.as_deref_mut() {
+            store.sources_mut().for_each(renumber);
+        }
         for entry in self.history.undo.iter_mut().chain(&mut self.history.redo) {
-            match &mut entry.step {
-                Step::Restore { restored, .. } => restored.slots.iter_mut().for_each(|slot| renumber(&mut slot.source)),
-                Step::Multi(multi) => {
-                    if let multi::MultiStep::RestoreRuns { runs } = &mut **multi {
-                        for (_, restored) in runs {
-                            restored.slots.iter_mut().for_each(|slot| renumber(&mut slot.source));
-                        }
-                    }
-                }
-                Step::Mark(step) => step.adds_mut().iter_mut().for_each(|mark| renumber(&mut mark.source)),
-                Step::Text(step) => renumber(&mut step.source),
-                _ => {}
-            }
+            entry.step.remap_sources(renumber);
         }
         let mut let_go = Vec::new();
         for (added, used) in std::mem::take(&mut self.added).into_iter().zip(used) {
@@ -1147,9 +1140,7 @@ impl PageEdits {
         if legacy > 0 && self.instances.as_deref().is_some_and(|inst| !inst.can_alloc(legacy)) {
             return Err(EditError::TooManyPages);
         }
-        if let Step::Text(step) = &top.step
-            && !text::can_apply(self, step)
-        {
+        if !top.step.can_apply(self) {
             return Err(EditError::HistoryFull);
         }
         let bytes = self.history.bytes - top.step.held_bytes() + top.step.inverse_held_bytes(&self.marks, self.instances.is_some());
@@ -1166,9 +1157,7 @@ impl PageEdits {
         if legacy > 0 && self.instances.as_deref().is_some_and(|inst| !inst.can_alloc(legacy)) {
             return Err(EditError::TooManyPages);
         }
-        if let Step::Text(step) = &top.step
-            && !text::can_apply(self, step)
-        {
+        if !top.step.can_apply(self) {
             return Err(EditError::HistoryFull);
         }
         let bytes = self.history.bytes - top.step.held_bytes() + top.step.inverse_held_bytes(&self.marks, self.instances.is_some());
@@ -1185,9 +1174,7 @@ impl PageEdits {
             if legacy > 0 && self.instances.as_deref().is_some_and(|inst| !inst.can_alloc(legacy)) {
                 return false;
             }
-            if let Step::Text(step) = &top.step
-                && !text::can_apply(self, step)
-            {
+            if !top.step.can_apply(self) {
                 return false;
             }
         }
@@ -1209,9 +1196,7 @@ impl PageEdits {
             if legacy > 0 && self.instances.as_deref().is_some_and(|inst| !inst.can_alloc(legacy)) {
                 return false;
             }
-            if let Step::Text(step) = &top.step
-                && !text::can_apply(self, step)
-            {
+            if !top.step.can_apply(self) {
                 return false;
             }
         }
@@ -1260,7 +1245,7 @@ impl PageEdits {
                     }
                     multi::MultiStep::Rotate { .. } => false,
                 },
-                Step::Text(_) => true,
+                Step::Text(_) | Step::PageBox(_) => true,
             };
         let reserved_legacy = instances::legacy_restore_slots(self);
         let step_alloc = step.legacy_restore_slots();
@@ -1318,6 +1303,11 @@ impl PageEdits {
             },
             (Step::Text(step), _) => {
                 if let Some(op) = text::journal_op(self, step, by) {
+                    self.note(|| op);
+                }
+            }
+            (Step::PageBox(step), _) => {
+                if let Some(op) = page_box::journal_op(self, step, by) {
                     self.note(|| op);
                 }
             }
@@ -1455,6 +1445,7 @@ impl PageEdits {
             Step::Mark(step) => Step::Mark(Box::new(self.marks.apply(*step))),
             Step::Multi(step) => Step::Multi(Box::new(multi::apply(self, *step))),
             Step::Text(step) => Step::Text(Box::new(text::apply(self, *step))),
+            Step::PageBox(step) => Step::PageBox(Box::new(page_box::apply(self, *step))),
         };
         identity::note(self, &inverse);
         inverse

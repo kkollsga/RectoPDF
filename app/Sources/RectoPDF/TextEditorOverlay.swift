@@ -41,6 +41,8 @@ struct TextFormatModel: Decodable, Equatable {
     let addFontLabel: String
     let sizeDownHelp: String
     let sizeUpHelp: String
+    let addBoxLabel: String
+    let placeBoxMode: Bool
 
     enum CodingKeys: String, CodingKey {
         case enabled, swatches
@@ -59,6 +61,36 @@ struct TextFormatModel: Decodable, Equatable {
         case addFontLabel = "add_font_label"
         case sizeDownHelp = "size_down_help"
         case sizeUpHelp = "size_up_help"
+        case addBoxLabel = "add_box_label"
+        case placeBoxMode = "place_box_mode"
+    }
+}
+
+/// Rust-decided Crop / Uncrop overlay geometry in shown page-layer coordinates (Edit Mode M5).
+struct CropOverlayModel: Decodable {
+    let active: Bool
+    let tabId: UInt32
+    let page: UInt32
+    let loading: Bool
+    let applyAll: Bool
+    let hasBoxEdit: Bool
+    let hasClippedContent: Bool
+    let visibleRect: [Float]
+    let contentRect: [Float]?
+    let pdfVisibleBox: [Float]
+    let summary: String
+    let fitLabel: String
+
+    enum CodingKeys: String, CodingKey {
+        case active, page, loading, summary
+        case tabId = "tab_id"
+        case applyAll = "apply_all"
+        case hasBoxEdit = "has_box_edit"
+        case hasClippedContent = "has_clipped_content"
+        case visibleRect = "visible_rect"
+        case contentRect = "content_rect"
+        case pdfVisibleBox = "pdf_visible_box"
+        case fitLabel = "fit_label"
     }
 }
 
@@ -77,9 +109,13 @@ struct TextEditorOverlayModel: Decodable {
     let draft: TextOverlayDraft?
     let committedOverlays: [TextCommittedOverlay]
     let format: TextFormatModel?
+    let crop: CropOverlayModel?
+    let pageGrid: Bool
+    let placeBoxMode: Bool
+    let dialog: String?
 
     enum CodingKeys: String, CodingKey {
-        case version
+        case version, crop, dialog
         case editMode = "edit_mode"
         case editTool = "edit_tool"
         case active
@@ -92,6 +128,8 @@ struct TextEditorOverlayModel: Decodable {
         case draft
         case committedOverlays = "committed_overlays"
         case format
+        case pageGrid = "page_grid"
+        case placeBoxMode = "place_box_mode"
     }
 }
 
@@ -259,6 +297,9 @@ final class TextEditorCanvasLayer: CALayer {
     var blocks: [TextOverlayBlock] = []
     var draft: TextOverlayDraft?
     var committed: [TextCommittedOverlay] = []
+    var crop: CropOverlayModel?
+    var liveCropRect: CGRect?
+    var livePlaceRect: CGRect?
     var resolvedFonts: [String: CTFont] = [:]
     var originOffset: CGPoint = .zero
     var invScale: CGFloat = 1.0
@@ -278,6 +319,9 @@ final class TextEditorCanvasLayer: CALayer {
             blocks = other.blocks
             draft = other.draft
             committed = other.committed
+            crop = other.crop
+            liveCropRect = other.liveCropRect
+            livePlaceRect = other.livePlaceRect
             resolvedFonts = other.resolvedFonts
             originOffset = other.originOffset
             invScale = other.invScale
@@ -374,6 +418,77 @@ final class TextEditorCanvasLayer: CALayer {
             // Overflow banner pill at Rust's exact computed rect and wording.
             if draft.overflow, let banner = draft.overflowBanner, !banner.isEmpty, let br = draft.overflowBannerRect {
                 drawOverflowBanner(ctx: ctx, text: banner, rect: Self.cgRect(br), redColor: borderColor)
+            }
+        }
+
+        // 4. M5 `+ Text Box` live placement rubber-band rectangle.
+        if let placeRect = livePlaceRect, placeRect.width >= 4, placeRect.height >= 4 {
+            let p = CGPath(roundedRect: placeRect, cornerWidth: 3 * invScale, cornerHeight: 3 * invScale, transform: nil)
+            ctx.addPath(p)
+            ctx.setFillColor(accent.copy(alpha: 0.08) ?? accent)
+            ctx.fillPath()
+            ctx.addPath(p)
+            ctx.setStrokeColor(accent)
+            ctx.setLineWidth(1.25 * invScale)
+            ctx.setLineDash(phase: 0, lengths: [4 * invScale, 3 * invScale])
+            ctx.strokePath()
+            ctx.setLineDash(phase: 0, lengths: [])
+        }
+
+        // 5. M5 Page Crop / Uncrop interactive handles & off-page clipped content indicator.
+        if let crop, crop.active {
+            let baseRect = Self.cgRect(crop.visibleRect)
+            let activeRect = liveCropRect ?? baseRect
+            if activeRect.width > 1, activeRect.height > 1 {
+                // Dim area outside the proposed crop rect when cropping inward.
+                if let live = liveCropRect, live != baseRect {
+                    ctx.saveGState()
+                    ctx.addRect(baseRect)
+                    ctx.addRect(live)
+                    ctx.setFillColor(NSColor.black.withAlphaComponent(0.28).cgColor)
+                    ctx.fillPath(using: .evenOdd)
+                    ctx.restoreGState()
+                }
+                // Dashed amber indicator when content extends outside the page box (clipped off-page).
+                if crop.hasClippedContent, let cr = crop.contentRect {
+                    let clippedIndicator = Self.cgRect(cr).intersection(baseRect).insetBy(dx: 2 * invScale, dy: 2 * invScale)
+                    if !clippedIndicator.isNull, clippedIndicator.width > 4, clippedIndicator.height > 4 {
+                        let amber = (NSColor.systemOrange.usingColorSpace(.sRGB) ?? .systemOrange).cgColor
+                        ctx.setStrokeColor(amber.copy(alpha: 0.9) ?? amber)
+                        ctx.setLineWidth(1.5 * invScale)
+                        ctx.setLineDash(phase: 0, lengths: [5 * invScale, 3 * invScale])
+                        ctx.stroke(clippedIndicator)
+                        ctx.setLineDash(phase: 0, lengths: [])
+                    }
+                }
+                // Main crop frame border.
+                let frameInset = activeRect.insetBy(dx: 0.75 * invScale, dy: 0.75 * invScale)
+                ctx.setStrokeColor(accent)
+                ctx.setLineWidth(1.5 * invScale)
+                ctx.stroke(frameInset)
+                // 8 corner & edge handles.
+                let hs = 7.0 * invScale
+                let pts: [CGPoint] = [
+                    CGPoint(x: activeRect.minX, y: activeRect.minY),
+                    CGPoint(x: activeRect.midX, y: activeRect.minY),
+                    CGPoint(x: activeRect.maxX, y: activeRect.minY),
+                    CGPoint(x: activeRect.maxX, y: activeRect.midY),
+                    CGPoint(x: activeRect.maxX, y: activeRect.maxY),
+                    CGPoint(x: activeRect.midX, y: activeRect.maxY),
+                    CGPoint(x: activeRect.minX, y: activeRect.maxY),
+                    CGPoint(x: activeRect.minX, y: activeRect.midY),
+                ]
+                for pt in pts {
+                    let hr = CGRect(x: pt.x - hs * 0.5, y: pt.y - hs * 0.5, width: hs, height: hs)
+                    let hp = CGPath(roundedRect: hr, cornerWidth: 1.5 * invScale, cornerHeight: 1.5 * invScale, transform: nil)
+                    ctx.addPath(hp)
+                    ctx.setFillColor(NSColor.white.cgColor)
+                    ctx.fillPath()
+                    ctx.addPath(hp)
+                    ctx.setStrokeColor(accent)
+                    ctx.setLineWidth(1.25 * invScale)
+                    ctx.strokePath()
+                }
             }
         }
 
@@ -664,6 +779,14 @@ final class TextEditorCanvasLayer: CALayer {
     private var lastTabId: UInt32 = 0
     private var lastPage: UInt32 = 0
 
+    // M5 interactive drag states (Crop handle/shift drag & `+ Text Box` placement drag).
+    private enum CropDragMode {
+        case handle(Int) // 0=TL, 1=T, 2=TR, 3=R, 4=BR, 5=B, 6=BL, 7=L
+        case shift
+    }
+    private var cropDrag: (tabId: UInt32, page: UInt32, mode: CropDragMode, startPt: CGPoint, startRect: CGRect, currentRect: CGRect)?
+    private var placeDrag: (tabId: UInt32, page: UInt32, startPt: CGPoint, startDoc: NSPoint, currentRect: CGRect)?
+
     init(core: AppCore) {
         self.core = core
         self.inputView = TextEditorInputView(core: core)
@@ -671,20 +794,152 @@ final class TextEditorCanvasLayer: CALayer {
     }
 
     var isActive: Bool { model?.active == true }
+    var isCropActive: Bool { model?.crop?.active == true && model?.acceptsPointer == true }
+    var isPlaceBoxMode: Bool { model?.placeBoxMode == true && model?.acceptsPointer == true }
     var acceptsPointer: Bool { model?.acceptsPointer == true }
     var hasDraft: Bool { model?.draft != nil }
     var hasCommittedOverlays: Bool { !(model?.committedOverlays.isEmpty ?? true) }
+    var isDraggingM5: Bool { cropDrag != nil || placeDrag != nil }
 
-    /// Whether a pointer down at document-space `point` belongs to the text editor (active draft or hit block),
+    /// Whether a pointer down at document-space `point` belongs to the text editor, `+ Text Box`, or Crop tool,
     /// allowing Snapshot tool and ordinary drag selection outside blocks to work unobstructed (Significant #7).
     func shouldInterceptPointer(atDocument point: NSPoint, pageLayers: [UInt32: CALayer], documentView: NSView) -> Bool {
         guard let m = model, m.acceptsPointer else { return false }
+        if m.placeBoxMode || m.crop?.active == true { return true }
         if m.draft != nil { return true }
         guard let pageLayer = pageLayers[m.page], let docLayer = documentView.layer else { return false }
         let ptInPage = docLayer.convert(point, to: pageLayer)
         for blk in m.blocks {
             let r = TextEditorCanvasLayer.cgRect(blk.rect).insetBy(dx: -4, dy: -4)
             if r.contains(ptInPage) { return true }
+        }
+        return false
+    }
+
+    /// Starts an interactive Crop drag or `+ Text Box` placement drag if active; returns true if consumed.
+    func beginM5Drag(atDocument point: NSPoint, pageLayers: [UInt32: CALayer], documentView: NSView) -> Bool {
+        guard let m = model, m.acceptsPointer, let docLayer = documentView.layer else { return false }
+        if m.placeBoxMode, let pageLayer = pageLayers[m.page] {
+            let pt = docLayer.convert(point, to: pageLayer)
+            let rect = CGRect(origin: pt, size: .zero)
+            placeDrag = (m.tabId, m.page, pt, point, rect)
+            return true
+        }
+        if let crop = m.crop, crop.active, let pageLayer = pageLayers[crop.page] {
+            let pt = docLayer.convert(point, to: pageLayer)
+            let base = TextEditorCanvasLayer.cgRect(crop.visibleRect)
+            guard base.width > 1, base.height > 1 else { return false }
+            let hitR: CGFloat = 14.0
+            let handles: [CGPoint] = [
+                CGPoint(x: base.minX, y: base.minY),
+                CGPoint(x: base.midX, y: base.minY),
+                CGPoint(x: base.maxX, y: base.minY),
+                CGPoint(x: base.maxX, y: base.midY),
+                CGPoint(x: base.maxX, y: base.maxY),
+                CGPoint(x: base.midX, y: base.maxY),
+                CGPoint(x: base.minX, y: base.maxY),
+                CGPoint(x: base.minX, y: base.midY),
+            ]
+            for (idx, hp) in handles.enumerated() {
+                if hypot(pt.x - hp.x, pt.y - hp.y) <= hitR {
+                    cropDrag = (crop.tabId, crop.page, .handle(idx), pt, base, base)
+                    return true
+                }
+            }
+            if base.contains(pt) {
+                cropDrag = (crop.tabId, crop.page, .shift, pt, base, base)
+                return true
+            }
+            return true
+        }
+        return false
+    }
+
+    func updateM5Drag(atDocument point: NSPoint, pageLayers: [UInt32: CALayer], documentView: NSView) -> Bool {
+        guard let docLayer = documentView.layer else { return false }
+        if var pd = placeDrag, let pageLayer = pageLayers[pd.page] {
+            let pt = docLayer.convert(point, to: pageLayer)
+            pd.currentRect = CGRect(
+                x: min(pd.startPt.x, pt.x),
+                y: min(pd.startPt.y, pt.y),
+                width: abs(pt.x - pd.startPt.x),
+                height: abs(pt.y - pd.startPt.y)
+            )
+            placeDrag = pd
+            if let layer = layers[pd.page] {
+                layer.livePlaceRect = pd.currentRect
+                layer.setNeedsDisplay()
+            }
+            return true
+        }
+        if var cd = cropDrag, let pageLayer = pageLayers[cd.page] {
+            let pt = docLayer.convert(point, to: pageLayer)
+            let dx = pt.x - cd.startPt.x
+            let dy = pt.y - cd.startPt.y
+            var r = cd.startRect
+            switch cd.mode {
+            case .shift:
+                r = cd.startRect.offsetBy(dx: dx, dy: dy)
+            case let .handle(idx):
+                var minX = r.minX, minY = r.minY, maxX = r.maxX, maxY = r.maxY
+                if idx == 0 || idx == 6 || idx == 7 { minX = min(minX + dx, maxX - 24) }
+                if idx == 2 || idx == 3 || idx == 4 { maxX = max(maxX + dx, minX + 24) }
+                if idx == 0 || idx == 1 || idx == 2 { minY = min(minY + dy, maxY - 24) }
+                if idx == 4 || idx == 5 || idx == 6 { maxY = max(maxY + dy, minY + 24) }
+                r = CGRect(x: minX, y: minY, width: maxX - minX, height: maxY - minY)
+            }
+            cd.currentRect = r
+            cropDrag = cd
+            if let layer = layers[cd.page] {
+                layer.liveCropRect = r
+                layer.setNeedsDisplay()
+            }
+            return true
+        }
+        return false
+    }
+
+    func endM5Drag() -> Bool {
+        if let pd = placeDrag {
+            placeDrag = nil
+            if let layer = layers[pd.page] {
+                layer.livePlaceRect = nil
+                layer.setNeedsDisplay()
+            }
+            guard let m = model, m.tabId == pd.tabId, m.page == pd.page, m.placeBoxMode else { return true }
+            if pd.currentRect.width >= 18 && pd.currentRect.height >= 12 {
+                let r = pd.currentRect
+                let csv = String(format: "%.2f,%.2f,%.2f,%.2f", r.minX, r.minY, r.maxX, r.maxY)
+                _ = core.act(action: .textEdit(op: "place_box", text: csv, x: Double(pd.page), y: 1.0, flags: pd.tabId))
+            } else {
+                _ = core.act(action: .textEdit(op: "place_box", text: "", x: pd.startDoc.x, y: pd.startDoc.y, flags: pd.tabId))
+            }
+            return true
+        }
+        if let cd = cropDrag {
+            cropDrag = nil
+            if let layer = layers[cd.page] {
+                layer.liveCropRect = nil
+                layer.setNeedsDisplay()
+            }
+            guard let crop = model?.crop, crop.active, crop.tabId == cd.tabId, crop.page == cd.page else { return true }
+            switch cd.mode {
+            case .shift:
+                let dx = cd.currentRect.minX - cd.startRect.minX
+                let dy = cd.currentRect.minY - cd.startRect.minY
+                if abs(dx) >= 1.0 || abs(dy) >= 1.0 {
+                    let csv = String(format: "%.2f,%.2f", dx, dy)
+                    _ = core.act(action: .textEdit(op: "crop_shift", text: csv, x: Double(cd.tabId), y: Double(cd.page), flags: 1))
+                }
+            case .handle:
+                let r = cd.currentRect
+                if abs(r.minX - cd.startRect.minX) >= 1.0 || abs(r.minY - cd.startRect.minY) >= 1.0
+                    || abs(r.maxX - cd.startRect.maxX) >= 1.0 || abs(r.maxY - cd.startRect.maxY) >= 1.0 {
+                    let csv = String(format: "%.2f,%.2f,%.2f,%.2f", r.minX, r.minY, r.maxX, r.maxY)
+                    _ = core.act(action: .textEdit(op: "crop_set_box", text: csv, x: Double(cd.tabId), y: Double(cd.page), flags: 1))
+                }
+            }
+            return true
         }
         return false
     }
@@ -720,6 +975,13 @@ final class TextEditorCanvasLayer: CALayer {
         let nextDraftId = next.draft?.blockId
         let draftOpenedOrSwitched = nextDraftId != nil && nextDraftId != lastDraftBlockId
         let draftClosed = nextDraftId == nil && lastDraftBlockId != nil
+        // B1: Cancel any in-flight crop or text-box drag immediately if mode/tool/tab/page changes.
+        if let cd = cropDrag, next.crop?.active != true || next.crop?.tabId != cd.tabId || next.crop?.page != cd.page {
+            cropDrag = nil
+        }
+        if let pd = placeDrag, !next.placeBoxMode || next.tabId != pd.tabId || next.page != pd.page {
+            placeDrag = nil
+        }
         model = next
         lastVersion = next.version
         lastDraftBlockId = nextDraftId
@@ -752,8 +1014,11 @@ final class TextEditorCanvasLayer: CALayer {
         }
 
         var neededPages: Set<UInt32> = []
-        if next.active && (!next.blocks.isEmpty || next.draft != nil) {
+        if next.active && (!next.blocks.isEmpty || next.draft != nil || next.placeBoxMode) {
             neededPages.insert(next.page)
+        }
+        if let crop = next.crop, crop.active {
+            neededPages.insert(crop.page)
         }
         var committedByPage: [UInt32: [TextCommittedOverlay]] = [:]
         for ov in next.committedOverlays {
@@ -778,10 +1043,13 @@ final class TextEditorCanvasLayer: CALayer {
             guard let parent = pageLayers[page], let docLayer = documentView.layer else { continue }
             let pageBlocks = (next.active && page == next.page) ? next.blocks : []
             let pageDraft = (next.active && page == next.page) ? next.draft : nil
+            let pageCrop = (next.crop?.active == true && next.crop?.page == page) ? next.crop : nil
             let pageCommitted = committedByPage[page] ?? []
+            let useFullPage = pageCrop != nil || (next.placeBoxMode && page == next.page)
 
-            let contentRect = computeContentBounds(blocks: pageBlocks, draft: pageDraft, committed: pageCommitted)
-                .intersection(parent.bounds)
+            let contentRect = useFullPage
+                ? parent.bounds
+                : computeContentBounds(blocks: pageBlocks, draft: pageDraft, committed: pageCommitted).intersection(parent.bounds)
             let visibleInPage = parent.convert(visibleDoc, from: docLayer)
                 .insetBy(dx: -32, dy: -32)
                 .intersection(parent.bounds)
@@ -847,6 +1115,9 @@ final class TextEditorCanvasLayer: CALayer {
             layer.blocks = pageBlocks
             layer.draft = pageDraft
             layer.committed = pageCommitted
+            layer.crop = pageCrop
+            layer.liveCropRect = (cropDrag?.page == page) ? cropDrag?.currentRect : nil
+            layer.livePlaceRect = (placeDrag?.page == page) ? placeDrag?.currentRect : nil
             layer.resolvedFonts = resolvedFonts
             layer.setNeedsDisplay()
             if isQuiet {

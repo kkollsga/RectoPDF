@@ -71,6 +71,7 @@ fn saved(path: &Path, file_pages: u32, pages: &[PageRef], highlights: &[NewHighl
         highlights,
         highlights_gone: &[],
         text_edits: &[],
+        box_edits: &[],
     };
     save::save(&request, Target::Same, None, &mut save::NoHooks).expect("it saves");
 }

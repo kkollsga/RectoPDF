@@ -253,7 +253,13 @@ impl AppHost {
             Command::Edit(recto_agent::commands::Edit::EditMode(m)) if m.set == recto_agent::commands::words::OnOff::Off
         ) || matches!(
             command,
-            Command::Edit(recto_agent::commands::Edit::EditTool(t)) if t.tool == recto_session::EditTool::Pages
+            Command::Edit(recto_agent::commands::Edit::EditTool(t)) if t.tool != recto_session::EditTool::Text
+        ) || matches!(
+            command,
+            Command::Move(Move::View(View {
+                grid: Some(recto_agent::commands::view::Shown::On | recto_agent::commands::view::Shown::Toggle),
+                ..
+            }))
         );
         if leaves_text_edit {
             return Err(AgentError::new(
@@ -262,6 +268,38 @@ impl AppHost {
                 recto_agent::exit::BUSY,
             )
             .then("Wait until the user finishes or cancels their text edit."));
+        }
+        // B8: For PageTransfer, check AND bind BOTH `from` AND `to` tabs against `draft_tab`!
+        if let Command::Edit(recto_agent::commands::Edit::PageTransfer(t)) = command {
+            let resolve_ref = |r: &recto_agent::TabRef| {
+                self.session
+                    .acted_tab(&Command::from(recto_agent::commands::editing::Discard { tab: r.clone() }))
+            };
+            let from_id = resolve_ref(&t.from);
+            let to_id = resolve_ref(&t.to);
+            if from_id == Some(draft_tab) || to_id == Some(draft_tab) {
+                return Err(AgentError::new(
+                    Code::BUSY,
+                    "A text edit is currently active in one of those tabs, so pages weren't transferred.",
+                    recto_agent::exit::BUSY,
+                )
+                .then("Wait until the user finishes or cancels their text edit."));
+            }
+            if (from_id.is_none() && !matches!(t.from, recto_agent::TabRef::Id(_))) || (to_id.is_none() && !matches!(t.to, recto_agent::TabRef::Id(_))) {
+                return Err(AgentError::new(
+                    Code::BUSY,
+                    "A text edit is currently active, so an unresolved tab selector couldn't be verified safely.",
+                    recto_agent::exit::BUSY,
+                )
+                .then("Name both tabs by #id or wait until the user finishes their text edit."));
+            }
+            if let (Some(fid), Some(tid)) = (from_id, to_id) {
+                let mut bound = t.clone();
+                bound.from = recto_agent::TabRef::Id(fid);
+                bound.to = recto_agent::TabRef::Id(tid);
+                return Ok(Some(Command::Edit(recto_agent::commands::Edit::PageTransfer(bound))));
+            }
+            return Ok(None);
         }
         let affects_draft_tab = matches!(
             command,
@@ -276,6 +314,10 @@ impl AppHost {
                         | recto_agent::commands::Edit::PageBlank(_)
                         | recto_agent::commands::Edit::PageDuplicate(_)
                         | recto_agent::commands::Edit::PagePaste(_)
+                        | recto_agent::commands::Edit::PageBox(_)
+                        | recto_agent::commands::Edit::PageInsertImage(_)
+                        | recto_agent::commands::Edit::PageExtract(_)
+                        | recto_agent::commands::Edit::TextEditAdd(_)
                 )
         );
         if !affects_draft_tab {
@@ -593,6 +635,11 @@ fn draft_guarded_tab_mut(command: &mut Command) -> Option<&mut recto_agent::TabR
         Command::Edit(Edit::PageBlank(c)) => Some(&mut c.tab),
         Command::Edit(Edit::PageDuplicate(c)) => Some(&mut c.tab),
         Command::Edit(Edit::PagePaste(c)) => Some(&mut c.tab),
+        Command::Edit(Edit::PageBox(c)) => Some(&mut c.tab),
+        Command::Edit(Edit::PageInsertImage(c)) => Some(&mut c.tab),
+        Command::Edit(Edit::PageExtract(c)) => Some(&mut c.tab),
+        Command::Edit(Edit::PageTransfer(c)) => Some(&mut c.to),
+        Command::Edit(Edit::TextEditAdd(c)) => Some(&mut c.tab),
         _ => None,
     }
 }

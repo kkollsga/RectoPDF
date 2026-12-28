@@ -30,9 +30,13 @@ fn is_block_id(block: &str) -> bool {
         .is_some_and(|hex| hex.len() == 16 && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
 }
 
-/// Safe identifier for activity logging (B7): never echoes arbitrary caller strings into the log.
+/// Safe identifier for activity logging (B7 + S5): never echoes arbitrary caller strings into the log.
 fn log_block_id(block: &str) -> &str {
-    if is_block_id(block) { block } else { "invalid" }
+    if is_block_id(block) || recto_core::text_edit::is_added_block_id(block) {
+        block
+    } else {
+        "invalid"
+    }
 }
 
 /// Parsed character range `START-END` (0-based, end exclusive) for `--chars`.
@@ -417,9 +421,10 @@ fn preview_snapshot(
     preview_open_file_block_edit_styled(file, pw, snap.source_page as usize, block_id, &staged_all, text, char_range, style).map_err(from_text_edit_error)
 }
 
-/// Materializes a private single-page preview PDF containing staged in-place text edits for `position` so
-/// `recto text`, `recto select`, and `recto search` agree with staged edits through PDFium before Save (SF6).
-/// Returns `Ok(None)` immediately (zero overhead) when no text edits are staged on `position` or the tab is protected.
+/// Materializes a private single-page preview PDF containing staged in-place text edits and/or page-box edits
+/// for `position` so `recto text`, `recto select`, and `recto search` agree with staged edits through PDFium
+/// before Save (SF6 + Astra M5 S13, including inserted blank pages and expanded/cropped page boxes).
+/// Returns `Ok(None)` immediately (zero overhead) when no edits affect `position` or the tab is protected.
 pub(crate) fn materialize_staged_text_preview<A: SessionAccess>(
     access: &A,
     id: recto_session::TabId,
@@ -432,34 +437,38 @@ pub(crate) fn materialize_staged_text_preview<A: SessionAccess>(
         }
         let edits = s.lists().get(id)?;
         let mut pairs = recto_session::edit::text::for_selected_positions(edits, &[position]);
-        if pairs.is_empty() {
+        let repls = if pairs.is_empty() { Vec::new() } else { pairs.remove(0).1 };
+        let box_edit = recto_session::edit::page_box::for_position(edits, position);
+        if repls.is_empty() && box_edit.is_none() {
             return None;
         }
         let slot = edits.slots().get(position as usize).copied()?;
-        let (file_pages, stamp) = if slot.source == 0 {
-            (edits.file_pages(), s.tabs().own_stamp(id))
+        let (file_pages, stamp, blank_size) = if slot.source == 0 {
+            (edits.file_pages(), s.tabs().own_stamp(id), None)
         } else {
             let added = edits.added_sources().get(usize::from(slot.source) - 1)?;
-            (added.page_count, added.stamp)
+            (added.page_count, added.stamp, added.blank.map(|b| b.to_pt()))
         };
-        Some((pairs.remove(0).1, file_pages, stamp))
+        Some((repls, box_edit, file_pages, stamp, blank_size))
     });
-    let Some((repls, file_pages, stamp)) = staged else {
+    let Some((repls, box_edit, file_pages, stamp, blank_size)) = staged else {
         return Ok(None);
     };
-    materialize_staged_text_preview_direct(&source.path, stamp, file_pages, source.page, source.quarter_turns, &repls).map(Some)
+    materialize_staged_text_preview_direct(&source.path, stamp, blank_size, file_pages, source.page, source.quarter_turns, &repls, box_edit).map(Some)
 }
 
-/// Staged in-place text edits for one output page position inside a search plan (SF6).
+/// Staged in-place text and/or page-box edits for one output page position inside a search plan (SF6 + M5 S13).
 pub(crate) struct StagedPageText {
     pub(crate) file_pages: u32,
     pub(crate) stamp: Option<recto_platform::FileStamp>,
+    pub(crate) blank_size: Option<[f32; 2]>,
     pub(crate) quarter_turns: u8,
     pub(crate) replacements: Vec<recto_core::text_edit::TextReplacement>,
+    pub(crate) box_edit: Option<recto_core::page_box::PageBoxEdit>,
 }
 
-/// Snapshots any active staged text edits on `id` within `[start, start + len)` for unencrypted tabs so `search`
-/// and `find` agree with `recto text` before Save (zero allocation when unedited or protected — SF6).
+/// Snapshots any active staged text or page-box edits on `id` within `[start, start + len)` for unencrypted tabs
+/// so `search` and `find` agree with `recto text` before Save (zero allocation when unedited or protected — SF6 + S13).
 pub(crate) fn collect_staged_page_text<L: recto_session::DocLoader>(
     s: &recto_session::Session<L>,
     id: recto_session::TabId,
@@ -473,19 +482,32 @@ pub(crate) fn collect_staged_page_text<L: recto_session::DocLoader>(
     let Some(edits) = s.lists().get(id) else {
         return out;
     };
-    if !recto_session::edit::text::has_any_on_active_slots(edits) {
+    let has_text = recto_session::edit::text::has_any_on_active_slots(edits);
+    let box_for_save = recto_session::edit::page_box::for_save(edits);
+    if !has_text && box_for_save.is_empty() {
         return out;
     }
+    let mut by_pos: std::collections::BTreeMap<u32, (Vec<recto_core::text_edit::TextReplacement>, Option<recto_core::page_box::PageBoxEdit>)> =
+        std::collections::BTreeMap::new();
+    if has_text {
+        for (pos, repls) in recto_session::edit::text::for_save(edits) {
+            if pos >= start && pos < start.saturating_add(len) {
+                by_pos.entry(pos).or_insert_with(|| (Vec::new(), None)).0 = repls;
+            }
+        }
+    }
+    for change in box_for_save {
+        if change.position >= start && change.position < start.saturating_add(len) {
+            by_pos.entry(change.position).or_insert_with(|| (Vec::new(), None)).1 = Some(change.edit);
+        }
+    }
     let own_stamp = s.tabs().own_stamp(id);
-    for (pos, repls) in recto_session::edit::text::for_save(edits) {
-        if pos >= start
-            && pos < start.saturating_add(len)
-            && let Some(slot) = edits.slots().get(pos as usize).copied()
-        {
-            let (file_pages, stamp) = if slot.source == 0 {
-                (edits.file_pages(), own_stamp)
+    for (pos, (repls, box_edit)) in by_pos {
+        if let Some(slot) = edits.slots().get(pos as usize).copied() {
+            let (file_pages, stamp, blank_size) = if slot.source == 0 {
+                (edits.file_pages(), own_stamp, None)
             } else if let Some(added) = edits.added_sources().get(usize::from(slot.source) - 1) {
-                (added.page_count, added.stamp)
+                (added.page_count, added.stamp, added.blank.map(|b| b.to_pt()))
             } else {
                 continue;
             };
@@ -494,8 +516,10 @@ pub(crate) fn collect_staged_page_text<L: recto_session::DocLoader>(
                 StagedPageText {
                     file_pages,
                     stamp,
+                    blank_size,
                     quarter_turns: slot.quarter_turns,
                     replacements: repls,
+                    box_edit,
                 },
             );
         }
@@ -503,14 +527,23 @@ pub(crate) fn collect_staged_page_text<L: recto_session::DocLoader>(
     out
 }
 
-/// Materializes a private single-page preview PDF and opens a PDFium `DocRenderer` on it for `search`/`find` (SF6).
+/// Materializes a private single-page preview PDF and opens a PDFium `DocRenderer` on it for `search`/`find` (SF6 + S13).
 pub(crate) fn open_staged_search_preview(
     path: &std::path::Path,
     page: u32,
     staged: &StagedPageText,
 ) -> Option<(recto_platform::fresh::FreshDir, recto_render_service::DocRenderer, recto_index::Normalized)> {
-    let (dir, preview_path) =
-        materialize_staged_text_preview_direct(path, staged.stamp, staged.file_pages, page, staged.quarter_turns, &staged.replacements).ok()?;
+    let (dir, preview_path) = materialize_staged_text_preview_direct(
+        path,
+        staged.stamp,
+        staged.blank_size,
+        staged.file_pages,
+        page,
+        staged.quarter_turns,
+        &staged.replacements,
+        staged.box_edit,
+    )
+    .ok()?;
     let config = recto_render_service::ServiceConfig::discover().ok()?;
     let mut renderer = recto_render_service::DocRenderer::new(&preview_path, None, config, recto_render_service::Policy::default()).ok()?;
     let characters = renderer.page_characters(0, true, false).ok()?;
@@ -519,41 +552,59 @@ pub(crate) fn open_staged_search_preview(
 }
 
 /// Materializes a private single-page preview PDF from already-snapshotted page metadata and staged replacements
-/// (used by `search.rs` outside any session lock — SF6).
+/// (used by `search.rs` outside any session lock — SF6 + M5 S13).
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn materialize_staged_text_preview_direct(
     path: &std::path::Path,
     stamp: Option<recto_platform::FileStamp>,
+    blank_size: Option<[f32; 2]>,
     file_pages: u32,
     source_page: u32,
     quarter_turns: u8,
     repls: &[recto_core::text_edit::TextReplacement],
+    box_edit: Option<recto_core::page_box::PageBoxEdit>,
 ) -> Result<(recto_platform::fresh::FreshDir, std::path::PathBuf), AgentError> {
     let base = recto_platform::local::system_temp_dir()
         .ok_or_else(|| AgentError::new(Code::WRITE_FAILED, "Couldn't locate system temporary folder.", exit::FAILED))?;
     let dir = recto_platform::fresh::FreshDir::new_in(&base, "recto-text-preview-", ".noindex")
         .map_err(|_| AgentError::new(Code::WRITE_FAILED, "Couldn't create private preview folder.", exit::FAILED))?;
     let out = dir.path().join("preview.pdf");
-    // Keep `quarter_turns: 0` (the source page's native rotation, never baking unsaved edit rotations into the
-    // preview) so `selecting.rs` and `highlight` measure coordinates in the exact original file frame that Save expects.
     let _ = quarter_turns;
+    // S13: Materialize and stamp inserted blank pages off-lock so Save never sees a missing stamp (`FileChanged`).
+    let blank_path;
+    let (eff_path, eff_stamp, eff_file_pages, eff_source_page) = if let Some([w, h]) = blank_size {
+        blank_path = recto_core::blank::materialize_blank(w, h)
+            .map_err(|_| AgentError::new(Code::WRITE_FAILED, "Couldn't materialize blank page for preview.", exit::FAILED))?;
+        let b_stamp =
+            recto_platform::file_stamp(&blank_path).map_err(|_| AgentError::new(Code::WRITE_FAILED, "Couldn't check blank page for preview.", exit::FAILED))?;
+        (blank_path.as_path(), Some(b_stamp), 1u32, 0u32)
+    } else {
+        (path, stamp, file_pages, source_page)
+    };
     let pages = [recto_core::save::PageRef {
         source: 0,
-        page: source_page,
+        page: eff_source_page,
         quarter_turns: 0,
     }];
-    let text_edits = [recto_core::text_edit::PageTextEdit {
-        position: 0,
-        replacements: repls,
-    }];
+    let text_edits: Vec<recto_core::text_edit::PageTextEdit<'_>> = if repls.is_empty() {
+        Vec::new()
+    } else {
+        vec![recto_core::text_edit::PageTextEdit {
+            position: 0,
+            replacements: repls,
+        }]
+    };
+    let box_edits: Vec<recto_core::save::PageBoxChange> = box_edit.map(|edit| recto_core::save::PageBoxChange { position: 0, edit }).into_iter().collect();
     let req = recto_core::save::SaveRequest {
-        path,
-        stamp,
-        file_pages,
+        path: eff_path,
+        stamp: eff_stamp,
+        file_pages: eff_file_pages,
         pages: &pages,
         added: &[],
         highlights: &[],
         highlights_gone: &[],
         text_edits: &text_edits,
+        box_edits: &box_edits,
     };
     struct AllowPreview;
     impl recto_core::save::SaveHooks for AllowPreview {
@@ -640,6 +691,60 @@ fn commit_text_edit<A: SessionAccess>(
     color: Option<&str>,
     expected_target: Option<ExpectedPageTarget>,
 ) -> Result<Value, AgentError> {
+    // S5: Deleting an M5 added text box (`add-...`) clears its staged added entry cleanly without looking up a PDF block.
+    if recto_core::text_edit::is_added_block_id(block_id) && text.is_empty() && chars.is_none() {
+        let pos = one_based(one_based_page)?;
+        let (data, event) = cx.access.with(|s| {
+            let id = select(s, tab)?;
+            if cx.actor.is_agent() && s.tabs().withheld_from_agents(id) {
+                return Err(AgentError::new(
+                    Code::PROTECTED,
+                    "This document is protected, so an agent can't edit its text.",
+                    exit::PROTECTED,
+                ));
+            }
+            if let Some(expected) = expected_target
+                && !expected.matches_at(s, id, pos)
+            {
+                return Err(AgentError::new(
+                    Code::CHANGED,
+                    "The document changed while preparing the text edit. Inspect the page again and retry.",
+                    exit::FAILED,
+                ));
+            }
+            cx.actor.refuse_owner_edits_at_stake(s, Stake::UndoneSteps(id))?;
+            let existing_rect = s
+                .lists()
+                .get(id)
+                .and_then(|e| {
+                    recto_session::edit::text::staged_replacements_for_position(e, pos)
+                        .into_iter()
+                        .find(|r| r.block_id == block_id)
+                        .and_then(|r| r.added_rect)
+                })
+                .ok_or_else(|| AgentError::new(Code::NO_SUCH_BLOCK, "That added text box wasn't found.", exit::NOT_FOUND))?;
+            cx.actor.note_who_edits(s);
+            let mut did_change = false;
+            s.edit_pages_as(id, cx.actor.author(), |edits| {
+                did_change = edits.add_text_box(pos, block_id.to_string(), existing_rect, None, TextStyleOverride::default())?;
+                Ok(())
+            })?;
+            let mut state = edit_state_json(s, cx.actor, id);
+            if let Some(obj) = state.as_object_mut() {
+                obj.insert("page".into(), json!(one_based_page));
+                obj.insert("block_id".into(), json!(block_id));
+                obj.insert("changed".into(), json!(did_change));
+                obj.insert("line_count".into(), json!(0));
+                obj.insert("uses_fallback_font".into(), json!(false));
+            }
+            let event = did_change.then(|| edits_changed(s, id));
+            Ok::<_, AgentError>((state, event))
+        })?;
+        if let Some(ev) = event {
+            cx.events.push(ev);
+        }
+        return Ok(data);
+    }
     validate_block_id(block_id)?;
     validate_replacement_text(text)?;
     let char_range = chars.map(parse_chars_range).transpose()?;

@@ -480,6 +480,7 @@ final class ContentsTable: NSTableView {
         contentsTable.menuForRow = { [weak self] row in self?.contentsMenu(row: row) }
         table.action = #selector(tabClicked)
         table.controlClicked = { [weak self] row in MainActor.assumeIsolated { self?.compareTab(row) } }
+        table.registerForDraggedTypes([PageThumbTable.internalDragType])
         contentsTable.action = #selector(contentsClicked)
         // One height for every row, so the table asks nothing per row, however many there are.
         contentsTable.rowHeight = 28
@@ -1192,6 +1193,30 @@ final class ContentsTable: NSTableView {
     }
 
     func tableView(_ tableView: NSTableView, shouldSelectRow row: Int) -> Bool { false }
+
+    /// Cross-Document Tab Drag (Edit Mode M5 + Astra S7): validates an authenticated process-local drag nonce
+    /// bound to the originating tab & map version before accepting a cross-tab copy drop.
+    func tableView(_ tableView: NSTableView, validateDrop info: any NSDraggingInfo, proposedRow row: Int, proposedDropOperation dropOperation: NSTableView.DropOperation) -> NSDragOperation {
+        guard tableView === table, row >= 0, row < tabs.count else { return [] }
+        guard let raw = info.draggingPasteboard.string(forType: PageThumbTable.internalDragType),
+              let drag = PageDragAuth.shared.verify(raw)
+        else { return [] }
+        let target = tabs[row]
+        guard target.kind == .tab, target.tab != 0, target.tab != drag.tab else { return [] }
+        tableView.setDropRow(row, dropOperation: .on)
+        return .copy
+    }
+
+    func tableView(_ tableView: NSTableView, acceptDrop info: any NSDraggingInfo, row: Int, dropOperation: NSTableView.DropOperation) -> Bool {
+        guard tableView === table, row >= 0, row < tabs.count else { return false }
+        guard let raw = info.draggingPasteboard.string(forType: PageThumbTable.internalDragType),
+              let drag = PageDragAuth.shared.verify(raw)
+        else { return false }
+        let target = tabs[row]
+        guard target.kind == .tab, target.tab != 0, target.tab != drag.tab else { return false }
+        _ = core.act(action: .textEdit(op: "page_transfer", text: "\(drag.tab):\(target.tab):\(drag.mapVersion)", x: 0, y: 0, flags: 0))
+        return true
+    }
 
     /// A contents row's right-click: Rust's list for the row, drawn. Nothing for a place with no row, or a row Rust offers nothing for.
     func contentsMenu(row: Int) -> NSMenu? {

@@ -14,8 +14,14 @@
 //!   (≤ 8 MiB app-wide byte-accounted LRU, 0 idle threads/handles, 0 disk files, ≤ 4 KiB cold tab unchanged).
 
 use crate::menus::MenuEntry;
+pub(crate) use crate::page_editor_ops::{
+    PendingDialogRequest, ack_dialog, clamp_runs, clear_dialog, count_before_gap, crop_apply_all, extract_command, insert_image_command, is_page_grid,
+    peek_dialog, range_run, request_dialog, runs_contains, runs_count, runs_first, runs_format, runs_insert, runs_last_end, runs_remove, set_page_overrides,
+    toggle_crop_apply_all, transfer_command,
+};
 use recto_agent::commands::edit_pages::{PageBlank, PageCopy, PageDuplicate, PagePaste};
 use recto_agent::commands::editing::{PageDelete, PageInsert, PageMove, PageRotate};
+use recto_agent::commands::image_page::PageInsertImage;
 use recto_agent::commands::linking::Goto;
 use recto_agent::{Command, TabRef};
 use recto_platform::FileStamp;
@@ -26,8 +32,10 @@ use recto_session::TabId;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
 
-/// Maximum thumbnail rows fetched in one UI call (more than any sidebar viewport shows).
-pub const MAX_THUMB_FETCH: u32 = 64;
+/// Maximum visible thumbnail rows fetched in one UI call (covers every adaptive Grid viewport up to
+/// `(8 MiB / (16*16*8)) - 1 = 4095` entries at `MIN_THUMBNAIL_EDGE = 16`, while per-batch render queue
+/// remains strictly capped at `MAX_DESIRED_THUMBS = 32` and ≤ 8 MiB double-charged cache — Astra M5 R6 #1).
+pub const MAX_THUMB_FETCH: u32 = 4095;
 /// Number of prefetch thumbnails queued ahead/behind the visible window.
 const PREFETCH_EXTRA: u32 = 6;
 /// Maximum raw PDF bytes offered to the system pasteboard for cross-app paste (matches M1's 32 MiB cap).
@@ -216,41 +224,44 @@ pub struct SyncInput {
     pub can_edit: bool,
     pub has_outline: bool,
     pub sidebar_hidden: bool,
+    pub page_grid: bool,
     pub toc_open: bool,
     pub withheld: bool,
     pub hidden_version: u64,
     pub paper: PaperKind,
     pub map: PageMap,
-    pub undo_title: &'static str,
-    pub redo_title: &'static str,
+    pub undo_redo_titles: (&'static str, &'static str),
     pub page_labels: Option<Arc<recto_core::Toc>>,
 }
 
 #[derive(Default)]
-struct SelectionState {
-    tab: Option<TabId>,
-    page_count: u32,
-    current_page: u32,
-    active_page: u32,
+pub(crate) struct SelectionState {
+    pub(crate) tab: Option<TabId>,
+    pub(crate) page_count: u32,
+    pub(crate) current_page: u32,
+    pub(crate) active_page: u32,
     anchor_page: u32,
     /// Normalized sorted disjoint 0-based `(start, len)` runs (O(1) even for `Select All` on 200,000 pages).
-    selected: Vec<(u32, u32)>,
+    pub(crate) selected: Vec<(u32, u32)>,
     focused: bool,
     /// Authoritative post-edit selection waiting to be applied once reconcile publishes the new page count (Astra M2 B9).
     pending_select: Option<(TabId, u32, u32)>,
 }
 
 #[derive(Default)]
-struct ModeState {
-    edit_mode: bool,
-    can_edit: bool,
+pub(crate) struct ModeState {
+    pub(crate) edit_mode: bool,
+    pub(crate) can_edit: bool,
     has_outline: bool,
     sidebar_hidden: bool,
+    pub(crate) page_grid: bool,
     toc_open: bool,
     withheld: bool,
     sidebar_tab: SidebarTab,
     user_chose_tab: bool,
     before_edit: Option<BeforeEdit>,
+    pub(crate) crop_apply_all: bool,
+    pub(crate) pending_dialog: Option<PendingDialogRequest>,
 }
 
 #[derive(Default)]
@@ -259,18 +270,19 @@ struct ClipboardState {
     pending_offer: Option<PageClipboardOffer>,
 }
 
-struct EditorState {
-    sel: SelectionState,
-    mode: ModeState,
+pub(crate) struct EditorState {
+    pub(crate) sel: SelectionState,
+    pub(crate) mode: ModeState,
     clip: ClipboardState,
     paper: PaperKind,
     map: PageMap,
-    map_version: u64,
+    pub(crate) page_overrides: std::collections::BTreeMap<u32, recto_reader::tiles::PageOverride>,
+    pub(crate) map_version: u64,
     hidden_version: u64,
     page_labels: Option<Arc<recto_core::Toc>>,
     undo_title: String,
     redo_title: String,
-    version: u64,
+    pub(crate) version: u64,
 }
 
 impl Default for EditorState {
@@ -281,6 +293,7 @@ impl Default for EditorState {
             clip: ClipboardState::default(),
             paper: PaperKind::White,
             map: PageMap::default(),
+            page_overrides: std::collections::BTreeMap::new(),
             map_version: 0,
             hidden_version: 0,
             page_labels: None,
@@ -361,6 +374,7 @@ impl PageEditor {
         s.mode.can_edit = input.can_edit;
         s.mode.has_outline = input.has_outline;
         s.mode.sidebar_hidden = effective_hidden;
+        s.mode.page_grid = input.page_grid;
         s.mode.toc_open = input.toc_open;
         s.mode.withheld = input.withheld;
         s.hidden_version = input.hidden_version;
@@ -371,11 +385,12 @@ impl PageEditor {
         }
         s.page_labels = input.page_labels;
         s.undo_title.clear();
-        s.undo_title.push_str(input.undo_title);
+        s.undo_title.push_str(input.undo_redo_titles.0);
         s.redo_title.clear();
-        s.redo_title.push_str(input.redo_title);
+        s.redo_title.push_str(input.undo_redo_titles.1);
 
         if tab_changed {
+            s.page_overrides.clear();
             s.mode.user_chose_tab = false;
             s.sel.focused = false;
             s.sel.pending_select = None;
@@ -817,7 +832,7 @@ impl PageEditor {
         )
     }
 
-    /// Builds the `PageInsert` command for dropping an external PDF file onto thumbnail gap `drop_gap`.
+    /// Builds the `PageInsert` or `PageInsertImage` command for dropping an external PDF/PNG/JPEG file onto gap `drop_gap`.
     #[must_use]
     pub fn drop_pdf_command(&self, path: PathBuf, drop_gap: u32) -> Option<Command> {
         let s = self.lock();
@@ -826,6 +841,18 @@ impl PageEditor {
             return None;
         }
         let gap = drop_gap.min(s.sel.page_count);
+        let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+        if matches!(ext.as_str(), "png" | "jpg" | "jpeg") {
+            return Some(
+                PageInsertImage {
+                    tab: TabRef::Id(tab),
+                    path,
+                    at: Some(gap.saturating_add(1)),
+                    fit: Some("median".into()),
+                }
+                .into(),
+            );
+        }
         Some(
             PageInsert {
                 tab: TabRef::Id(tab),
@@ -853,6 +880,8 @@ impl PageEditor {
                 items.push(ctx_entry("thumb.paste", "Paste After"));
             }
             items.push(ctx_entry("thumb.duplicate", dup_title));
+            let extract_title = if multi { "Extract Pages…" } else { "Extract Page…" };
+            items.push(ctx_entry("thumb.extract", extract_title));
             items.push(ctx_line());
             items.push(ctx_entry("thumb.blank", "Insert Blank Page After"));
             items.push(ctx_line());
@@ -891,46 +920,47 @@ impl PageEditor {
         }
         let edge = max_edge.clamp(MIN_THUMBNAIL_EDGE, MAX_THUMBNAIL_EDGE);
         let take = count.min(MAX_THUMB_FETCH).min(s.sel.page_count.saturating_sub(first));
-        // Bound desired working set (visible + prefetch) strictly below the cache's worst-case entry capacity
-        // so tall viewports or prefetch windows can never cause an evict-and-redraw loop at rest (Astra M2 Round 3).
+        // S21: Separate total 8 MiB double-charged cache capacity from the per-batch render queue limit
+        // (`MAX_DESIRED_THUMBS = 32`) so a 40-card adaptive Grid completes in batches without starving
+        // trailing visible cards OR evicting already-cached visible cards in a loop!
         let worst_entry_bytes = (usize::from(edge) * usize::from(edge) * 4 * 2).max(1);
-        let max_working_set = (self.thumbs.stats().max_bytes / worst_entry_bytes).saturating_sub(2).max(1);
+        let cache_capacity = (self.thumbs.stats().max_bytes / worst_entry_bytes).saturating_sub(1).max(1);
         let mut rows = Vec::with_capacity(take as usize);
-        let mut wants = Vec::with_capacity(max_working_set.min((take + PREFETCH_EXTRA * 2) as usize));
-        let mut working_set = 0usize;
+        let mut cached_visible = 0usize;
+        let mut uncached_visible = Vec::new();
 
         for idx in first..first.saturating_add(take) {
             let (row, want) = build_thumb_row(&s, &self.thumbs, tab.0, idx, edge, known_size(idx));
             let is_blank = row.is_blank;
+            let is_cached = !is_blank && row.image_id != 0;
             rows.push(row);
-            if !is_blank {
-                working_set += 1;
-                if let Some(w) = want
-                    && working_set <= max_working_set
-                {
-                    wants.push(w);
-                }
+            if is_cached {
+                cached_visible += 1;
+            } else if !is_blank && let Some(w) = want {
+                uncached_visible.push(w);
             }
         }
-        // Queue bounded prefetch window after & before visible thumbnails only while within cache capacity.
+        let batch_cap = recto_reader::thumbnails::MAX_DESIRED_THUMBS;
+        let visible_room = cache_capacity.saturating_sub(cached_visible).min(batch_cap);
+        let mut wants: Vec<_> = uncached_visible.into_iter().take(visible_room).collect();
+        // Queue bounded overscan prefetch ONLY if the visible working set leaves spare cache & batch capacity.
+        let prefetch_cap = cache_capacity.saturating_sub(1);
         let after_start = first.saturating_add(take);
         let after_end = after_start.saturating_add(PREFETCH_EXTRA).min(s.sel.page_count);
         for idx in after_start..after_end {
-            if working_set >= max_working_set {
+            if cached_visible + wants.len() >= prefetch_cap || wants.len() >= batch_cap {
                 break;
             }
             if let Some(w) = thumb_want_for(&s, tab.0, idx, edge) {
-                working_set += 1;
                 wants.push(w);
             }
         }
         let before_start = first.saturating_sub(PREFETCH_EXTRA);
         for idx in before_start..first {
-            if working_set >= max_working_set {
+            if cached_visible + wants.len() >= prefetch_cap || wants.len() >= batch_cap {
                 break;
             }
             if let Some(w) = thumb_want_for(&s, tab.0, idx, edge) {
-                working_set += 1;
                 wants.push(w);
             }
         }
@@ -949,7 +979,7 @@ impl PageEditor {
         rows
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, EditorState> {
+    pub(crate) fn lock(&self) -> std::sync::MutexGuard<'_, EditorState> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
@@ -987,6 +1017,10 @@ pub(crate) fn handle_thumb_context(editor: &PageEditor, page: u32, id: &str) -> 
         "thumb.move_up" => editor.move_step_command(Some(page), -1),
         "thumb.move_down" => editor.move_step_command(Some(page), 1),
         "thumb.delete" => editor.delete_command(Some(page)),
+        "thumb.extract" => {
+            request_dialog(editor, "extract", Some(page));
+            None
+        }
         "edit_mode.enter" => Some(EditMode { set: OnOff::On }.into()),
         _ => None,
     }
@@ -1023,13 +1057,13 @@ pub(crate) fn sync_from_reconcile(
         can_edit: facts.reading.can_rotate,
         has_outline,
         sidebar_hidden: facts.sidebar_hidden,
+        page_grid: facts.page_grid,
         toc_open,
         withheld,
         hidden_version,
         paper,
         map,
-        undo_title,
-        redo_title,
+        undo_redo_titles: (undo_title, redo_title),
         page_labels,
     });
     if let Some(hidden) = effect.set_sidebar_hidden {
@@ -1056,7 +1090,7 @@ fn build_thumb_row(
     max_edge: u16,
     known_size: Option<(f32, f32)>,
 ) -> (PageThumbRow, Option<ThumbWant>) {
-    let (path, stamp, source_page, extra_turns, own_file) = slot_info(&s.map, index);
+    let (path, stamp, source_page, extra_turns, own_file) = slot_info_with_overrides(&s.map, &s.page_overrides, index);
     let blank_size = path.as_deref().and_then(recto_core::blank::parse_blank_virtual_path);
     let is_blank = blank_size.is_some();
     let label = page_label(s.page_labels.as_deref(), index);
@@ -1134,7 +1168,7 @@ fn build_thumb_row(
 }
 
 fn thumb_want_for(s: &EditorState, tab: u32, index: u32, max_edge: u16) -> Option<ThumbWant> {
-    let (path, stamp, source_page, extra_turns, own_file) = slot_info(&s.map, index);
+    let (path, stamp, source_page, extra_turns, own_file) = slot_info_with_overrides(&s.map, &s.page_overrides, index);
     if s.mode.withheld && own_file {
         return None;
     }
@@ -1159,6 +1193,18 @@ fn thumb_want_for(s: &EditorState, tab: u32, index: u32, max_edge: u16) -> Optio
         own_file,
         expected_generation: 0,
     })
+}
+
+fn slot_info_with_overrides(
+    map: &PageMap,
+    overrides: &std::collections::BTreeMap<u32, recto_reader::tiles::PageOverride>,
+    position: u32,
+) -> (Option<PathBuf>, Option<FileStamp>, u32, u8, bool) {
+    if let Some(ov) = overrides.get(&position) {
+        let turns = map.turns.as_deref().and_then(|t| t.get(position as usize).copied()).unwrap_or(0) & 3;
+        return (Some(ov.path.clone()), ov.expected, ov.source_page, turns, false);
+    }
+    slot_info(map, position)
 }
 
 fn slot_info(map: &PageMap, position: u32) -> (Option<PathBuf>, Option<FileStamp>, u32, u8, bool) {
@@ -1190,7 +1236,9 @@ fn page_label(toc: Option<&recto_core::Toc>, index: u32) -> String {
 }
 
 fn thumbs_visible(s: &EditorState) -> bool {
-    s.sel.tab.is_some() && s.sel.page_count > 0 && !s.mode.sidebar_hidden && s.mode.sidebar_tab == SidebarTab::Pages && (s.mode.toc_open || s.mode.edit_mode)
+    s.sel.tab.is_some()
+        && s.sel.page_count > 0
+        && (s.mode.page_grid || (!s.mode.sidebar_hidden && s.mode.sidebar_tab == SidebarTab::Pages && (s.mode.toc_open || s.mode.edit_mode)))
 }
 
 fn build_view(s: &EditorState, thumb_generation: u64) -> PageEditorView {
@@ -1245,6 +1293,10 @@ fn target_runs(s: &EditorState, explicit_page: Option<u32>) -> Option<Vec<(u32, 
         return Some(vec![(s.sel.active_page.min(s.sel.page_count - 1), 1)]);
     }
     Some(s.sel.selected.clone())
+}
+
+pub(crate) fn target_spec_for(s: &EditorState, explicit_page: Option<u32>) -> Option<String> {
+    target_spec(s, explicit_page)
 }
 
 fn target_spec(s: &EditorState, explicit_page: Option<u32>) -> Option<String> {
@@ -1312,111 +1364,6 @@ fn ctx_line() -> MenuEntry {
     ctx_entry("", "")
 }
 
-// ---------------------------------------------------------------------------
-// Compact run-set helpers (0-based `(start, len)` runs — O(runs) time & space)
-// ---------------------------------------------------------------------------
-
-fn range_run(a: u32, b: u32) -> (u32, u32) {
-    let lo = a.min(b);
-    let hi = a.max(b);
-    (lo, hi.saturating_sub(lo).saturating_add(1))
-}
-
-pub(crate) fn runs_contains(runs: &[(u32, u32)], page: u32) -> bool {
-    runs.iter().any(|&(s, len)| page >= s && page < s.saturating_add(len))
-}
-
-pub(crate) fn runs_count(runs: &[(u32, u32)]) -> u32 {
-    runs.iter().map(|&(_, len)| len).fold(0u32, u32::saturating_add)
-}
-
-fn runs_first(runs: &[(u32, u32)]) -> Option<u32> {
-    runs.first().map(|&(s, _)| s)
-}
-
-fn runs_last_end(runs: &[(u32, u32)]) -> Option<u32> {
-    runs.last().map(|&(s, len)| s.saturating_add(len))
-}
-
-fn count_before_gap(runs: &[(u32, u32)], gap: u32) -> u32 {
-    runs.iter()
-        .map(|&(s, len)| if gap <= s { 0 } else { gap.saturating_sub(s).min(len) })
-        .fold(0u32, u32::saturating_add)
-}
-
-fn normalize_runs(mut runs: Vec<(u32, u32)>) -> Vec<(u32, u32)> {
-    runs.retain(|&(_, len)| len > 0);
-    runs.sort_unstable_by_key(|&(s, _)| s);
-    let mut out: Vec<(u32, u32)> = Vec::with_capacity(runs.len());
-    for (s, len) in runs {
-        if let Some(last) = out.last_mut() {
-            let last_end = last.0.saturating_add(last.1);
-            if s <= last_end {
-                let end = last_end.max(s.saturating_add(len));
-                last.1 = end.saturating_sub(last.0);
-                continue;
-            }
-        }
-        out.push((s, len));
-    }
-    out
-}
-
-fn runs_insert(runs: &[(u32, u32)], page: u32) -> Vec<(u32, u32)> {
-    let mut next = runs.to_vec();
-    next.push((page, 1));
-    normalize_runs(next)
-}
-
-fn runs_remove(runs: &[(u32, u32)], page: u32) -> Vec<(u32, u32)> {
-    let mut out = Vec::with_capacity(runs.len() + 1);
-    for &(s, len) in runs {
-        let end = s.saturating_add(len);
-        if page < s || page >= end {
-            out.push((s, len));
-        } else {
-            if page > s {
-                out.push((s, page - s));
-            }
-            if page + 1 < end {
-                out.push((page + 1, end - (page + 1)));
-            }
-        }
-    }
-    out
-}
-
-fn clamp_runs(runs: &[(u32, u32)], page_count: u32) -> Vec<(u32, u32)> {
-    let mut out = Vec::with_capacity(runs.len());
-    for &(s, len) in runs {
-        if s >= page_count {
-            continue;
-        }
-        let clipped = len.min(page_count.saturating_sub(s));
-        if clipped > 0 {
-            out.push((s, clipped));
-        }
-    }
-    normalize_runs(out)
-}
-
-/// Formats normalized 0-based runs into a 1-based CLI page-range string (`"2"`, `"2-4"`, `"2,4-6,9"`).
-#[must_use]
-pub fn runs_format(runs: &[(u32, u32)]) -> String {
-    runs.iter()
-        .filter(|&&(_, len)| len > 0)
-        .map(|&(s, len)| {
-            let first = s.saturating_add(1);
-            if len == 1 {
-                first.to_string()
-            } else {
-                format!("{first}-{}", s.saturating_add(len))
-            }
-        })
-        .collect::<Vec<_>>()
-        .join(",")
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1432,12 +1379,12 @@ mod tests {
             has_outline,
             toc_open: true,
             sidebar_hidden: hidden,
+            page_grid: false,
             withheld: false,
             hidden_version: 0,
             paper: PaperKind::White,
             map: PageMap::default(),
-            undo_title: "Undo",
-            redo_title: "Redo",
+            undo_redo_titles: ("Undo", "Redo"),
             page_labels: None,
         }
     }

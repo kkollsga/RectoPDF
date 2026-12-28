@@ -235,7 +235,7 @@
 {"cmd":"Budget"}
     refused {"error":{"candidates":[],"code":"bad_command","exit":1,"message":"That isn't a command RectoPDF knows.","next":"`recto help` lists every command."},"ok":false,"v":1}
 {"cmd":"view"}
-    ok view View { paper: None, sidebar: None, agent_icon: None, zoom: None, layout: None, tab: None }
+    ok view View { paper: None, sidebar: None, agent_icon: None, zoom: None, layout: None, tab: None, grid: None }
 {"cmd":"view","paper":"warm","sidebar":"off","agent_icon":"off","zoom":"fit","layout":"two_up"}
     refused {"error":{"candidates":[],"code":"usage","exit":2,"message":"`two_up` isn't a layout. It's one of single, two-up, two-up-cover.","next":"`recto help` lists every command."},"ok":false,"v":1}
 {"cmd":"view","extra":1}
@@ -243,25 +243,25 @@
 {"cmd":"view","paper":{}}
     refused {"error":{"candidates":[],"code":"bad_command","exit":1,"message":"That isn't a command RectoPDF knows.","next":"`recto help` lists every command."},"ok":false,"v":1}
 {"cmd":"view","paper":null}
-    ok view View { paper: None, sidebar: None, agent_icon: None, zoom: None, layout: None, tab: None }
+    ok view View { paper: None, sidebar: None, agent_icon: None, zoom: None, layout: None, tab: None, grid: None }
 {"cmd":"view","sidebar":{}}
     refused {"error":{"candidates":[],"code":"bad_command","exit":1,"message":"That isn't a command RectoPDF knows.","next":"`recto help` lists every command."},"ok":false,"v":1}
 {"cmd":"view","sidebar":null}
-    ok view View { paper: None, sidebar: None, agent_icon: None, zoom: None, layout: None, tab: None }
+    ok view View { paper: None, sidebar: None, agent_icon: None, zoom: None, layout: None, tab: None, grid: None }
 {"cmd":"view","agent_icon":{}}
     refused {"error":{"candidates":[],"code":"bad_command","exit":1,"message":"That isn't a command RectoPDF knows.","next":"`recto help` lists every command."},"ok":false,"v":1}
 {"cmd":"view","agent_icon":null}
-    ok view View { paper: None, sidebar: None, agent_icon: None, zoom: None, layout: None, tab: None }
+    ok view View { paper: None, sidebar: None, agent_icon: None, zoom: None, layout: None, tab: None, grid: None }
 {"cmd":"view","zoom":{}}
     refused {"error":{"candidates":[],"code":"bad_command","exit":1,"message":"That isn't a command RectoPDF knows.","next":"`recto help` lists every command."},"ok":false,"v":1}
 {"cmd":"view","zoom":null}
-    ok view View { paper: None, sidebar: None, agent_icon: None, zoom: None, layout: None, tab: None }
+    ok view View { paper: None, sidebar: None, agent_icon: None, zoom: None, layout: None, tab: None, grid: None }
 {"cmd":"view","layout":{}}
     refused {"error":{"candidates":[],"code":"bad_command","exit":1,"message":"That isn't a command RectoPDF knows.","next":"`recto help` lists every command."},"ok":false,"v":1}
 {"cmd":"view","layout":null}
-    ok view View { paper: None, sidebar: None, agent_icon: None, zoom: None, layout: None, tab: None }
+    ok view View { paper: None, sidebar: None, agent_icon: None, zoom: None, layout: None, tab: None, grid: None }
 ["view"]
-    ok view View { paper: None, sidebar: None, agent_icon: None, zoom: None, layout: None, tab: None }
+    ok view View { paper: None, sidebar: None, agent_icon: None, zoom: None, layout: None, tab: None, grid: None }
 ["view","warm","off","off","fit","two_up"]
     refused {"error":{"candidates":[],"code":"usage","exit":2,"message":"`two_up` isn't a layout. It's one of single, two-up, two-up-cover.","next":"`recto help` lists every command."},"ok":false,"v":1}
 {"cmd":"View"}
@@ -1965,9 +1965,9 @@ null
 {"cmd":"goto"}
     refused {"error":{"candidates":[],"code":"usage","exit":2,"message":"`goto` needs a page number, a label (`goto label`) or `--ref`.","next":"`recto goto 12`, `recto goto label iv` or `recto goto --ref <token>`."},"ok":false,"v":1}
 {"cmd":"view","zoom":"fit"}
-    ok view View { paper: None, sidebar: None, agent_icon: None, zoom: Some("fit"), layout: None, tab: None }
+    ok view View { paper: None, sidebar: None, agent_icon: None, zoom: Some("fit"), layout: None, tab: None, grid: None }
 {"cmd":"view","paper":"warm"}
-    ok view View { paper: Some("warm"), sidebar: None, agent_icon: None, zoom: None, layout: None, tab: None }
+    ok view View { paper: Some("warm"), sidebar: None, agent_icon: None, zoom: None, layout: None, tab: None, grid: None }
 {"cmd":"snapshot","page":1,"rect":[0,0,1,1],"as":"text"}
     ok snapshot Snapshot { tab: "active", at: Page(1), rect: [0.0, 0.0, 1.0, 1.0], format: "text", out: None, scale: 2.0, anyway: false, to_clipboard: false, as_seen: None }
 {"cmd":"snapshot","page":1,"rect":[0,0,1,1],"as":"svg"}
@@ -2033,7 +2033,7 @@ null
 {"cmd":"edit_tool","tool":"text"}
     ok edit_tool EditTool { tool: "text" }
 {"cmd":"edit_tool","tool":"brush"}
-    refused {"error":{"candidates":[],"code":"usage","exit":2,"message":"`brush` isn't an edit tool. Choose `pages` or `text`.","next":"`recto help` lists every command."},"ok":false,"v":1}
+    refused {"error":{"candidates":[],"code":"usage","exit":2,"message":"`brush` isn't an edit tool. Choose `pages`, `text`, or `crop`.","next":"`recto help` lists every command."},"ok":false,"v":1}
 {"cmd":"edit_tool","tool":"pages","extra":1}
     refused {"error":{"candidates":[],"code":"bad_command","exit":1,"message":"That isn't a command RectoPDF knows.","next":"`recto help` lists every command."},"ok":false,"v":1}
 {"cmd":"edit_tool"}
@@ -2102,5 +2102,33 @@ null
     refused {"error":{"candidates":[],"code":"bad_command","exit":1,"message":"That isn't a command RectoPDF knows.","next":"`recto help` lists every command."},"ok":false,"v":1}
 {"cmd":"text_edit_delete","page":1}
     refused {"error":{"candidates":[],"code":"bad_command","exit":1,"message":"That isn't a command RectoPDF knows.","next":"`recto help` lists every command."},"ok":false,"v":1}
+{"cmd":"page_box_info","page":1}
+    ok page_box_info PageBoxInfo { tab: "active", page: 1 }
+{"cmd":"page_box_info","page":1,"extra":1}
+    refused {"error":{"candidates":[],"code":"bad_command","exit":1,"message":"That isn't a command RectoPDF knows.","next":"`recto help` lists every command."},"ok":false,"v":1}
+{"cmd":"page_box","pages":"1","fit_content":true}
+    ok page_box PageBox { tab: "active", pages: "1", fit_content: true, margin: None, swap_orientation: false, reset: false, box: None, inset: None, shift: None }
+{"cmd":"page_box","pages":"1","swap_orientation":true,"extra":1}
+    refused {"error":{"candidates":[],"code":"bad_command","exit":1,"message":"That isn't a command RectoPDF knows.","next":"`recto help` lists every command."},"ok":false,"v":1}
+{"cmd":"page_insert_image","path":"/d/photo.png","at":2,"fit":"median"}
+    ok page_insert_image PageInsertImage { tab: "active", path: "/d/photo.png", at: Some(2), fit: Some("median") }
+{"cmd":"page_insert_image","path":"/d/photo.png","extra":1}
+    refused {"error":{"candidates":[],"code":"bad_command","exit":1,"message":"That isn't a command RectoPDF knows.","next":"`recto help` lists every command."},"ok":false,"v":1}
+{"cmd":"page_extract","pages":"1-2","out":"/d/out.pdf"}
+    ok page_extract PageExtract { tab: "active", pages: "1-2", out: "/d/out.pdf", replace: false }
+{"cmd":"page_extract","pages":"1-2","out":"/d/out.pdf","replace":true,"extra":1}
+    refused {"error":{"candidates":[],"code":"bad_command","exit":1,"message":"That isn't a command RectoPDF knows.","next":"`recto help` lists every command."},"ok":false,"v":1}
+{"cmd":"page_transfer","from":"#1","pages":"1-2","to":"#2","at":1}
+    ok page_transfer PageTransfer { from: "#1", pages: "1-2", to: "#2", at: Some(1) }
+{"cmd":"page_transfer","from":"#1","pages":"1-2","extra":1}
+    refused {"error":{"candidates":[],"code":"bad_command","exit":1,"message":"That isn't a command RectoPDF knows.","next":"`recto help` lists every command."},"ok":false,"v":1}
+{"cmd":"text_edit_add","page":1,"rect":"72,620,420,720","text":"Hello","size":"14","color":"#1E40AF"}
+    ok text_edit_add TextEditAdd { tab: "active", page: 1, rect: "72,620,420,720", text: "Hello", font: None, size: Some("14"), color: Some("#1E40AF") }
+{"cmd":"text_edit_add","page":1,"rect":"72,620,420,720","text":"Hello","extra":1}
+    refused {"error":{"candidates":[],"code":"bad_command","exit":1,"message":"That isn't a command RectoPDF knows.","next":"`recto help` lists every command."},"ok":false,"v":1}
+{"cmd":"view","grid":"toggle"}
+    ok view View { paper: None, sidebar: None, agent_icon: None, zoom: None, layout: None, tab: None, grid: Some("toggle") }
+{"cmd":"edit_tool","tool":"crop"}
+    ok edit_tool EditTool { tool: "crop" }
 <65561 bytes>
     refused {"error":{"candidates":[],"code":"bad_command","exit":1,"message":"That command is too long.","next":"`recto help` lists every command."},"ok":false,"v":1}

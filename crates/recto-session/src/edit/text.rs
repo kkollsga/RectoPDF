@@ -18,7 +18,7 @@ pub const MAX_TOTAL_TEXT_EDIT_BYTES: usize = 8 * 1024 * 1024;
 /// Maximum byte length of a deterministic block anchor ID (`blk-<16hex>` is 20 bytes).
 pub const MAX_BLOCK_ID_BYTES: usize = 32;
 
-/// One staged logical replacement on a specific logical page instance.
+/// One staged logical replacement (or added text box when `added_rect` is `Some`) on a specific logical page instance.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TextEntry {
     pub instance: PageInstanceId,
@@ -28,6 +28,7 @@ pub struct TextEntry {
     pub original_hash: [u8; 8],
     pub new_text: String,
     pub style: TextStyleOverride,
+    pub added_rect: Option<[i32; 4]>,
 }
 
 /// Boxed per-document text-edit store held as `Option<Box<TextEdits>>` on [`PageEdits`].
@@ -83,6 +84,7 @@ pub(super) struct TextStep {
     pub(super) after: Option<String>,
     pub(super) before_style: TextStyleOverride,
     pub(super) after_style: TextStyleOverride,
+    pub(super) added_rect: Option<[i32; 4]>,
 }
 
 impl TextStep {
@@ -114,6 +116,7 @@ impl TextStep {
             after_font: self.after_style.font.clone(),
             after_font_size_tenths: self.after_style.font_size_tenths,
             after_color_rgb: self.after_style.color_rgb,
+            added_rect: self.added_rect,
         }
     }
 
@@ -128,6 +131,7 @@ impl TextStep {
             after: rec.after.clone(),
             before_style: rec.before_style(),
             after_style: rec.after_style(),
+            added_rect: rec.added_rect,
         }
     }
 }
@@ -147,6 +151,8 @@ pub struct TextEditRecord {
     pub font_size_tenths: Option<u16>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub color_rgb: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub added_rect: Option<[i32; 4]>,
 }
 
 impl TextEditRecord {
@@ -184,6 +190,8 @@ pub struct TextStepRecord {
     pub after_font_size_tenths: Option<u16>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub after_color_rgb: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub added_rect: Option<[i32; 4]>,
 }
 
 impl TextStepRecord {
@@ -221,6 +229,8 @@ pub enum TextOp {
         font_size_tenths: Option<u16>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         color_rgb: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        added_rect: Option<[i32; 4]>,
         by: AuthorName,
     },
     /// Restores a block back to its original PDF text by removing its staged override.
@@ -248,6 +258,39 @@ pub fn replace_block_with_style(
     new_text: Option<String>,
     style: TextStyleOverride,
 ) -> Result<bool, EditError> {
+    replace_or_add_block(edits, position, block_id, original_hash, new_text, style, None)
+}
+
+/// Stages a new added text box (or updates/removes an existing added text box) on `position` (0-based),
+/// recording an undoable `Step::Text` and journal op (Edit Mode M5).
+pub fn add_or_update_text_box(
+    edits: &mut PageEdits,
+    position: u32,
+    block_id: String,
+    rect_tenths: [i32; 4],
+    new_text: Option<String>,
+    style: TextStyleOverride,
+) -> Result<bool, EditError> {
+    if !recto_core::text_edit::is_added_block_id(&block_id) {
+        return Err(EditError::OutOfRange);
+    }
+    let w = i64::from(rect_tenths[2]) - i64::from(rect_tenths[0]);
+    let h = i64::from(rect_tenths[3]) - i64::from(rect_tenths[1]);
+    if w < 160 || h < 100 || !rect_tenths.iter().all(|v| (-144_000..=144_000).contains(v)) {
+        return Err(EditError::OutOfRange);
+    }
+    replace_or_add_block(edits, position, block_id, [0; 8], new_text, style, Some(rect_tenths))
+}
+
+fn replace_or_add_block(
+    edits: &mut PageEdits,
+    position: u32,
+    block_id: String,
+    original_hash: [u8; 8],
+    new_text: Option<String>,
+    style: TextStyleOverride,
+    added_rect: Option<[i32; 4]>,
+) -> Result<bool, EditError> {
     let style = if new_text.is_some() { style } else { TextStyleOverride::default() };
     if block_id.is_empty() || block_id.len() > MAX_BLOCK_ID_BYTES || new_text.as_deref().is_some_and(|s| s.len() > MAX_EDIT_TEXT_BYTES) || !style.is_valid() {
         return Err(EditError::OutOfRange);
@@ -260,7 +303,7 @@ pub fn replace_block_with_style(
     // same `(instance, block_id)` must carry the identical `original_hash` so replay can never produce a
     // checkpoint that `validate_edits` rejects.
     if let Some(existing) = edits.text.as_deref().and_then(|t| t.get(instance, &block_id))
-        && existing.original_hash != original_hash
+        && (existing.original_hash != original_hash || (added_rect.is_some() && existing.added_rect != added_rect))
     {
         return Err(EditError::OutOfRange);
     }
@@ -273,6 +316,7 @@ pub fn replace_block_with_style(
         return Err(EditError::OutOfRange);
     }
     let existing = edits.text.as_deref().and_then(|t| t.get(instance, &block_id));
+    let eff_added_rect = added_rect.or_else(|| existing.and_then(|e| e.added_rect));
     let before = existing.map(|e| e.new_text.clone());
     let before_style = existing.map(|e| e.style.clone()).unwrap_or_default();
     if before == new_text && before_style == style {
@@ -302,6 +346,7 @@ pub fn replace_block_with_style(
         after: new_text,
         before_style,
         after_style: style,
+        added_rect: eff_added_rect,
     };
     edits.commit(Step::Text(Box::new(step)), None)?;
     Ok(true)
@@ -337,6 +382,7 @@ pub(super) fn journal_op(edits: &PageEdits, step: &TextStep, by: AuthorName) -> 
             font: step.after_style.font.clone(),
             font_size_tenths: step.after_style.font_size_tenths,
             color_rgb: step.after_style.color_rgb,
+            added_rect: step.added_rect,
             by,
         })),
         None => Some(JournalOp::Text(TextOp::Clear {
@@ -375,6 +421,14 @@ pub(super) fn hash_active(edits: &PageEdits, hash: &mut crc32fast::Hasher) {
             }
             hash.update(&entry.style.font_size_tenths.unwrap_or(0).to_le_bytes());
             hash.update(&entry.style.color_rgb.unwrap_or(u32::MAX).to_le_bytes());
+            if let Some(r) = entry.added_rect {
+                hash.update(&[1]);
+                for v in r {
+                    hash.update(&v.to_le_bytes());
+                }
+            } else {
+                hash.update(&[0]);
+            }
         }
     }
 }
@@ -392,6 +446,7 @@ pub(super) fn apply(edits: &mut PageEdits, step: TextStep) -> TextStep {
                 original_hash: step.original_hash,
                 new_text: new_text.clone(),
                 style: step.after_style.clone(),
+                added_rect: step.added_rect,
             });
         }
         None => {
@@ -413,6 +468,7 @@ pub(super) fn apply(edits: &mut PageEdits, step: TextStep) -> TextStep {
         after: step.before,
         before_style: step.after_style,
         after_style: step.before_style,
+        added_rect: step.added_rect,
     }
 }
 
@@ -427,6 +483,7 @@ pub(super) fn apply_op(edits: &mut PageEdits, op: &TextOp) -> bool {
             font,
             font_size_tenths,
             color_rgb,
+            added_rect,
             by,
         } => {
             let Some(hash) = parse_hash_hex(original_hash) else {
@@ -439,8 +496,15 @@ pub(super) fn apply_op(edits: &mut PageEdits, op: &TextOp) -> bool {
             };
             edits.acting = (*by).into();
             edits.may_push_owner = true;
-            // SF2: Reject forged no-op Replace ops (live edits never journal a no-op).
-            replace_block_with_style(edits, *position, block_id.clone(), hash, Some(new_text.clone()), style) == Ok(true)
+            // SF2 + S1: Validate added_rect consistency and reject forged no-op ops.
+            if !added_rect_matches_id_and_hash(*added_rect, block_id, hash) {
+                return false;
+            }
+            if let Some(rect) = *added_rect {
+                add_or_update_text_box(edits, *position, block_id.clone(), rect, Some(new_text.clone()), style) == Ok(true)
+            } else {
+                replace_block_with_style(edits, *position, block_id.clone(), hash, Some(new_text.clone()), style) == Ok(true)
+            }
         }
         TextOp::Clear {
             position,
@@ -509,6 +573,29 @@ pub fn staged_for_position(edits: &PageEdits, position: u32) -> Vec<(String, Str
         .collect()
 }
 
+/// Returns all staged [`TextReplacement`] entries on active page `position` (0-based), including M5 added text boxes.
+#[must_use]
+pub fn staged_replacements_for_position(edits: &PageEdits, position: u32) -> Vec<TextReplacement> {
+    let Some(store) = edits.text.as_deref() else {
+        return Vec::new();
+    };
+    let Some(inst) = instances::slot_ids(edits).and_then(|s| s.get(position as usize).copied()) else {
+        return Vec::new();
+    };
+    store
+        .entries
+        .range((inst, String::new())..)
+        .take_while(|((k, _), _)| *k == inst)
+        .map(|(_, e)| TextReplacement {
+            block_id: e.block_id.clone(),
+            original_hash: e.original_hash,
+            new_text: e.new_text.clone(),
+            style: e.style.clone(),
+            added_rect: e.added_rect,
+        })
+        .collect()
+}
+
 /// Returns all staged `(block_id, new_text, style)` overrides on active page `position` (0-based) in O(log E + K).
 #[must_use]
 pub fn staged_for_position_styled(edits: &PageEdits, position: u32) -> Vec<(String, String, TextStyleOverride)> {
@@ -549,6 +636,7 @@ pub fn for_save(edits: &PageEdits) -> Vec<(u32, Vec<TextReplacement>)> {
                 original_hash: e.original_hash,
                 new_text: e.new_text.clone(),
                 style: e.style.clone(),
+                added_rect: e.added_rect,
             })
             .collect();
         if !repls.is_empty() {
@@ -584,6 +672,7 @@ pub fn for_selected_positions(edits: &PageEdits, selected_positions: &[u32]) -> 
                 original_hash: e.original_hash,
                 new_text: e.new_text.clone(),
                 style: e.style.clone(),
+                added_rect: e.added_rect,
             })
             .collect();
         if !repls.is_empty() {
@@ -750,6 +839,7 @@ pub(super) fn to_records(edits: &PageEdits) -> Vec<TextEditRecord> {
             font: e.style.font.clone(),
             font_size_tenths: e.style.font_size_tenths,
             color_rgb: e.style.color_rgb,
+            added_rect: e.added_rect,
         })
         .collect()
 }
@@ -769,6 +859,7 @@ pub(super) fn from_records(records: &[TextEditRecord]) -> Option<Box<TextEdits>>
             original_hash: parse_hash_hex(&rec.original_hash).unwrap_or([0; 8]),
             new_text: rec.new_text.clone(),
             style: rec.style(),
+            added_rect: rec.added_rect,
         });
     }
     Some(Box::new(store))
@@ -784,6 +875,35 @@ pub(crate) fn step_record_held_bytes(rec: &TextStepRecord) -> u64 {
         + rec.after_font.as_ref().map_or(0, String::len)) as u64
 }
 
+/// Whether `edits` holds any staged or historical M5 added text box (`added_rect.is_some()`), requiring v6 (S1).
+#[must_use]
+pub fn has_any_added_box_or_history(edits: &PageEdits) -> bool {
+    edits.text.as_deref().is_some_and(|t| t.entries.values().any(|e| e.added_rect.is_some()))
+        || edits
+            .history
+            .undo
+            .iter()
+            .chain(&edits.history.redo)
+            .any(|e| matches!(&e.step, Step::Text(step) if step.added_rect.is_some()))
+}
+
+/// Validates added-box invariants: `added_rect` must be `Some` iff `block_id` is an `add-` ID,
+/// `original_hash == 0`, and `[x0, y0, x1, y1]` (in tenths of pt) has valid finite non-degenerate dimensions (S1).
+fn added_rect_matches_id_and_hash(added_rect: Option<[i32; 4]>, block_id: &str, original_hash: [u8; 8]) -> bool {
+    let is_added = recto_core::text_edit::is_added_block_id(block_id);
+    match (added_rect, is_added) {
+        (None, false) => true,
+        (Some(r), true) => {
+            const MAX_TENTHS: i32 = 1_440_000;
+            original_hash == [0u8; 8]
+                && r.iter().all(|&v| (-MAX_TENTHS..=MAX_TENTHS).contains(&v))
+                && r[2].saturating_sub(r[0]) >= 10
+                && r[3].saturating_sub(r[1]) >= 10
+        }
+        _ => false,
+    }
+}
+
 /// Validates a [`TextStepRecord`] against file/added page bounds and byte limits.
 pub(crate) fn step_record_fits(rec: &TextStepRecord, file_pages: u32, added: &[AddedRecord]) -> bool {
     let page_ok = if rec.source == 0 {
@@ -791,11 +911,14 @@ pub(crate) fn step_record_fits(rec: &TextStepRecord, file_pages: u32, added: &[A
     } else {
         added.get(usize::from(rec.source) - 1).is_some_and(|a| rec.page < a.page_count)
     };
+    let Some(hash) = parse_hash_hex(&rec.original_hash) else {
+        return false;
+    };
     page_ok
         && rec.instance.get() <= MAX_INSTANCE_ID
         && !rec.block_id.is_empty()
         && rec.block_id.len() <= MAX_BLOCK_ID_BYTES
-        && parse_hash_hex(&rec.original_hash).is_some()
+        && added_rect_matches_id_and_hash(rec.added_rect, &rec.block_id, hash)
         && rec.before.as_deref().is_none_or(|s| s.len() <= MAX_EDIT_TEXT_BYTES)
         && rec.after.as_deref().is_none_or(|s| s.len() <= MAX_EDIT_TEXT_BYTES)
         && rec.before_style().is_valid()
@@ -804,7 +927,7 @@ pub(crate) fn step_record_fits(rec: &TextStepRecord, file_pages: u32, added: &[A
         && (rec.after.is_some() || rec.after_style().is_empty())
 }
 
-/// Validates all live [`TextEditRecord`]s on an untrusted v5 checkpoint (bounds, uniqueness, total bytes).
+/// Validates all live [`TextEditRecord`]s on an untrusted v5/v6 checkpoint (bounds, uniqueness, total bytes, added-box invariants).
 pub(crate) fn records_fit(records: &[TextEditRecord], file_pages: u32, added: &[AddedRecord]) -> bool {
     if records.len() > MAX_TEXT_EDITS {
         return false;
@@ -817,12 +940,15 @@ pub(crate) fn records_fit(records: &[TextEditRecord], file_pages: u32, added: &[
         } else {
             added.get(usize::from(rec.source) - 1).is_some_and(|a| rec.page < a.page_count)
         };
+        let Some(hash) = parse_hash_hex(&rec.original_hash) else {
+            return false;
+        };
         let style = rec.style();
         if !page_ok
             || rec.instance.get() > MAX_INSTANCE_ID
             || rec.block_id.is_empty()
             || rec.block_id.len() > MAX_BLOCK_ID_BYTES
-            || parse_hash_hex(&rec.original_hash).is_none()
+            || !added_rect_matches_id_and_hash(rec.added_rect, &rec.block_id, hash)
             || rec.new_text.len() > MAX_EDIT_TEXT_BYTES
             || !style.is_valid()
             || !seen.insert((rec.instance, rec.block_id.as_str()))
@@ -1122,10 +1248,10 @@ mod tests {
             "replaying no-op Clear on unstaged block must fail"
         );
 
-        // 11. SF3: `upgrade_journal_header` rejects future versions (> TEXT_EDIT_JOURNAL_VERSION).
+        // 11. SF3: `upgrade_journal_header` rejects future versions (> PAGE_BOX_JOURNAL_VERSION).
         let future_hdr = crate::record::JournalHeader {
             format: crate::record::JOURNAL_KIND.into(),
-            version: crate::record::TEXT_EDIT_JOURNAL_VERSION + 1,
+            version: crate::record::PAGE_BOX_JOURNAL_VERSION + 1,
             tab: 1,
             path: crate::record::PathField::from_path(std::path::Path::new("/tmp/a.pdf")),
             file: None,
@@ -1136,7 +1262,7 @@ mod tests {
         };
         let line = crate::record::journal_line(&serde_json::to_vec(&future_hdr).unwrap());
         assert!(matches!(
-            crate::record::upgrade_journal_header(&line, crate::record::TEXT_EDIT_JOURNAL_VERSION),
+            crate::record::upgrade_journal_header(&line, crate::record::PAGE_BOX_JOURNAL_VERSION),
             Err(crate::record::RecordError::Newer(_))
         ));
 
@@ -1153,6 +1279,7 @@ mod tests {
                 font: None,
                 font_size_tenths: None,
                 color_rgb: None,
+                added_rect: None,
                 by: Author::Owner.into(),
             }
         ));
@@ -1167,6 +1294,7 @@ mod tests {
                     font: None,
                     font_size_tenths: None,
                     color_rgb: None,
+                    added_rect: None,
                     by: Author::Owner.into(),
                 }
             ),
@@ -1192,6 +1320,7 @@ mod tests {
                     font: None,
                     font_size_tenths: None,
                     color_rgb: None,
+                    added_rect: None,
                     by: Author::Owner.into(),
                 }
             ),
@@ -1227,5 +1356,51 @@ mod tests {
             replace_block_with_style(&mut s_edits, 0, "blk-s".into(), H1, Some("X".into()), bad_sz),
             Err(EditError::OutOfRange)
         );
+
+        // 14. B13: Style-only edit (identical text, changed colour/font) on an added text box MUST produce
+        // a valid checkpoint across undo, redo, and full journal compaction without `lost_lines`.
+        let mut b13 = PageEdits::new(1);
+        b13.journal_from_now();
+        let box_rect = [720, 6200, 4200, 7200];
+        let add_id = recto_core::text_edit::make_added_block_id(box_rect, 1);
+        let st_initial = TextStyleOverride {
+            font: Some("std14:Helvetica".into()),
+            font_size_tenths: Some(120),
+            color_rgb: Some(0x00_00_00),
+        };
+        let st_recolored = TextStyleOverride {
+            font: Some("std14:Courier".into()),
+            font_size_tenths: Some(160),
+            color_rgb: Some(0xDC_26_26),
+        };
+        assert_eq!(
+            add_or_update_text_box(&mut b13, 0, add_id.clone(), box_rect, Some("Same text".into()), st_initial),
+            Ok(true)
+        );
+        assert_eq!(
+            add_or_update_text_box(&mut b13, 0, add_id, box_rect, Some("Same text".into()), st_recolored),
+            Ok(true)
+        );
+        let rec_undo = b13.to_record();
+        validate_edits(&rec_undo).expect("B13: style-only undo step must validate in checkpoint");
+        assert!(b13.undo());
+        let rec_redo = b13.to_record();
+        validate_edits(&rec_redo).expect("B13: style-only redo step must validate in checkpoint");
+        // Verify full compacted journal (`parse_journal`) accepts the checkpoint with zero `lost_lines`.
+        let header = crate::record::JournalHeader {
+            format: crate::record::JOURNAL_KIND.into(),
+            version: crate::record::PAGE_BOX_JOURNAL_VERSION,
+            tab: 1,
+            path: crate::record::PathField::from_path(std::path::Path::new("/tmp/b13.pdf")),
+            file: None,
+            file_pages: 1,
+            base_seq: 2,
+            saving: None,
+            keeping: None,
+        };
+        let journal_bytes = crate::record::journal_start(&header, Some(&rec_redo));
+        let parsed = crate::record::parse_journal(&journal_bytes, crate::record::PAGE_BOX_JOURNAL_VERSION).expect("parse compacted journal");
+        assert!(!parsed.lost_lines, "B13: compacted style-only checkpoint must not report lost_lines");
+        assert_eq!(parsed.base, Some(rec_redo));
     }
 }

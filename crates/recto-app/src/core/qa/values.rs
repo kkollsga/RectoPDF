@@ -92,7 +92,10 @@ pub(super) fn check_drive_value(verb: &str, value: &str) -> Result<(), AgentErro
                 || value == "edit_mode.done"
                 || value == "edit_tool.pages"
                 || value == "edit_tool.text"
+                || value == "edit_tool.crop"
+                || value == "text.color"
                 || value.starts_with("pages.")
+                || value.starts_with("crop.")
                 || value.starts_with("paper.")
                 || value.starts_with("view.")
                 || value.starts_with("rotate.")
@@ -152,6 +155,7 @@ pub(super) fn check_drive_value(verb: &str, value: &str) -> Result<(), AgentErro
                         | "thumb.rotate_right"
                         | "thumb.move_up"
                         | "thumb.move_down"
+                        | "thumb.extract"
                         | "thumb.delete"
                         | "edit_mode.enter"
                 )

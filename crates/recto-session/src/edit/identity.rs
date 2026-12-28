@@ -267,7 +267,7 @@ pub(super) fn note(edits: &mut PageEdits, step: &Step) {
                 }
             }
         },
-        Step::Text(_) => {}
+        Step::Text(_) | Step::PageBox(_) => {}
     }
     name_with_neighbours(edits, pages);
 }

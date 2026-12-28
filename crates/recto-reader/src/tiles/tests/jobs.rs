@@ -410,6 +410,7 @@ fn page_override_preserves_identity_scroll_and_links_while_invalidating_only_aff
             path: preview_path.clone(),
             source_page: 0,
             expected: None,
+            size_changed: false,
         },
     );
     crate::tiles::set_page_overrides(&mut reader, 1, overrides);

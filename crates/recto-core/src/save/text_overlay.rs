@@ -11,6 +11,7 @@ pub(super) fn apply_text_overlay<'c>(
     source: &IndexedReader,
     page_index: usize,
     replacements: &[crate::text_edit::TextReplacement],
+    box_override: Option<crate::page_box::PageBoxEdit>,
     writer: &mut impl Sink<'c>,
 ) -> Result<crate::text_edit::TextOverlay, SaveError> {
     let mut sink_err: Option<SaveError> = None;
@@ -18,6 +19,7 @@ pub(super) fn apply_text_overlay<'c>(
         source,
         page_index,
         replacements,
+        box_override,
         |obj| writer.add(obj),
         |err| {
             sink_err = Some(err);

@@ -10,10 +10,12 @@ use crate::edit::{MAX_HISTORY_BYTES, MAX_PAGES, MAX_SOURCES};
 use crate::{Author, MAX_TABS};
 use recto_platform::FileStamp;
 mod capped;
+mod journal_codec;
 mod notice;
 mod validate;
 mod withheld;
 pub(crate) use capped::capped;
+pub use journal_codec::{journal_header, journal_line, journal_lines, journal_start, upgrade_journal_header};
 pub use notice::FileNotice;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
@@ -67,6 +69,9 @@ pub const MULTI_EDIT_JOURNAL_VERSION: u32 = 4;
 /// A journal carrying Edit Mode M3 logical text edits (`text_edits`, `StepRecord::Text`, `JournalOp::Text`) says
 /// this version, so M1/M2 (v4) and earlier builds leave it untouched as `RecordError::Newer(5)`.
 pub const TEXT_EDIT_JOURNAL_VERSION: u32 = 5;
+/// A journal carrying Edit Mode M5 lossless page-box edits (`box_edits`, `StepRecord::PageBox`, `JournalOp::PageBox`)
+/// says this version, so M3/M4 (v5) and earlier builds leave it untouched as `RecordError::Newer(6)`.
+pub const PAGE_BOX_JOURNAL_VERSION: u32 = 6;
 
 /// A window's or screen's place on the desktop, in the system's own points.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -319,6 +324,9 @@ pub struct ViewRecord {
     pub sidebar_hidden: bool,
     #[serde(default)]
     pub agent_icon_hidden: bool,
+    /// Optional central overview grid view (Edit Mode M5). Defaults to `false`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub page_grid: bool,
 }
 
 impl ViewRecord {
@@ -596,14 +604,19 @@ pub fn is_kept_name(name: &str) -> bool {
         .is_some_and(|rest| is_journal_name(&format!("journal-{rest}.log")))
 }
 
-/// Whether a name is a managed copied/duplicated page package (`managed-[dup-]<16hex>-<digits>.keptpages`).
+/// Whether a name is a managed copied/duplicated/image/transfer page package
+/// (`managed-[dup-|image-|xfer-]<16hex>-<digits>.keptpages`).
 /// Strict allowlist so checkpoints/journals can never mark arbitrary files as managed sources and agents can never
-/// open or insert managed packages directly by path.
+/// open or insert managed packages directly by path (Astra M5 B3).
 pub fn is_managed_name(name: &str) -> bool {
     let Some(rest) = name.strip_prefix("managed-").and_then(|rest| rest.strip_suffix(&format!(".{KEPT_EXTENSION}"))) else {
         return false;
     };
-    let rest = rest.strip_prefix("dup-").unwrap_or(rest);
+    let rest = rest
+        .strip_prefix("dup-")
+        .or_else(|| rest.strip_prefix("image-"))
+        .or_else(|| rest.strip_prefix("xfer-"))
+        .unwrap_or(rest);
     let Some((key, seq)) = rest.split_once('-') else {
         return false;
     };
@@ -845,6 +858,8 @@ pub enum StepRecord {
     Multi(crate::edit::multi::MultiStepRecord),
     /// Logical in-place text replacement/deletion step (Edit Mode M3).
     Text(crate::edit::text::TextStepRecord),
+    /// Atomic lossless page-box (`/MediaBox` / `/CropBox`) step (Edit Mode M5).
+    PageBox(crate::edit::page_box::PageBoxStepRecord),
 }
 
 /// Runs one list may have: one per slot.
@@ -928,6 +943,13 @@ pub struct EditsRecord {
         deserialize_with = "capped::<_, _, { crate::edit::text::MAX_TEXT_EDITS }>"
     )]
     pub text_edits: Vec<crate::edit::text::TextEditRecord>,
+    /// Staged lossless page-box edits keyed by page instance (Edit Mode M5, v6 journals).
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "capped::<_, _, { crate::edit::page_box::MAX_BOX_EDITS }>"
+    )]
+    pub box_edits: Vec<crate::edit::page_box::PageBoxEditRecord>,
 }
 
 fn is_zero_u32(v: &u32) -> bool {
@@ -968,6 +990,9 @@ pub enum JournalOp {
     /// Logical in-place text replacement/deletion (Edit Mode M3, v5 journals).
     #[serde(rename = "t")]
     Text(crate::edit::text::TextOp),
+    /// Lossless page-box (`/MediaBox` / `/CropBox`) edit (Edit Mode M5, v6 journals).
+    #[serde(rename = "p")]
+    PageBox(crate::edit::page_box::PageBoxOp),
 }
 
 /// A journal's first line.
@@ -1009,40 +1034,8 @@ impl JournalHeader {
 }
 
 #[derive(Serialize, Deserialize)]
-struct BaseLine {
-    base: EditsRecord,
-}
-
-/// One line of a journal: its checksum, then what it says. Each stands alone, so a crash that tears the last one costs that line and no other.
-pub fn journal_line(json: &[u8]) -> Vec<u8> {
-    let mut line = format!("{:08x} ", crc32fast::hash(json)).into_bytes();
-    line.extend_from_slice(json);
-    line.push(b'\n');
-    line
-}
-
-/// A journal's lines for these operations.
-pub fn journal_lines(ops: &[JournalOp]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(ops.len() * 32);
-    for op in ops {
-        out.extend_from_slice(&journal_line(&serde_json::to_vec(op).unwrap_or_default()));
-    }
-    out
-}
-
-/// A new journal's beginning: its header, and a base if it's been compacted.
-pub fn journal_start(header: &JournalHeader, base: Option<&EditsRecord>) -> Vec<u8> {
-    let needed = base.map_or(header.version, crate::edit::instances::journal_version_for_record);
-    let upgraded = (needed > header.version).then(|| JournalHeader {
-        version: needed,
-        ..header.clone()
-    });
-    let mut out = journal_line(&serde_json::to_vec(upgraded.as_ref().unwrap_or(header)).unwrap_or_default());
-    if let Some(base) = base {
-        let base = BaseLine { base: base.clone() };
-        out.extend_from_slice(&journal_line(&serde_json::to_vec(&base).unwrap_or_default()));
-    }
-    out
+pub(super) struct BaseLine {
+    pub(super) base: EditsRecord,
 }
 
 /// What a journal's bytes come to, as far as they can be read.
@@ -1055,45 +1048,6 @@ pub struct ParsedJournal {
     pub good_bytes: u64,
     /// Whether anything past that is more than a last line torn by a crash, so something was really lost.
     pub lost_lines: bool,
-}
-
-/// **A journal's first line alone,** whole and of its checksum, as a header: what a launch reads of a list it keeps beside a tab to say whose it is, with
-/// nothing past it read or replayed. `None` for anything else.
-pub fn journal_header(bytes: &[u8]) -> Option<JournalHeader> {
-    let (json, _) = read_line(bytes)?;
-    serde_json::from_slice::<JournalHeader>(json)
-        .ok()
-        .filter(|header| header.format == JOURNAL_KIND && header.version > 0 && header.tab != 0 && header.path.fits())
-}
-
-/// Returns `prefix` with its header version upgraded to at least `min_version`, or `Ok(None)` if already
-/// `>= min_version` (and within supported versions). Fails closed (`Err`) if the prefix exceeds bounds,
-/// the header is missing/corrupt/invalid, or its version is newer than this build supports (SF3).
-pub fn upgrade_journal_header(prefix: &[u8], min_version: u32) -> Result<Option<Vec<u8>>, RecordError> {
-    if prefix.len() > MAX_JOURNAL_BYTES || min_version == 0 || min_version > TEXT_EDIT_JOURNAL_VERSION {
-        return Err(RecordError::Damaged("too large"));
-    }
-    let (json, used) = read_line(prefix).ok_or(RecordError::Damaged("no header"))?;
-    let mut header: JournalHeader = serde_json::from_slice(json).map_err(|_| RecordError::Damaged("bad header"))?;
-    if header.format != JOURNAL_KIND || header.version == 0 {
-        return Err(RecordError::Damaged("another kind of file"));
-    }
-    if header.version > TEXT_EDIT_JOURNAL_VERSION {
-        return Err(RecordError::Newer(header.version));
-    }
-    if !header.path.fits() || header.tab == 0 || header.file_pages as usize > MAX_PAGES || header.base_seq > u64::MAX / 2 {
-        return Err(RecordError::Damaged("a header that breaks a rule"));
-    }
-    if header.version >= min_version {
-        return Ok(None);
-    }
-    header.version = min_version;
-    let mut out = journal_line(&serde_json::to_vec(&header).map_err(|_| RecordError::Damaged("bad header"))?);
-    out.extend_from_slice(&prefix[used..]);
-    if out.len() > MAX_JOURNAL_BYTES {
-        return Err(RecordError::Damaged("too large"));
-    }
-    Ok(Some(out))
 }
 
 pub(crate) fn read_line(bytes: &[u8]) -> Option<(&[u8], usize)> {
@@ -1853,6 +1807,7 @@ mod tests {
             next_instance_id: 0,
             next_mark_id: 0,
             text_edits: Vec::new(),
+            box_edits: Vec::new(),
         };
         assert!(validate_edits(&good).is_ok());
         let by = AuthorName::Owner;

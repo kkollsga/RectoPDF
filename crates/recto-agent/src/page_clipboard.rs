@@ -334,17 +334,23 @@ impl PageClipboard {
         self.allocate_in(access, dir, "managed")
     }
 
-    /// Allocates a unique resolved path in durable storage (if durable) or ephemeral `FreshDir` for `page duplicate`,
+    /// Allocates a unique resolved path in durable storage (if durable) or ephemeral `FreshDir` with `prefix`,
     /// checking quiet-run confinement AND pinning the filename in `in_flight` BEFORE any file is written on disk.
-    pub(crate) fn next_duplicate_path<A: SessionAccess>(&self, access: &A) -> Result<(PathBuf, InFlightGuard<'_>), AgentError> {
+    pub(crate) fn next_managed_path<A: SessionAccess>(&self, access: &A, prefix: &str) -> Result<(PathBuf, InFlightGuard<'_>), AgentError> {
         let dir = if self.is_durable() {
             self.ensure_durable_dir()?
         } else {
             self.ensure_ephemeral_dir()?
         };
-        let path = self.allocate_in(access, dir, "managed-dup")?;
+        let path = self.allocate_in(access, dir, prefix)?;
         let guard = self.guard_in_flight(&path);
         Ok((path, guard))
+    }
+
+    /// Allocates a unique resolved path in durable storage (if durable) or ephemeral `FreshDir` for `page duplicate`,
+    /// checking quiet-run confinement AND pinning the filename in `in_flight` BEFORE any file is written on disk.
+    pub(crate) fn next_duplicate_path<A: SessionAccess>(&self, access: &A) -> Result<(PathBuf, InFlightGuard<'_>), AgentError> {
+        self.next_managed_path(access, "managed-dup")
     }
 
     /// Replaces `actor`'s single clipboard slot, retiring any previous ephemeral package path for deferred GC.
@@ -568,6 +574,7 @@ struct PackageSnapshot {
     highlights: Vec<(u32, Vec<[f32; 4]>)>,
     gone: Vec<GoneHighlight>,
     text_edits: Vec<(u32, Vec<recto_core::text_edit::TextReplacement>)>,
+    box_edits: Vec<recto_core::save::PageBoxChange>,
 }
 
 /// Captures the selected edited pages (including rotations, blank pages, unsaved highlights, and removed file
@@ -582,6 +589,39 @@ pub(crate) fn build_package<A: SessionAccess>(
     check_owner_edits: bool,
 ) -> Result<(PinnedTarget, u32, FileStamp, u64), AgentError> {
     build_package_with_limit(access, actor, tab, runs, out_path, check_owner_edits, MAX_CLIPBOARD_PACKAGE_BYTES)
+}
+
+pub(crate) fn build_package_pinned<A: SessionAccess>(
+    access: &A,
+    actor: Actor,
+    expected_from: &PinnedTarget,
+    runs: &[(u32, u32)],
+    out_path: &Path,
+    check_owner_edits: bool,
+) -> Result<(PinnedTarget, u32, FileStamp, u64), AgentError> {
+    let total_pages: u64 = runs.iter().map(|&(_, len)| u64::from(len)).sum();
+    if total_pages == 0 {
+        return Err(AgentError::new(Code::BAD_PAGES, "Choose at least one page.", exit::FAILED));
+    }
+    if total_pages > MAX_COPY_PAGES as u64 {
+        return Err(AgentError::new(
+            Code::TOO_MANY_PAGES,
+            format!("You can copy or duplicate at most {MAX_COPY_PAGES} pages at a time."),
+            exit::FAILED,
+        )
+        .then("Select fewer pages and copy them in smaller groups."));
+    }
+    let snapshot = snapshot_selection_ext(
+        access,
+        actor,
+        &TabRef::Id(expected_from.tab),
+        SelectionSpec::Runs(runs),
+        Some(expected_from),
+        check_owner_edits,
+        false,
+    )?;
+    let (page_count, stamp, bytes) = write_package(&snapshot, out_path, MAX_CLIPBOARD_PACKAGE_BYTES)?;
+    Ok((snapshot.pinned, page_count, stamp, bytes))
 }
 
 pub(crate) fn build_package_with_limit<A: SessionAccess>(
@@ -605,137 +645,243 @@ pub(crate) fn build_package_with_limit<A: SessionAccess>(
         )
         .then("Select fewer pages and copy them in smaller groups."));
     }
-    let snapshot = snapshot_selection(access, actor, tab, runs, check_owner_edits)?;
+    let snapshot = snapshot_selection_ext(access, actor, tab, SelectionSpec::Runs(runs), None, check_owner_edits, false)?;
     let (page_count, stamp, bytes) = write_package(&snapshot, out_path, max_output_bytes)?;
     Ok((snapshot.pinned, page_count, stamp, bytes))
 }
 
-fn snapshot_selection<A: SessionAccess>(
+/// Atomically resolves `pages_spec` and extracts selected edited pages of `tab` to a brand-new standalone PDF
+/// at `out_path` in ONE lock (so an intervening reorder cannot change which pages the range selects — Astra M5 R3).
+pub(crate) fn extract_selection_spec<A: SessionAccess>(
     access: &A,
     actor: Actor,
     tab: &TabRef,
-    runs: &[(u32, u32)],
+    pages_spec: &str,
+    out_path: &Path,
+    replace: bool,
+) -> Result<(TabId, u32, u64), AgentError> {
+    let snapshot = snapshot_selection_ext(access, actor, tab, SelectionSpec::Spec(pages_spec), None, false, actor.sees_protected())?;
+    let persons_keys = access.persons_keys(actor);
+    let password = persons_keys
+        .as_ref()
+        .zip(snapshot.own_stamp)
+        .and_then(|(keys, stamp)| keys.for_identity((stamp.device, stamp.inode)));
+    let (pages, bytes) = write_extract(&snapshot, password.as_deref(), out_path, replace)?;
+    Ok((snapshot.pinned.tab, pages, bytes))
+}
+
+enum SelectionSpec<'a> {
+    Runs(&'a [(u32, u32)]),
+    Spec(&'a str),
+}
+
+fn expand_selected_positions(spec: SelectionSpec<'_>, page_count: u32) -> Result<Vec<u32>, AgentError> {
+    let owned;
+    let runs: &[(u32, u32)] = match spec {
+        SelectionSpec::Runs(r) => r,
+        SelectionSpec::Spec(raw) => {
+            owned = if raw == "all" { vec![(0, page_count)] } else { crate::parse_page_runs(raw)? };
+            &owned
+        }
+    };
+    let total_pages: u64 = runs.iter().map(|&(_, len)| u64::from(len)).sum();
+    if total_pages == 0 {
+        return Err(AgentError::new(Code::BAD_PAGES, "Choose at least one page.", exit::FAILED));
+    }
+    if total_pages > recto_session::edit::MAX_PAGES as u64 {
+        return Err(AgentError::new(Code::TOO_MANY_PAGES, "Too many pages selected.", exit::FAILED));
+    }
+    let mut positions = Vec::with_capacity(total_pages as usize);
+    for &(start, len) in runs {
+        if u64::from(start) + u64::from(len) > u64::from(page_count) {
+            return Err(AgentError::new(Code::PAGE_OUT_OF_RANGE, "That page isn't in this document.", exit::FAILED));
+        }
+        for pos in start..start + len {
+            positions.push(pos);
+        }
+    }
+    Ok(positions)
+}
+
+fn snapshot_selection_ext<A: SessionAccess>(
+    access: &A,
+    actor: Actor,
+    tab: &TabRef,
+    spec: SelectionSpec<'_>,
+    expected_pinned: Option<&PinnedTarget>,
     check_owner_edits: bool,
+    allow_protected_person: bool,
 ) -> Result<PackageSnapshot, AgentError> {
-    access.with(|s| {
-        let id = select(s, tab)?;
-        if check_owner_edits {
-            actor.refuse_owner_edits_at_stake(s, Stake::UndoneSteps(id))?;
-        }
-        if let Some(refused) = crate::unfit::refusal(s.notices().fit(id), crate::unfit::Asked::Save) {
-            return Err(refused);
-        }
-        let rec = s
-            .tabs()
-            .tab(id)
-            .ok_or_else(|| AgentError::new(Code::NO_SUCH_TAB, "That tab isn't open.", exit::NOT_FOUND))?;
-        if rec.renderer_only {
-            return Err(AgentError::new(
-                Code::RENDERER_ONLY,
-                "This PDF could only be read by the renderer, so its pages can't be copied as a standalone PDF.",
-                exit::FAILED,
-            ));
-        }
-        if rec.is_doclang() {
-            return Err(AgentError::new(
-                Code::DOCLANG_READ_ONLY,
-                "This document isn't a PDF yet, so its pages can't be copied directly.",
-                exit::FAILED,
-            ));
-        }
-        if s.tabs().withheld_from_agents(id) {
-            return Err(AgentError::new(
-                Code::PROTECTED,
-                "Copying or duplicating pages from a password-protected PDF isn't supported yet, so its pages are never written unencrypted to disk.",
-                exit::PROTECTED,
-            ));
-        }
-        let own_path = s
-            .tabs()
-            .path_of(id)
-            .ok_or_else(|| AgentError::new(Code::OUTSIDE_QUIET_RUN, recto_session::confined::OUTSIDE_WORDS, exit::FAILED))?;
-        let own_stamp = s.tabs().own_stamp(id);
-        let page_count = s.pages().count(id);
-        let pinned = PinnedTarget::capture(s, id);
-        let mut selected_positions: Vec<u32> = Vec::new();
-        for &(start, len) in runs {
-            if u64::from(start) + u64::from(len) > u64::from(page_count) {
-                return Err(AgentError::new(Code::PAGE_OUT_OF_RANGE, "That page isn't in this document.", exit::FAILED));
+    access
+        .with(|s| {
+            let id = select(s, tab)?;
+            if let Some(expected) = expected_pinned
+                && !expected.matches(s)
+            {
+                return Err(AgentError::new(
+                    Code::BUSY,
+                    "The source document changed while preparing the transfer, so nothing was copied.",
+                    exit::BUSY,
+                ));
             }
-            for pos in start..start + len {
-                selected_positions.push(pos);
+            if check_owner_edits {
+                actor.refuse_owner_edits_at_stake(s, Stake::UndoneSteps(id))?;
             }
-        }
-        let (own_file_pages, selected_slots, added, highlights, gone, text_edits) = match s.lists().get(id) {
-            None => {
-                let slots = selected_positions
-                    .iter()
-                    .map(|&page| PageSlot {
-                        source: 0,
-                        page,
-                        quarter_turns: 0,
-                    })
-                    .collect();
-                (rec.page_count, slots, Vec::new(), Vec::new(), Vec::new(), Vec::new())
+            if let Some(refused) = crate::unfit::refusal(s.notices().fit(id), crate::unfit::Asked::Save) {
+                return Err(refused);
             }
-            Some(edits) => {
-                let slots: Vec<PageSlot> = selected_positions.iter().filter_map(|&pos| edits.slots().get(pos as usize).copied()).collect();
-                let pos_to_pkg: HashMap<u32, u32> = selected_positions
-                    .iter()
-                    .enumerate()
-                    .map(|(pkg_idx, &old_pos)| (old_pos, u32::try_from(pkg_idx).unwrap_or(0)))
-                    .collect();
-                let placed = edits
-                    .marks()
-                    .on_positions_checked(edits.slots(), recto_session::edit::instances::slot_ids(edits))
-                    .map_err(|_| {
-                        AgentError::new(
-                            Code::TOO_MANY_HIGHLIGHTS,
-                            "This document has too many unsaved highlights to copy these pages.",
-                            exit::FAILED,
-                        )
-                    })?;
-                let mut highlights = Vec::new();
-                for (old_pos, mark) in placed {
-                    if let Some(&pkg_pos) = pos_to_pkg.get(&old_pos) {
-                        highlights.push((pkg_pos, mark.rects.iter().map(|r| [r.x, r.y, r.width, r.height]).collect()));
-                    }
+            let rec = s
+                .tabs()
+                .tab(id)
+                .ok_or_else(|| AgentError::new(Code::NO_SUCH_TAB, "That tab isn't open.", exit::NOT_FOUND))?;
+            if rec.renderer_only {
+                return Err(AgentError::new(
+                    Code::RENDERER_ONLY,
+                    "This PDF could only be read by the renderer, so its pages can't be copied as a standalone PDF.",
+                    exit::FAILED,
+                ));
+            }
+            if rec.is_doclang() {
+                return Err(AgentError::new(
+                    Code::DOCLANG_READ_ONLY,
+                    "This document isn't a PDF yet, so its pages can't be copied directly.",
+                    exit::FAILED,
+                ));
+            }
+            if (!allow_protected_person || !actor.sees_protected()) && s.tabs().withheld_from_agents(id) {
+                if !actor.sees_protected() {
+                    return Err(crate::protected_refusal());
                 }
-                let mut gone = Vec::new();
-                for key in edits.marks().hidden() {
-                    for (pkg_idx, slot) in slots.iter().enumerate() {
-                        if slot.source == 0 && slot.page == key.page {
-                            if gone.len() >= recto_core::save::MAX_GONE {
-                                return Err(AgentError::new(
-                                    Code::TOO_MANY_HIGHLIGHTS,
-                                    "This document has too many highlight removals to copy these pages.",
-                                    exit::FAILED,
-                                ));
-                            }
-                            gone.push(GoneHighlight {
-                                position: u32::try_from(pkg_idx).unwrap_or(0),
-                                index: key.index,
-                                rect: key.rect,
-                            });
+                return Err(AgentError::new(
+                    Code::PROTECTED,
+                    "Copying or duplicating pages from a password-protected PDF isn't supported yet, so its pages are never written unencrypted to disk.",
+                    exit::PROTECTED,
+                ));
+            }
+            let own_path = s
+                .tabs()
+                .path_of(id)
+                .ok_or_else(|| AgentError::new(Code::OUTSIDE_QUIET_RUN, recto_session::confined::OUTSIDE_WORDS, exit::FAILED))?;
+            let own_stamp = s.tabs().own_stamp(id);
+            let page_count = s.pages().count(id);
+            let pinned = PinnedTarget::capture(s, id);
+            let selected_positions = expand_selected_positions(spec, page_count)?;
+            let (own_file_pages, selected_slots, added, highlights, hidden_keys, text_edits, box_edits) = match s.lists().get(id) {
+                None => {
+                    let slots = selected_positions
+                        .iter()
+                        .map(|&page| PageSlot {
+                            source: 0,
+                            page,
+                            quarter_turns: 0,
+                        })
+                        .collect();
+                    (rec.page_count, slots, Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new())
+                }
+                Some(edits) => {
+                    let slots: Vec<PageSlot> = selected_positions.iter().filter_map(|&pos| edits.slots().get(pos as usize).copied()).collect();
+                    let pos_to_pkg: HashMap<u32, u32> = selected_positions
+                        .iter()
+                        .enumerate()
+                        .map(|(pkg_idx, &old_pos)| (old_pos, u32::try_from(pkg_idx).unwrap_or(0)))
+                        .collect();
+                    let placed = edits
+                        .marks()
+                        .on_positions_checked(edits.slots(), recto_session::edit::instances::slot_ids(edits))
+                        .map_err(|_| {
+                            AgentError::new(
+                                Code::TOO_MANY_HIGHLIGHTS,
+                                "This document has too many unsaved highlights to copy these pages.",
+                                exit::FAILED,
+                            )
+                        })?;
+                    let mut highlights = Vec::new();
+                    for (old_pos, mark) in placed {
+                        if let Some(&pkg_pos) = pos_to_pkg.get(&old_pos) {
+                            highlights.push((pkg_pos, mark.rects.iter().map(|r| [r.x, r.y, r.width, r.height]).collect()));
                         }
                     }
+                    let hidden_keys = edits.marks().hidden().to_vec();
+                    let text_edits = recto_session::edit::text::for_selected_positions(edits, &selected_positions);
+                    let box_edits = recto_session::edit::page_box::for_selected_positions(edits, &selected_positions);
+                    (
+                        edits.file_pages(),
+                        slots,
+                        edits.added_sources().to_vec(),
+                        highlights,
+                        hidden_keys,
+                        text_edits,
+                        box_edits,
+                    )
                 }
-                let text_edits = recto_session::edit::text::for_selected_positions(edits, &selected_positions);
-                (edits.file_pages(), slots, edits.added_sources().to_vec(), highlights, gone, text_edits)
-            }
-        };
-        Ok(PackageSnapshot {
-            pinned,
-            own_path,
-            own_stamp,
-            own_file_pages,
-            selected_slots,
-            added,
-            highlights,
-            gone,
-            text_edits,
+            };
+            Ok::<_, AgentError>((
+                pinned,
+                own_path,
+                own_stamp,
+                own_file_pages,
+                selected_slots,
+                added,
+                highlights,
+                hidden_keys,
+                text_edits,
+                box_edits,
+            ))
         })
-    })
+        .and_then(
+            |(pinned, own_path, own_stamp, own_file_pages, selected_slots, added, highlights, hidden_keys, text_edits, box_edits)| {
+                let gone = map_hidden_highlights_off_lock(&selected_slots, hidden_keys)?;
+                Ok(PackageSnapshot {
+                    pinned,
+                    own_path,
+                    own_stamp,
+                    own_file_pages,
+                    selected_slots,
+                    added,
+                    highlights,
+                    gone,
+                    text_edits,
+                    box_edits,
+                })
+            },
+        )
+}
+
+/// S20: Builds a reverse `source0_page -> output positions` index ONCE off-lock (O(N + H) instead of O(N × H)
+/// under the session lock), preserving duplicate slots accurately.
+fn map_hidden_highlights_off_lock(
+    selected_slots: &[PageSlot],
+    hidden_keys: Vec<recto_session::edit::marks::FileKey>,
+) -> Result<Vec<GoneHighlight>, AgentError> {
+    let mut gone = Vec::new();
+    if hidden_keys.is_empty() {
+        return Ok(gone);
+    }
+    let mut src0_positions: HashMap<u32, Vec<u32>> = HashMap::new();
+    for (pkg_idx, slot) in selected_slots.iter().enumerate() {
+        if slot.source == 0 {
+            src0_positions.entry(slot.page).or_default().push(u32::try_from(pkg_idx).unwrap_or(0));
+        }
+    }
+    for key in hidden_keys {
+        if let Some(positions) = src0_positions.get(&key.page) {
+            for &position in positions {
+                if gone.len() >= recto_core::save::MAX_GONE {
+                    return Err(AgentError::new(
+                        Code::TOO_MANY_HIGHLIGHTS,
+                        "This document has too many highlight removals to copy these pages.",
+                        exit::FAILED,
+                    ));
+                }
+                gone.push(GoneHighlight {
+                    position,
+                    index: key.index,
+                    rect: key.rect,
+                });
+            }
+        }
+    }
+    Ok(gone)
 }
 
 struct PackageHooks {
@@ -875,6 +1021,7 @@ fn write_package(snapshot: &PackageSnapshot, out_path: &Path, max_output_bytes: 
         highlights: &new_highlights,
         highlights_gone: gone,
         text_edits: &text_edits,
+        box_edits: &snapshot.box_edits,
     };
     let mut hooks = PackageHooks { max_output_bytes };
     // Never unlink `out_path` on writer error: `lopdf` removes its own temporary file on failure, and `Target::NewFile`
@@ -913,4 +1060,123 @@ fn write_package(snapshot: &PackageSnapshot, out_path: &Path, max_output_bytes: 
         AgentError::new(Code::WRITE_FAILED, "RectoPDF couldn't verify the copied page package.", exit::FAILED)
     })?;
     Ok((outcome.pages, stamp, outcome.new_len))
+}
+
+/// Rejects `out_path` if it aliases `own_path` or any added source file by `(device, inode)` or canonical path,
+/// ensuring extraction can NEVER overwrite the original or any input PDF even with `--replace` (Astra M5 B2).
+fn refuse_overwrite_of_sources(out_path: &Path, own_path: &Path, own_stamp: Option<FileStamp>, added: &[AddedSource]) -> Result<(), AgentError> {
+    let out_stamp = recto_platform::file_stamp(out_path).ok();
+    let out_canon = std::fs::canonicalize(out_path).ok();
+    let matches_input = |input_path: &Path, input_stamp: Option<FileStamp>| -> bool {
+        if input_path == out_path {
+            return true;
+        }
+        if let (Some(os), Some(is)) = (out_stamp, input_stamp.or_else(|| recto_platform::file_stamp(input_path).ok()))
+            && os.device == is.device
+            && os.inode == is.inode
+        {
+            return true;
+        }
+        if let (Some(oc), Ok(ic)) = (&out_canon, std::fs::canonicalize(input_path))
+            && *oc == ic
+        {
+            return true;
+        }
+        false
+    };
+    if matches_input(own_path, own_stamp) || added.iter().any(|a| a.blank.is_none() && matches_input(&a.path, a.stamp)) {
+        return Err(AgentError::new(
+            Code::USAGE,
+            "Extracting can't overwrite the original or an input PDF. Choose a different output file.",
+            exit::USAGE,
+        ));
+    }
+    Ok(())
+}
+
+/// Writes `snapshot`'s selected pages to a brand-new standalone PDF at `out_path` (or replaces `out_path` when
+/// `replace == true`), preserving original document identity, source-overwrite protection, and encryption via
+/// `password` even when only inserted/blank pages are selected (Astra M5 B2).
+fn write_extract(snapshot: &PackageSnapshot, password: Option<&recto_core::Password>, out_path: &Path, replace: bool) -> Result<(u32, u64), AgentError> {
+    refuse_overwrite_of_sources(out_path, &snapshot.own_path, snapshot.own_stamp, &snapshot.added)?;
+    let resolve_added = |source: u16| -> Result<(PathBuf, u32, Option<FileStamp>), AgentError> {
+        let added = snapshot
+            .added
+            .get(usize::from(source) - 1)
+            .ok_or_else(|| AgentError::new(Code::INTERNAL, "A selected page's source wasn't found.", exit::FAILED))?;
+        if let Some(size) = added.blank {
+            let [w, h] = size.to_pt();
+            let path = recto_core::blank::materialize_blank(w, h)
+                .map_err(|_| AgentError::new(Code::WRITE_FAILED, "RectoPDF couldn't prepare the blank page.", exit::FAILED))?;
+            let stamp = recto_platform::file_stamp(&path).ok();
+            Ok((path, 1, stamp))
+        } else {
+            Ok((added.path.to_path_buf(), added.page_count, added.stamp))
+        }
+    };
+    // Always keep source 0 as the original document (`snapshot.own_path`) so `save_with_password` enforces
+    // original overwrite protection AND preserves original encryption even for inserted-only extracts (B2).
+    let mut source_remap: HashMap<u16, u16> = HashMap::new();
+    source_remap.insert(0, 0);
+    let mut extra_sources: Vec<(PathBuf, u32, Option<FileStamp>)> = Vec::new();
+    let mut page_refs: Vec<PageRef> = Vec::with_capacity(snapshot.selected_slots.len());
+    for slot in &snapshot.selected_slots {
+        let mapped = match source_remap.get(&slot.source) {
+            Some(&idx) => idx,
+            None => {
+                let resolved = resolve_added(slot.source)?;
+                extra_sources.push(resolved);
+                let idx = u16::try_from(extra_sources.len())
+                    .map_err(|_| AgentError::new(Code::TOO_MANY_SOURCES, "Too many PDFs referenced by selected pages.", exit::FAILED))?;
+                source_remap.insert(slot.source, idx);
+                idx
+            }
+        };
+        page_refs.push(PageRef {
+            source: mapped,
+            page: slot.page,
+            quarter_turns: slot.quarter_turns,
+        });
+    }
+    let added_files: Vec<AddedFile<'_>> = extra_sources
+        .iter()
+        .map(|(path, page_count, stamp)| AddedFile {
+            path,
+            page_count: *page_count,
+            stamp: *stamp,
+        })
+        .collect();
+    let new_highlights: Vec<NewHighlight<'_>> = snapshot
+        .highlights
+        .iter()
+        .map(|(position, rects)| NewHighlight { position: *position, rects })
+        .collect();
+    let text_edits: Vec<recto_core::text_edit::PageTextEdit<'_>> = snapshot
+        .text_edits
+        .iter()
+        .map(|(position, replacements)| recto_core::text_edit::PageTextEdit {
+            position: *position,
+            replacements,
+        })
+        .collect();
+    let request = SaveRequest {
+        path: &snapshot.own_path,
+        stamp: snapshot.own_stamp,
+        file_pages: snapshot.own_file_pages,
+        pages: &page_refs,
+        added: &added_files,
+        highlights: &new_highlights,
+        highlights_gone: &snapshot.gone,
+        text_edits: &text_edits,
+        box_edits: &snapshot.box_edits,
+    };
+    struct AllowExtract;
+    impl SaveHooks for AllowExtract {
+        fn may_rewrite(&self) -> bool {
+            true
+        }
+    }
+    let outcome = recto_core::save::extract_pages_with_password(&request, password, out_path, replace, &mut AllowExtract)
+        .map_err(|other| AgentError::new(Code::lower(other.code()), other.message(), exit::FAILED))?;
+    Ok((outcome.pages, outcome.new_len))
 }

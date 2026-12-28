@@ -196,6 +196,8 @@ pub struct PageOverride {
     pub path: PathBuf,
     pub source_page: u32,
     pub expected: Option<FileStamp>,
+    /// True when the override changes page box dimensions (Crop/Uncrop), so layout re-queries the page size.
+    pub size_changed: bool,
 }
 
 /// Updates per-position rendering overrides for `tab` on `reader` without changing logical `PageMap` identity,
@@ -223,6 +225,12 @@ pub(crate) fn set_page_overrides(reader: &mut Reader, tab: u32, overrides: std::
             changed_pages.push(pos);
         }
     }
+    let mut size_dirty_pages = Vec::new();
+    for &pos in &changed_pages {
+        if old.and_then(|m| m.get(&pos)).is_some_and(|o| o.size_changed) || overrides.get(&pos).is_some_and(|o| o.size_changed) {
+            size_dirty_pages.push(pos);
+        }
+    }
     let floor = reader.work.next_generation;
     doc.drawing.overrides = if overrides.is_empty() { None } else { Some(Box::new(overrides)) };
     if !changed_pages.is_empty() {
@@ -232,6 +240,9 @@ pub(crate) fn set_page_overrides(reader: &mut Reader, tab: u32, overrides: std::
     for &pos in &changed_pages {
         doc.drawing.issues.remove(&pos);
         doc.drawing.seen.remove(&pos);
+    }
+    for &pos in &size_dirty_pages {
+        crate::layout::forget_page(&mut doc.layout, pos);
     }
     if let Some(running) = &reader.work.running
         && running.tab == tab

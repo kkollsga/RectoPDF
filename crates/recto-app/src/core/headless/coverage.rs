@@ -67,6 +67,7 @@ pub(super) fn menu_ids() -> BTreeSet<String> {
                             paper: Some(paper),
                             sidebar_hidden,
                             agent_icon_hidden,
+                            page_grid: false,
                         };
                         for menu in menus::menu_bar_with(view, shown, title, recent) {
                             add(menu.entries);
@@ -503,13 +504,26 @@ fn golden_lines(controls: &[(String, Did)], recent: &str) -> Vec<String> {
                     || wire.starts_with(r#"{"cmd":"find","query":""#)
                     || wire.starts_with(r#"{"cmd":"print","#)
                     || wire.starts_with(r#"{"cmd":"edit_tool","tool":"text""#)
+                    || wire.starts_with(r#"{"cmd":"edit_tool","tool":"crop""#)
             });
-            let snapshot = did.sent.iter().any(|wire| wire.starts_with(r#"{"cmd":"snapshot","#));
+            // Commands that run off-thread with `lands_later` (`snapshot`, `page_blank`, `page_duplicate`, `page_insert`)
+            // either coalesce their `once_landed` `model_changed` with post-landing reconcile (`ops_ready model_changed`)
+            // or land it first under CPU load (`model_changed ops_ready model_changed`); hold the exact set of kinds.
+            let unordered_worker = did.sent.iter().any(|wire| {
+                wire.starts_with(r#"{"cmd":"snapshot","#)
+                    || wire.starts_with(r#"{"cmd":"page_blank","#)
+                    || wire.starts_with(r#"{"cmd":"page_duplicate","#)
+                    || wire.starts_with(r#"{"cmd":"page_insert","#)
+            });
             format!(
                 "{name} | sent [{sent}] | host {:?} understood {} | heard {}",
                 did.acted.host,
                 did.acted.understood,
-                if snapshot { heard_kinds(&did.heard) } else { heard_line(&did.heard, saves) }
+                if unordered_worker {
+                    heard_kinds(&did.heard)
+                } else {
+                    heard_line(&did.heard, saves)
+                }
             )
         })
         .collect()

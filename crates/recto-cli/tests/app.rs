@@ -1306,6 +1306,7 @@ fn the_menu_bar_and_the_agent_icon() {
             "Actual Size",
             "Fit",
             "Hide Sidebar",
+            "Page Grid",
             "Paper",
             "White",
             "Warm",
@@ -1317,7 +1318,7 @@ fn the_menu_bar_and_the_agent_icon() {
             "Command Palette…"
         ]
     );
-    assert_eq!(view[13]["key"], "k", "⌘K, as SPEC has it");
+    assert_eq!(view[14]["key"], "k", "⌘K, as SPEC has it");
     assert_eq!(state["app"]["agent_icon"], true);
     // Owner, 2026-11-07: the same margin to the right as above, and less above than the 16 it had.
     let (top, right) = (

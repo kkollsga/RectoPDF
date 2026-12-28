@@ -619,14 +619,15 @@ impl QaBridge {
         let Some(inner) = self.inner() else {
             return Err(bad("The app is going away."));
         };
-        if !inner.tools.text_editor().is_text_tool_active() {
+        // B1: Guard EVERY mutating pointer mode (Text tool, Crop tool, or any active draft/drag!).
+        if !inner.tools.text_editor().is_mutating_pointer_active() {
             return Ok(());
         }
         refused_in_a_release_for_text_commit(recto_platform::RELEASE_BUILD, true, verb)?;
         if !actor.may(recto_agent::Access::At(recto_agent::Level::Full)) {
             return Err(AgentError::new(
                 Code::PERMISSION_DENIED,
-                "This QA pointer action can commit or edit text as the person and requires Full access.",
+                "This QA pointer action can commit text or crop pages as the person and requires Full access.",
                 exit::PERMISSION,
             ));
         }
@@ -925,9 +926,15 @@ pub(crate) fn password_sheet_is_a_tests(inner: &Inner) -> Result<(), AgentError>
     as_person::check_tests_files(inner, &[path.as_path()])
 }
 
-/// Whether a menu/panel/palette ID commits an active in-place text draft as the person (Astra M4 Blocking #1 + R5 #1).
+/// Whether a menu/panel/palette ID commits or conflicts with an active in-place text draft as the person
+/// (Astra M4 Blocking #1 + R5 #1 + M5 B8).
 pub(crate) fn is_text_draft_commit_item(id: &str) -> bool {
-    matches!(id, "edit_mode.done" | "edit_mode.toggle" | "edit_tool.pages" | "file.save")
+    matches!(
+        id,
+        "edit_mode.done" | "edit_mode.toggle" | "edit_tool.pages" | "edit_tool.crop" | "file.save" | "view.page_grid"
+    ) || id.starts_with("pages.")
+        || id.starts_with("crop.")
+        || id.starts_with("thumb.")
 }
 
 /// Whether a QA verb + value can commit or discard an active in-place text draft as the person (Astra M4 R5 #1).
@@ -957,6 +964,7 @@ pub(crate) fn refused_in_a_release_for_text_commit(release: bool, commits_draft:
 /// (requires Full + test files + non-release — Astra M2 Round 4 #2).
 fn is_page_editor_mutation(id: &str) -> bool {
     id.starts_with("pages.")
+        || id.starts_with("crop.")
         || matches!(
             id,
             "edit.copy" | "edit.paste" | "edit.undo" | "edit.redo" | "edit.clear_history" | "rotate.left" | "rotate.right" | "undo" | "redo" | "paste" | "copy"

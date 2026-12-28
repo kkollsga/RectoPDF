@@ -16,7 +16,7 @@ mod tests;
 use format::build_format_view;
 pub use format::{ColorSwatch, FontOption, TextFormatView};
 use sync::{
-    build_draft_overlay, commit_or_close_draft, finalize_sync_version, hit_test_block, rebuild_committed_overlays, recompute_draft_layout,
+    build_draft_overlay, commit_or_close_draft, finalize_sync_version, hit_test_block, open_block_draft, rebuild_committed_overlays, recompute_draft_layout,
     rect_contains_padded, reset_inactive_state,
 };
 pub use sync::{
@@ -31,7 +31,7 @@ use recto_agent::commands::edit_mode::EditMode;
 use recto_agent::commands::edit_pages::EditTool as AgentEditTool;
 use recto_agent::commands::text_edit::ExpectedPageTarget;
 use recto_agent::commands::words::OnOff;
-use recto_core::text_edit::{EditableBlock, LivePageContext, PreparedLiveEdit, ReflowLayout, TextEditError, TextStyleOverride};
+use recto_core::text_edit::{LivePageContext, PreparedLiveEdit, ReflowLayout, TextEditError, TextStyleOverride};
 use recto_platform::FileStamp;
 use recto_session::{EditTool, TabId};
 use serde::Serialize;
@@ -58,6 +58,8 @@ struct PageKey {
     source_path: Option<PathBuf>,
     source_stamp: Option<(u64, u64, u64, i64)>,
     source_page: u32,
+    blank_tenths: Option<[i32; 2]>,
+    box_edit: Option<recto_core::page_box::PageBoxEdit>,
 }
 
 /// Snapshot of the active page to inspect off the UI thread.
@@ -69,9 +71,12 @@ pub struct InspectTarget {
     pub source_path: Option<PathBuf>,
     pub source_stamp: Option<FileStamp>,
     pub source_page: u32,
+    pub blank_size: Option<[f32; 2]>,
+    pub box_edit: Option<recto_core::page_box::PageBoxEdit>,
     pub use_own_pw: bool,
     pub protected_tab: bool,
     pub staged: Vec<(String, String, TextStyleOverride)>,
+    pub staged_added: Vec<(String, [i32; 4], String, TextStyleOverride)>,
 }
 
 impl InspectTarget {
@@ -82,6 +87,8 @@ impl InspectTarget {
             source_path: self.source_path.clone(),
             source_stamp: self.source_stamp.map(stamp_key),
             source_page: self.source_page,
+            blank_tenths: self.blank_size.map(|[w, h]| [(w * 10.0).round() as i32, (h * 10.0).round() as i32]),
+            box_edit: self.box_edit,
         }
     }
 }
@@ -92,6 +99,8 @@ pub enum AfterCommit {
     EditModeOff,
     EditModeToggle,
     EditToolPages,
+    EditToolCrop,
+    PageGridToggle,
     Save {
         tab: TabId,
         out: Option<PathBuf>,
@@ -137,16 +146,21 @@ pub(super) struct PendingCommit {
     pub(super) expected_text: String,
     pub(super) expected_style: TextStyleOverride,
     pub(super) is_delete: bool,
+    pub(super) is_added: bool,
+    pub(super) added_rect: Option<[i32; 4]>,
     pub(super) after: Option<AfterCommit>,
 }
 
-/// Active in-place editing draft for one verified block.
+/// Active in-place editing draft for one verified block (or M5 added text box).
 /// Owns its inspected `ctx` and exact [`DraftTarget`] (`PageInstanceId`, permissions) so dirty or
 /// in-flight-committing drafts survive navigation without silent loss or permission drift (Astra M4 R2/R3 B2 & B3).
 pub(super) struct ActiveDraft {
     pub(super) target: DraftTarget,
     pub(super) block_id: String,
     pub(super) original_hash: [u8; 8],
+    pub(super) added_rect: Option<[i32; 4]>,
+    /// True when editing an already-committed staged added text box (retained across navigation — Astra M5 B7).
+    pub(super) is_existing_added: bool,
     pub(super) ctx: Arc<LivePageContext>,
     pub(super) buffer: TextDraftBuffer,
     pub(super) initial_style: TextStyleOverride,
@@ -249,6 +263,15 @@ pub struct CommittedOverlay {
     pub lines: Vec<OverlayLine>,
 }
 
+/// M5 overlay fields flattened into [`TextEditorOverlay`] JSON (zero new FFI functions).
+#[derive(Clone, Debug, Serialize)]
+pub struct M5OverlayState {
+    pub crop: Option<crate::page_box_ui::CropOverlay>,
+    pub page_grid: bool,
+    pub place_box_mode: bool,
+    pub dialog: Option<String>,
+}
+
 /// Complete view model pulled by Swift over the thin FFI bridge.
 #[derive(Clone, Debug, Serialize)]
 pub struct TextEditorOverlay {
@@ -265,6 +288,8 @@ pub struct TextEditorOverlay {
     pub draft: Option<OverlayDraft>,
     pub committed_overlays: Vec<CommittedOverlay>,
     pub format: Option<TextFormatView>,
+    #[serde(flatten)]
+    pub m5: M5OverlayState,
 }
 
 /// Outcome returned from a `TextEditor` UI action to `Inner::act` / `Inner::perform`.
@@ -275,6 +300,14 @@ pub enum TextActionOutcome {
     Command(Command),
     Notice(String),
     CopyText(String),
+}
+
+#[derive(Default)]
+pub(super) struct M5State {
+    pub(super) page_grid: bool,
+    pub(super) place_box_mode: bool,
+    pub(super) pending_dialog: Option<String>,
+    pub(super) staged_added: Vec<(String, [i32; 4], String, TextStyleOverride)>,
 }
 
 #[derive(Default)]
@@ -299,6 +332,8 @@ pub(super) struct PageCache {
     /// Monotonic generation assigned to each newly opened draft so concurrent `sync_from_reconcile` passes
     /// never apply a stale snapshot to a freshly opened draft (Astra M4 Round 4 #4).
     pub(super) next_draft_gen: u64,
+    /// M5 state (Page Grid flag, `+ Text Box` placement toggle, staged added boxes, pending open/save dialog).
+    pub(super) m5: M5State,
 }
 
 impl PageCache {
@@ -311,6 +346,8 @@ impl PageCache {
         self.added_fonts.clear();
         self.needs_reconcile = false;
         self.page_pin = None;
+        self.m5.place_box_mode = false;
+        self.m5.staged_added.clear();
     }
 
     fn is_busy_or_loaded(&self) -> bool {
@@ -365,11 +402,12 @@ impl Default for EditorState {
     }
 }
 
-/// Compartment holding all M4 in-place text editor state, bounded inspection worker, and bounded preview cache.
+/// Compartment holding all M4/M5 in-place text editor state, Crop/Uncrop UI, bounded inspection worker, and bounded preview cache.
 pub struct TextEditor {
     state: Mutex<EditorState>,
     latest_inspect_gen: Arc<AtomicU64>,
     previews: Arc<PreviewCache>,
+    pub(crate) page_box: Arc<crate::page_box_ui::PageBoxUi>,
 }
 
 impl Default for TextEditor {
@@ -385,6 +423,7 @@ impl TextEditor {
             state: Mutex::new(EditorState::default()),
             latest_inspect_gen: Arc::new(AtomicU64::new(0)),
             previews: Arc::new(PreviewCache::default()),
+            page_box: Arc::new(crate::page_box_ui::PageBoxUi::new()),
         }
     }
 
@@ -415,11 +454,11 @@ impl TextEditor {
         st.staged.clear();
     }
 
-    /// Whether Edit Text mode is currently active (`edit_mode && edit_tool == Text`).
+    /// Whether ANY mutating pointer mode is active (Text tool, Crop tool, or an active draft — Astra M5 B1).
     #[must_use]
-    pub fn is_text_tool_active(&self) -> bool {
+    pub fn is_mutating_pointer_active(&self) -> bool {
         let st = self.lock();
-        st.edit_mode && st.edit_tool == EditTool::Text
+        (st.edit_mode && matches!(st.edit_tool, EditTool::Text | EditTool::Crop)) || st.draft.is_some()
     }
 
     /// Current active Edit Tool (`Pages` or `Text`).
@@ -428,14 +467,14 @@ impl TextEditor {
         self.lock().edit_tool
     }
 
-    /// Whether off-thread page inspection or preview materialization is currently running or queued (wired into `settled.rs` — S8).
+    /// Whether off-thread page inspection, crop inspection, or preview materialization is currently running or queued (wired into `settled.rs` — S8).
     #[must_use]
     pub fn is_busy(&self) -> bool {
         let inspect_busy = {
             let st = self.lock();
             st.cache.loading_gen.is_some() || st.cache.pending_inspect.is_some() || st.cache.worker_running
         };
-        inspect_busy || self.previews.is_busy()
+        inspect_busy || self.previews.is_busy() || self.page_box.is_busy()
     }
 
     /// Returns `(draft_gen, tab, page_pin)` of any open draft so `sync_from_reconcile` and `AppHost`
@@ -568,7 +607,9 @@ impl TextEditor {
         let st = &mut *guard;
         let active = edit_mode && edit_tool == EditTool::Text;
         let was_active = st.edit_mode && st.edit_tool == EditTool::Text;
-        let need_protected_overlay = target.as_ref().is_some_and(|t| t.protected_tab && !t.staged.is_empty());
+        let need_protected_overlay = target
+            .as_ref()
+            .is_some_and(|t| t.protected_tab && (!t.staged.is_empty() || !t.staged_added.is_empty()));
 
         let mut changed = st.edit_mode != edit_mode
             || st.edit_tool != edit_tool
@@ -636,12 +677,13 @@ impl TextEditor {
             st.cache.added_fonts.clear();
         }
 
-        let staged_changed = st.staged != target.staged;
+        let staged_changed = st.staged != target.staged || st.cache.m5.staged_added != target.staged_added;
         if st.tab != Some(target.tab) || st.page != target.position || st.protected_tab != target.protected_tab || staged_changed {
             st.tab = Some(target.tab);
             st.page = target.position;
             st.protected_tab = target.protected_tab;
             st.staged = target.staged.clone();
+            st.cache.m5.staged_added = target.staged_added.clone();
             changed = true;
             let same_page_draft = st
                 .draft
@@ -649,7 +691,9 @@ impl TextEditor {
                 .is_some_and(|d| d.target.tab == target.tab && d.target.position == target.position && d.committing.is_none());
             if same_page_draft && let Some(draft) = st.draft.as_mut() {
                 let ctx = Arc::clone(&draft.ctx);
-                draft.prepared = ctx.prepare_live_edit_styled(&draft.block_id, &st.staged).ok();
+                if draft.added_rect.is_none() {
+                    draft.prepared = ctx.prepare_live_edit_styled(&draft.block_id, &st.staged).ok();
+                }
                 recompute_draft_layout(draft, &ctx, &st.staged);
             }
         }
@@ -667,7 +711,18 @@ impl TextEditor {
             st.clipboard_text = None;
             st.committed_overlays.clear();
             st.cache.artwork_ready = None;
-            if target.source_path.is_some() {
+            if let Some(blank_size) = target.blank_size {
+                let mut ctx = LivePageContext::from_blank_size(blank_size);
+                if let Some(be) = target.box_edit {
+                    ctx.apply_box_edit(be);
+                }
+                st.copy_restricted = false;
+                st.cache.loaded = Some(Arc::new(ctx));
+                st.cache.loading_gen = None;
+                st.cache.pending_inspect = None;
+                rebuild_committed_overlays(st);
+                changed = true;
+            } else if target.source_path.is_some() {
                 st.cache.next_gen = st.cache.next_gen.wrapping_add(1);
                 let generation = st.cache.next_gen;
                 self.latest_inspect_gen.store(generation, Ordering::Release);
@@ -792,7 +847,8 @@ impl TextEditor {
             (false, Some(t), None) => t == pending.expected_text && pending.expected_style.is_empty(),
             _ => false,
         };
-        if pending.tab != tab || pending.position != pos || pending.block_id != block_id || !payload_matches {
+        let block_matches = pending.block_id == block_id || (pending.is_added && (block_id.is_empty() || recto_core::text_edit::is_added_block_id(block_id)));
+        if pending.tab != tab || pending.position != pos || !block_matches || !payload_matches {
             return (None, None);
         }
 
@@ -804,13 +860,27 @@ impl TextEditor {
         }
 
         // Exact commit succeeded: update local staged view (only if still on that page), close draft, and execute any deferred transition.
-        let committed_block = pending.block_id.clone();
+        let committed_block = if pending.is_added && !block_id.is_empty() {
+            block_id.to_owned()
+        } else {
+            pending.block_id.clone()
+        };
         let committed_text = pending.expected_text.clone();
         let committed_style = pending.expected_style.clone();
         let is_delete = pending.is_delete;
+        let added_rect = pending.added_rect;
         let after = pending.after.clone();
         if st.tab == Some(tab) && st.page == pos {
-            if is_delete {
+            if let Some(rect) = added_rect {
+                if is_delete {
+                    st.cache.m5.staged_added.retain(|(id, _, _, _)| id != &committed_block);
+                } else if let Some(entry) = st.cache.m5.staged_added.iter_mut().find(|(id, _, _, _)| id == &committed_block) {
+                    entry.2 = committed_text;
+                    entry.3 = committed_style;
+                } else {
+                    st.cache.m5.staged_added.push((committed_block, rect, committed_text, committed_style));
+                }
+            } else if is_delete {
                 st.staged.retain(|(id, _, _)| id != &committed_block);
             } else if let Some(entry) = st.staged.iter_mut().find(|(id, _, _)| id == &committed_block) {
                 entry.1 = committed_text;
@@ -832,6 +902,11 @@ impl TextEditor {
             None => None,
             Some(AfterCommit::EditModeOff | AfterCommit::EditModeToggle) => Some(DeferredAfterCommit::Command(Command::from(EditMode { set: OnOff::Off }))),
             Some(AfterCommit::EditToolPages) => Some(DeferredAfterCommit::Command(Command::from(AgentEditTool { tool: EditTool::Pages }))),
+            Some(AfterCommit::EditToolCrop) => Some(DeferredAfterCommit::Command(Command::from(AgentEditTool { tool: EditTool::Crop }))),
+            Some(AfterCommit::PageGridToggle) => Some(DeferredAfterCommit::Command(Command::from(recto_agent::commands::view::View {
+                grid: Some(recto_agent::commands::view::Shown::Toggle),
+                ..recto_agent::commands::view::View::default()
+            }))),
             Some(AfterCommit::Save {
                 tab: save_tab,
                 out,
@@ -926,7 +1001,11 @@ impl TextEditor {
         if draft_on_this_page && let Some(draft) = st.draft.as_mut() {
             let dctx = Arc::clone(&draft.ctx);
             let (pdf_x, pdf_y) = shown_to_pdf(dctx.frame(), sx, sy);
-            if let Some(block) = dctx.block(&draft.block_id) {
+            let synthetic = draft
+                .added_rect
+                .and_then(|r| dctx.added_box_block(&draft.block_id, r, &draft.style_override).ok())
+                .map(|(b, _)| b);
+            if let Some(block) = synthetic.as_ref().or_else(|| dctx.block(&draft.block_id)) {
                 let hit_rect = block.bbox.union(draft.layout.used_bbox);
                 if rect_contains_padded(hit_rect, pdf_x, pdf_y, 6.0) {
                     draft
@@ -942,7 +1021,17 @@ impl TextEditor {
             return TextActionOutcome::None;
         };
         let (pdf_x, pdf_y) = shown_to_pdf(ctx.frame(), sx, sy);
-        let next_hit = hit_test_block(&ctx, pdf_x, pdf_y).map(|b| (b.id.clone(), Some((pdf_x, pdf_y, clicks))));
+        let added_hit = st
+            .cache
+            .m5
+            .staged_added
+            .iter()
+            .find(|(_, r, _, _)| rect_contains_padded(recto_core::text_edit::tenths_to_rect(*r), pdf_x, pdf_y, 3.0))
+            .cloned();
+        let next_hit = added_hit
+            .as_ref()
+            .map(|(id, _, _, _)| (id.clone(), Some((pdf_x, pdf_y, clicks))))
+            .or_else(|| hit_test_block(&ctx, pdf_x, pdf_y).map(|b| (b.id.clone(), Some((pdf_x, pdf_y, clicks)))));
 
         // Clicking outside an active draft commits first (deferring opening `next_hit` until commit succeeds!).
         if st.draft.is_some() {
@@ -956,6 +1045,9 @@ impl TextEditor {
             }
         }
 
+        if let Some((id, rect_tenths, text, style)) = added_hit {
+            return sync::open_added_box_draft(&mut st, &ctx, id, rect_tenths, text, style, true, Some((pdf_x, pdf_y, clicks)));
+        }
         let Some((next_id, click)) = next_hit else {
             return TextActionOutcome::Changed;
         };
@@ -1092,7 +1184,11 @@ impl TextEditor {
         // Always enforce the draft's OWN copy-restriction permission so returning from another tab cannot bypass it (Astra M4 R3 B2).
         let copy_restricted = draft.target.copy_restricted;
         let ctx = Arc::clone(&draft.ctx);
-        let Some(block) = ctx.block(&draft.block_id) else {
+        let synthetic = draft
+            .added_rect
+            .and_then(|r| ctx.added_box_block(&draft.block_id, r, &draft.style_override).ok())
+            .map(|(b, _)| b);
+        let Some(block) = synthetic.as_ref().or_else(|| ctx.block(&draft.block_id)) else {
             return TextActionOutcome::None;
         };
 
@@ -1188,16 +1284,19 @@ impl TextEditor {
     /// deferring the transition until the commit succeeds and preserving the draft on failure (Blocking #2).
     pub fn commit_for_transition(&self, menu_id: &str) -> TextActionOutcome {
         let after = match menu_id {
-            "edit_mode.done" => AfterCommit::EditModeOff,
-            "edit_mode.toggle" => AfterCommit::EditModeToggle,
-            "edit_tool.pages" => AfterCommit::EditToolPages,
+            "edit_mode.done" => Some(AfterCommit::EditModeOff),
+            "edit_mode.toggle" => Some(AfterCommit::EditModeToggle),
+            "edit_tool.pages" => Some(AfterCommit::EditToolPages),
+            "edit_tool.crop" => Some(AfterCommit::EditToolCrop),
+            "view.page_grid" => Some(AfterCommit::PageGridToggle),
+            id if id.starts_with("pages.") || id.starts_with("crop.") => None,
             _ => return TextActionOutcome::None,
         };
         let mut st = self.lock();
         if st.draft.is_none() {
             return TextActionOutcome::None;
         }
-        commit_or_close_draft(&mut st, Some(after))
+        commit_or_close_draft(&mut st, after)
     }
 
     /// Takes and clears the flag indicating a draft opened or closed (so `handle_text_outcome` triggers `Reconcile`
@@ -1244,22 +1343,40 @@ impl TextEditor {
                         });
                     }
                 }
+                for (id, rect_tenths, _, _) in &st.cache.m5.staged_added {
+                    let bbox = recto_core::text_edit::tenths_to_rect(*rect_tenths);
+                    if let Some(rect) = pdf_rect_to_shown(frame, bbox) {
+                        blocks.push(OverlayBlock {
+                            id: id.clone(),
+                            kind: "paragraph",
+                            editable: true,
+                            hovered: st.hovered_block.as_deref() == Some(id.as_str()),
+                            active: active_id == Some(id.as_str()),
+                            rect,
+                        });
+                    }
+                }
             }
-            if let Some(draft) = draft_on_page
-                && let Some(block) = draft.ctx.block(&draft.block_id)
-            {
-                let artwork_ready = !draft.target.protected_tab
-                    && st
-                        .cache
-                        .artwork_ready
-                        .as_ref()
-                        .is_some_and(|(t, p, id)| *t == draft.target.tab && *p == draft.target.position && id == &draft.block_id);
-                draft_view = build_draft_overlay(&draft.ctx, block, draft, st.paper_rgb, draft.target.copy_restricted, !artwork_ready);
+            if let Some(draft) = draft_on_page {
+                let synthetic = draft
+                    .added_rect
+                    .and_then(|r| draft.ctx.added_box_block(&draft.block_id, r, &draft.style_override).ok())
+                    .map(|(b, _)| b);
+                if let Some(block) = synthetic.as_ref().or_else(|| draft.ctx.block(&draft.block_id)) {
+                    let artwork_ready = !draft.target.protected_tab
+                        && (draft.added_rect.is_some()
+                            || st
+                                .cache
+                                .artwork_ready
+                                .as_ref()
+                                .is_some_and(|(t, p, id)| *t == draft.target.tab && *p == draft.target.position && id == &draft.block_id));
+                    draft_view = build_draft_overlay(&draft.ctx, block, draft, st.paper_rgb, draft.target.copy_restricted, !artwork_ready);
+                }
             }
         }
 
         let format_ctx = st.cache.loaded.as_deref().or_else(|| draft_on_page.map(|d| d.ctx.as_ref()));
-        let format = active.then(|| build_format_view(format_ctx, draft_on_page, &st.cache.added_fonts));
+        let format = active.then(|| build_format_view(format_ctx, draft_on_page, &st.cache.added_fonts, st.cache.m5.place_box_mode));
 
         // Omit any committed overlay for the block currently being edited live so shortening an expanded
         // protected edit never exposes stale suffix glyphs underneath the draft (Astra M4 Round 3 #8).
@@ -1271,12 +1388,14 @@ impl TextEditor {
             .cloned()
             .collect();
 
+        let crop = self.page_box.overlay();
+        let crop_active = st.edit_mode && st.edit_tool == EditTool::Crop;
         TextEditorOverlay {
-            version: st.version,
+            version: st.version.wrapping_add(self.page_box.version()),
             edit_mode: st.edit_mode,
             edit_tool: st.edit_tool.name(),
             active,
-            accepts_pointer: active && !st.snapshot_on,
+            accepts_pointer: (active || crop_active) && !st.snapshot_on,
             max_bitmap_bytes: MAX_OVERLAY_BITMAP_BYTES,
             tab_id: st.tab.map_or(0, |t| t.0),
             page: st.page,
@@ -1285,6 +1404,12 @@ impl TextEditor {
             draft: draft_view,
             committed_overlays,
             format,
+            m5: M5OverlayState {
+                crop,
+                page_grid: st.cache.m5.page_grid,
+                place_box_mode: active && st.cache.m5.place_box_mode,
+                dialog: st.cache.m5.pending_dialog.clone(),
+            },
         }
     }
 
@@ -1341,96 +1466,5 @@ impl TextEditor {
             "draft": draft,
             "committed_overlays": st.committed_overlays.len(),
         })
-    }
-}
-
-fn open_block_draft(st: &mut EditorState, ctx: &Arc<LivePageContext>, block: &EditableBlock, click: Option<(f32, f32, u32)>) -> TextActionOutcome {
-    if let Some(refusal) = block.refusal {
-        return TextActionOutcome::Notice(refusal.message().to_string());
-    }
-    if !block.editable {
-        return TextActionOutcome::Notice("This text block can't be edited safely.".into());
-    }
-    let Some(tab) = st.tab else { return TextActionOutcome::None };
-    let (initial, initial_style) = st
-        .staged
-        .iter()
-        .find(|(id, _, _)| id == &block.id)
-        .map_or_else(|| (block.text.clone(), TextStyleOverride::default()), |(_, t, s)| (t.clone(), s.clone()));
-    // If reopening a block that already uses an explicitly added font, surface it in the page's font menu.
-    if let Some(ref f) = initial_style.font
-        && recto_core::text_edit::addable_font_label(f).is_some()
-        && !st.cache.added_fonts.iter().any(|a| a == f)
-    {
-        st.cache.added_fonts.push(f.clone());
-    }
-    let mut buffer = TextDraftBuffer::new(initial.clone());
-    let prepared = ctx.prepare_live_edit_styled(&block.id, &st.staged).ok();
-    let reflow_res = match prepared.as_ref() {
-        Some(p) => ctx.reflow_prepared_with_style(p, &initial_style, &initial),
-        None => ctx.reflow_live_with_style(&block.id, &st.staged, &initial_style, &initial),
-    };
-    let (layout, reflow_error) = match reflow_res {
-        Ok(l) => (l, None),
-        Err(err) => (
-            ReflowLayout {
-                lines: Vec::new(),
-                used_bbox: block.bbox,
-                overflow: false,
-                overflow_lines: 0,
-                overflow_chars: 0,
-                uses_fallback_font: false,
-            },
-            Some(err.to_string()),
-        ),
-    };
-    if let Some((pdf_x, pdf_y, clicks)) = click {
-        buffer.click_pdf_point(pdf_x, pdf_y, clicks, false, ctx, block, &initial_style, &layout);
-    }
-    let page_pin = st.cache.page_pin.unwrap_or(ExpectedPageTarget {
-        instance: None,
-        origin: (0, st.page),
-    });
-    st.cache.next_draft_gen = st.cache.next_draft_gen.wrapping_add(1).max(1);
-    let draft_gen = st.cache.next_draft_gen;
-    st.draft = Some(ActiveDraft {
-        target: DraftTarget {
-            draft_gen,
-            tab,
-            position: st.page,
-            page_pin,
-            protected_tab: st.protected_tab,
-            copy_restricted: ctx.copy_restricted() || st.copy_restricted,
-        },
-        block_id: block.id.clone(),
-        original_hash: block.original_hash,
-        ctx: Arc::clone(ctx),
-        buffer,
-        initial_style: initial_style.clone(),
-        style_override: initial_style,
-        prepared,
-        layout,
-        reflow_error,
-        committing: None,
-    });
-    st.cache.artwork_ready = None;
-    st.cache.needs_reconcile = true;
-    st.hovered_block = Some(block.id.clone());
-    st.version = st.version.wrapping_add(1);
-    TextActionOutcome::Changed
-}
-
-/// Cancels the active draft ONLY if its monotonic `draft_gen` matches `target_gen` (prevents a Save post-check
-/// from ever cancelling an unrelated existing draft whose `page_pin` was upgraded during reconcile — Astra M4 R9 #2).
-pub(super) fn cancel_draft_if_gen(editor: &TextEditor, target_gen: u64) -> bool {
-    let mut st = editor.lock();
-    if st.draft.as_ref().is_some_and(|d| d.target.draft_gen == target_gen) {
-        st.draft = None;
-        st.cache.artwork_ready = None;
-        st.cache.needs_reconcile = true;
-        st.version = st.version.wrapping_add(1);
-        true
-    } else {
-        false
     }
 }

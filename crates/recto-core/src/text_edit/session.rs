@@ -127,6 +127,66 @@ impl LivePageContext {
         })
     }
 
+    /// Creates a minimal [`LivePageContext`] for an inserted blank page so `+ Text Box` can place and
+    /// reflow text live on blank pages without opening any file (Edit Mode M5).
+    #[must_use]
+    pub fn from_blank_size(size: [f32; 2]) -> Self {
+        let w = if size[0].is_finite() && size[0] > 0.0 { size[0] } else { 612.0 };
+        let h = if size[1].is_finite() && size[1] > 0.0 { size[1] } else { 792.0 };
+        Self {
+            frame: Frame {
+                left: 0.0,
+                bottom: 0.0,
+                right: w,
+                top: h,
+                turns: 0,
+            },
+            blocks: Vec::new(),
+            obstacles: Vec::new(),
+            fonts: PageFonts::default(),
+            embedded_by_name: HashMap::new(),
+            embedded_by_key: HashMap::new(),
+            resources_checked: true,
+            copy_restricted: false,
+        }
+    }
+
+    /// Updates this context's coordinate frame to reflect a staged [`crate::page_box::PageBoxEdit`].
+    pub fn apply_box_edit(&mut self, edit: crate::page_box::PageBoxEdit) {
+        let vis = edit.visible_box_pt();
+        self.frame.left = vis[0];
+        self.frame.bottom = vis[1];
+        self.frame.right = vis[2];
+        self.frame.top = vis[3];
+    }
+
+    /// Builds a synthetic [`EditableBlock`] for an added text box (tolerating later page crops so existing
+    /// added text remains editable/renderable as clippable content — Astra M5 S11).
+    pub fn added_box_block(
+        &self,
+        block_id: &str,
+        rect_tenths: [i32; 4],
+        style_override: &TextStyleOverride,
+    ) -> Result<(EditableBlock, TextStyleOverride), TextEditError> {
+        let page_box = PdfRect::new(self.frame.left, self.frame.bottom, self.frame.right, self.frame.top);
+        super::add_box::synthetic_added_block_clippable(block_id.to_owned(), rect_tenths, page_box, style_override)
+    }
+
+    /// Reflows an added text box (`rect_tenths` in tenths of a PDF point) using the exact same metrics & font rules
+    /// as [`crate::text_edit::preview_added_text_box`], returning `(synthetic_block, layout)`.
+    pub fn reflow_added_box(
+        &self,
+        block_id: &str,
+        rect_tenths: [i32; 4],
+        style_override: &TextStyleOverride,
+        new_text: &str,
+    ) -> Result<(EditableBlock, ReflowLayout), TextEditError> {
+        let (block, eff_style) = self.added_box_block(block_id, rect_tenths, style_override)?;
+        let resolved = resolve_override_font(&self.fonts, &block, &eff_style)?;
+        let layout = reflow_block_with_style(&block, resolved.font_info(), resolved.force_fallback(), &eff_style, new_text)?;
+        Ok((block, layout))
+    }
+
     /// Verified editable fonts already present/embedded in this PDF page (zero system-font guessing).
     #[must_use]
     pub fn available_fonts(&self) -> Vec<AvailableFont> {

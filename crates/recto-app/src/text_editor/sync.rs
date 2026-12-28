@@ -3,12 +3,13 @@
 
 use super::buffer::{line_for_offset, map_layout_line_spans};
 use super::format::style_to_command_args;
-use super::preview::{MAX_PREVIEW_PAGES, PreviewJob, PreviewKey, hash_replacements, stamp_key};
+use super::preview::{MAX_PREVIEW_PAGES, PreviewJob, PreviewKey, hash_page_edits, stamp_key};
 use super::{
-    ActiveDraft, AfterCommit, CommittedOverlay, DraftStatus, EditorState, FLAG_SHIFT, InspectTarget, MAX_DEMAND_PER_PANE, OverlayDraft, OverlayGlyphRun,
-    OverlayLine, PendingCommit, TextActionOutcome, TextEditor,
+    ActiveDraft, AfterCommit, CommittedOverlay, DraftStatus, DraftTarget, EditorState, FLAG_SHIFT, InspectTarget, MAX_DEMAND_PER_PANE, OverlayDraft,
+    OverlayGlyphRun, OverlayLine, PendingCommit, TextActionOutcome, TextEditor,
 };
 use recto_agent::commands::text_edit::{ExpectedPageTarget, TextEditDelete, TextEditReplace};
+use recto_agent::commands::text_edit_add::TextEditAdd;
 use recto_agent::{Command, TabRef};
 use recto_core::nav::Frame;
 use recto_core::text_edit::{EditableBlock, LivePageContext, PdfRect, ReflowLayout, TextEditError, TextReplacement, TextStyleOverride};
@@ -19,6 +20,58 @@ use serde::Deserialize;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
+
+type PaneCandidate = (u32, Vec<TextReplacement>, Option<recto_core::page_box::PageBoxEdit>, bool);
+
+fn collect_pane_candidates(
+    snap: &crate::PaneSnapshot,
+    edits_opt: Option<&recto_session::edit::PageEdits>,
+    active_artwork: Option<&(TabId, u32, String, [u8; 8])>,
+    box_map: &HashMap<u32, recto_core::page_box::PageBoxEdit>,
+) -> Vec<PaneCandidate> {
+    let mut candidates = Vec::new();
+    if let Some((draft_tab, draft_pos, draft_block_id, draft_hash)) = active_artwork
+        && *draft_tab == snap.id
+    {
+        let mut repls = edits_opt
+            .map(|edits| {
+                recto_session::edit::text::for_save(edits)
+                    .into_iter()
+                    .find(|(p, _)| *p == *draft_pos)
+                    .map_or_else(Vec::new, |(_, r)| r)
+            })
+            .unwrap_or_default();
+        repls.retain(|r| r.block_id != *draft_block_id);
+        if !recto_core::text_edit::is_added_block_id(draft_block_id) {
+            repls.push(TextReplacement {
+                block_id: draft_block_id.clone(),
+                original_hash: *draft_hash,
+                new_text: String::new(),
+                style: TextStyleOverride::default(),
+                added_rect: None,
+            });
+        }
+        candidates.push((*draft_pos, repls, box_map.get(draft_pos).copied(), true));
+    }
+    if let Some(edits) = edits_opt {
+        let mut by_pos: BTreeMap<u32, Vec<TextReplacement>> = recto_session::edit::text::for_save(edits).into_iter().collect();
+        for &pos in box_map.keys() {
+            by_pos.entry(pos).or_default();
+        }
+        let mut staged_pages: Vec<(u32, Vec<TextReplacement>)> = by_pos
+            .into_iter()
+            .filter(|(pos, _)| !candidates.iter().any(|(cp, _, _, _)| cp == pos))
+            .collect();
+        staged_pages.sort_by_key(|(pos, _)| pos.abs_diff(snap.page));
+        for (pos, repls) in staged_pages.into_iter().take(MAX_DEMAND_PER_PANE) {
+            if candidates.len() >= MAX_DEMAND_PER_PANE {
+                break;
+            }
+            candidates.push((pos, repls, box_map.get(&pos).copied(), false));
+        }
+    }
+    candidates
+}
 
 /// Computes bounded per-pane [`PageOverride`] maps for UNPROTECTED tabs (at most [`MAX_PREVIEW_PAGES`] total
 /// across all panes, prioritized by proximity to each pane's visible page — eliminating eviction loops for
@@ -39,80 +92,50 @@ pub fn collect_page_overrides(
     session.with_session(|s| {
         for (pane_idx, snap) in panes.iter().enumerate() {
             let edits_opt = s.lists().get(snap.id);
-            let has_staged = edits_opt.is_some_and(recto_session::edit::text::has_any_on_active_slots);
+            let has_staged_text = edits_opt.is_some_and(recto_session::edit::text::has_any_on_active_slots);
+            let has_staged_box = edits_opt.is_some_and(|e| !recto_session::edit::page_box::for_save(e).is_empty());
             let has_active_artwork = active_artwork.as_ref().is_some_and(|(t, _, _, _)| *t == snap.id);
-            // Fast path: zero tab lookups when this pane has neither staged text edits nor an active draft (Rule 1).
-            if !has_staged && !has_active_artwork {
+            if !has_staged_text && !has_staged_box && !has_active_artwork {
                 continue;
             }
-            // Strict privacy boundary: NEVER write decrypted/protected document text to disk!
             if s.tabs().withheld_from_agents(snap.id) || s.tabs().needs_password(snap.id) {
                 continue;
             }
             let own_path = s.tabs().path_of(snap.id);
             let own_stamp = s.tabs().own_stamp(snap.id);
             let own_pages = s.pages().count(snap.id);
+            let box_map: HashMap<u32, recto_core::page_box::PageBoxEdit> = edits_opt
+                .map(|e| recto_session::edit::page_box::for_save(e).into_iter().map(|c| (c.position, c.edit)).collect())
+                .unwrap_or_default();
+            let candidates = collect_pane_candidates(snap, edits_opt, active_artwork.as_ref(), &box_map);
 
-            // Build candidate positions (at most `MAX_DEMAND_PER_PANE`, centered on `snap.page`).
-            let mut candidates: Vec<(u32, Vec<TextReplacement>, bool)> = Vec::new();
-
-            // 1. Active draft's artwork-only page takes top priority (strips active block's text operators).
-            if let Some((draft_tab, draft_pos, ref draft_block_id, draft_hash)) = active_artwork
-                && draft_tab == snap.id
-            {
-                let mut repls = edits_opt
-                    .map(|edits| {
-                        recto_session::edit::text::for_save(edits)
-                            .into_iter()
-                            .find(|(p, _)| *p == draft_pos)
-                            .map_or_else(Vec::new, |(_, r)| r)
-                    })
-                    .unwrap_or_default();
-                repls.retain(|r| r.block_id != *draft_block_id);
-                repls.push(TextReplacement {
-                    block_id: draft_block_id.clone(),
-                    original_hash: draft_hash,
-                    new_text: String::new(),
-                    style: TextStyleOverride::default(),
-                });
-                candidates.push((draft_pos, repls, true));
-            }
-
-            // 2. Visible working set of committed staged pages (prioritized by distance from `snap.page`).
-            if let Some(edits) = edits_opt {
-                let mut staged_pages: Vec<(u32, Vec<TextReplacement>)> = recto_session::edit::text::for_save(edits)
-                    .into_iter()
-                    .filter(|(pos, _)| !candidates.iter().any(|(cp, _, _)| cp == pos))
-                    .collect();
-                staged_pages.sort_by_key(|(pos, _)| pos.abs_diff(snap.page));
-                for (pos, repls) in staged_pages.into_iter().take(MAX_DEMAND_PER_PANE) {
-                    if candidates.len() >= MAX_DEMAND_PER_PANE {
-                        break;
-                    }
-                    candidates.push((pos, repls, false));
-                }
-            }
-
-            for (cand_idx, (pos, repls, is_artwork)) in candidates.into_iter().enumerate() {
+            for (cand_idx, (pos, repls, box_edit, is_artwork)) in candidates.into_iter().enumerate() {
                 if wanted.len() >= MAX_PREVIEW_PAGES {
                     break;
                 }
                 let source_info = match edits_opt {
-                    None => own_path.clone().zip(own_stamp).map(|(p, st)| (p, st, pos, own_pages)),
+                    None => own_path.clone().zip(own_stamp).map(|(p, st)| (p, st, pos, own_pages, None)),
                     Some(edits) => edits.slots().get(pos as usize).copied().and_then(|slot| {
                         if slot.source == 0 {
-                            own_path.clone().zip(own_stamp).map(|(p, st)| (p, st, slot.page, edits.file_pages()))
+                            own_path.clone().zip(own_stamp).map(|(p, st)| (p, st, slot.page, edits.file_pages(), None))
                         } else {
                             let added = edits.added_sources().get(usize::from(slot.source) - 1)?;
-                            if added.blank.is_some() {
-                                return None;
+                            if let Some(sz) = added.blank {
+                                let pts = sz.to_pt();
+                                let blank_stamp = recto_platform::FileStamp {
+                                    device: 0,
+                                    inode: ((pts[0].to_bits() as u64) << 32) | (pts[1].to_bits() as u64),
+                                    size: 0,
+                                    mtime_ns: 0,
+                                };
+                                return Some((added.path.to_path_buf(), blank_stamp, 0, 1, Some(pts)));
                             }
                             let st = added.stamp?;
-                            Some((added.path.to_path_buf(), st, slot.page, added.page_count))
+                            Some((added.path.to_path_buf(), st, slot.page, added.page_count, None))
                         }
                     }),
                 };
-                let Some((src_path, src_stamp, src_page, file_pages)) = source_info else {
+                let Some((src_path, src_stamp, src_page, file_pages, blank_size)) = source_info else {
                     continue;
                 };
                 let key = PreviewKey {
@@ -121,7 +144,7 @@ pub fn collect_page_overrides(
                     source_path: src_path,
                     source_stamp_key: stamp_key(src_stamp),
                     source_page: src_page,
-                    edits_hash: hash_replacements(&repls),
+                    edits_hash: hash_page_edits(&repls, box_edit),
                 };
                 let priority = if is_artwork { 0 } else { (cand_idx as u8).saturating_add(1) };
                 wanted.entry(key.clone()).and_modify(|p| *p = (*p).min(priority)).or_insert(priority);
@@ -132,6 +155,7 @@ pub fn collect_page_overrides(
                             path: preview_path,
                             source_page: 0,
                             expected: Some(preview_stamp),
+                            size_changed: box_edit.is_some(),
                         },
                     );
                     if is_artwork && let Some((dt, dp, ref did, _)) = active_artwork {
@@ -142,7 +166,9 @@ pub fn collect_page_overrides(
                         key,
                         source_stamp: src_stamp,
                         file_pages,
+                        blank_size,
                         replacements: repls,
+                        box_edit,
                         priority,
                     });
                 }
@@ -159,8 +185,10 @@ pub fn collect_page_overrides(
 }
 
 /// Syncs [`TextEditor`] from `reconcile` and runs at most ONE bounded off-thread inspection worker.
+#[allow(clippy::too_many_arguments)]
 pub fn sync_from_reconcile(
     editor: &Arc<TextEditor>,
+    page_editor: &crate::page_editor::PageEditor,
     session: &recto_control::host::SessionHost,
     keys: &Arc<recto_reader::engine::Keyring>,
     core_queue: &Arc<crate::queue::CoreQueue>,
@@ -168,6 +196,22 @@ pub fn sync_from_reconcile(
     paper_rgb: u32,
     snapshot_on: bool,
 ) -> bool {
+    // Sync lightweight M5 flags (`page_grid`, `pending_dialog`, `crop_apply_all`) before main sync.
+    let m5_changed = {
+        let mut st = editor.lock();
+        let dlg = crate::page_editor::peek_dialog(page_editor);
+        let grid = facts.page_grid;
+        let changed = st.cache.m5.page_grid != grid || st.cache.m5.pending_dialog != dlg;
+        st.cache.m5.page_grid = grid;
+        st.cache.m5.pending_dialog = dlg;
+        if changed {
+            st.version = st.version.wrapping_add(1);
+        }
+        changed
+    };
+    if editor.page_box.apply_all() != crate::page_editor::crop_apply_all(page_editor) {
+        editor.page_box.toggle_apply_all();
+    }
     let draft_identity = editor.draft_identity();
     let (edit_mode, edit_tool, target, draft_sync) = session.with_session(|s| {
         let edit_mode = s.viewing().edit_mode();
@@ -194,20 +238,31 @@ pub fn sync_from_reconcile(
             let own_stamp = s.tabs().own_stamp(id);
             let protected_tab = s.tabs().withheld_from_agents(id) || s.tabs().needs_password(id);
             let page_pin = ExpectedPageTarget::capture(s, id, pos)?;
-            let (source_path, source_stamp, source_page, staged, use_own_pw) = match edits_opt {
-                None => (Some(own_path), own_stamp, pos, Vec::new(), true),
+            let box_edit = edits_opt.and_then(|e| recto_session::edit::page_box::for_position(e, pos));
+            let (source_path, source_stamp, source_page, blank_size, staged, staged_added, use_own_pw) = match edits_opt {
+                None => (Some(own_path), own_stamp, pos, None, Vec::new(), Vec::new(), true),
                 Some(edits) => {
                     let slot = edits.slots().get(pos as usize).copied()?;
-                    let mut staged = recto_session::edit::text::staged_for_position_styled(edits, pos);
+                    let all_repls = recto_session::edit::text::staged_replacements_for_position(edits, pos);
+                    let mut staged = Vec::new();
+                    let mut staged_added = Vec::new();
+                    for r in all_repls {
+                        if let Some(rect) = r.added_rect {
+                            staged_added.push((r.block_id, rect, r.new_text, r.style));
+                        } else {
+                            staged.push((r.block_id, r.new_text, r.style));
+                        }
+                    }
                     staged.sort_by(|a, b| a.0.cmp(&b.0));
+                    staged_added.sort_by(|a, b| a.0.cmp(&b.0));
                     if slot.source == 0 {
-                        (Some(own_path), own_stamp, slot.page, staged, true)
+                        (Some(own_path), own_stamp, slot.page, None, staged, staged_added, true)
                     } else {
                         let added = edits.added_sources().get(usize::from(slot.source) - 1)?;
-                        if added.blank.is_some() {
-                            (None, None, 0, staged, false)
+                        if let Some(sz) = added.blank {
+                            (None, None, 0, Some(sz.to_pt()), staged, staged_added, false)
                         } else {
-                            (Some(added.path.to_path_buf()), added.stamp, slot.page, staged, false)
+                            (Some(added.path.to_path_buf()), added.stamp, slot.page, None, staged, staged_added, false)
                         }
                     }
                 }
@@ -219,9 +274,12 @@ pub fn sync_from_reconcile(
                 source_path,
                 source_stamp,
                 source_page,
+                blank_size,
+                box_edit,
                 use_own_pw,
                 protected_tab,
                 staged,
+                staged_added,
             })
         });
         (edit_mode, edit_tool, target, draft_sync)
@@ -252,10 +310,17 @@ pub fn sync_from_reconcile(
             core_queue.push(crate::queue::CoreCall::Reconcile);
         }
     }
-    notify_host
+    notify_host || m5_changed
 }
 
 fn inspect_target_off_thread(target: &InspectTarget, keys: &recto_reader::engine::Keyring) -> Result<LivePageContext, TextEditError> {
+    if let Some(sz) = target.blank_size {
+        let mut ctx = LivePageContext::from_blank_size(sz);
+        if let Some(be) = target.box_edit {
+            ctx.apply_box_edit(be);
+        }
+        return Ok(ctx);
+    }
     let Some(path) = target.source_path.as_deref() else {
         return Err(TextEditError::UnreadablePage);
     };
@@ -266,7 +331,11 @@ fn inspect_target_off_thread(target: &InspectTarget, keys: &recto_reader::engine
         return Err(TextEditError::UnreadablePage);
     }
     let password = if target.use_own_pw { keys.get((opened.device, opened.inode)) } else { None };
-    LivePageContext::open_file(file, password.as_deref().map(recto_core::Password::bytes), target.source_page as usize)
+    let mut ctx = LivePageContext::open_file(file, password.as_deref().map(recto_core::Password::bytes), target.source_page as usize)?;
+    if let Some(be) = target.box_edit {
+        ctx.apply_box_edit(be);
+    }
+    Ok(ctx)
 }
 
 /// Converts a document-space point `(x, y)` on `engine` to shown page-layer `(page, sx, sy)` for hover/click.
@@ -295,6 +364,7 @@ fn decode_ime_payload(text: &str) -> Option<ImePayload> {
 #[allow(clippy::too_many_arguments)]
 pub fn dispatch_ui_action(
     editor: &TextEditor,
+    page_editor: &crate::page_editor::PageEditor,
     reading: &Engine,
     save_ui: &crate::saving::SaveUi,
     op: &str,
@@ -303,12 +373,24 @@ pub fn dispatch_ui_action(
     y: f64,
     flags: u32,
 ) -> TextActionOutcome {
+    // M5 crop, dialog, image insert, extract, and cross-tab transfer actions routed through the existing FFI verb.
+    // NOTE: `"place_box"` opens a new text draft, so it stays in the generation-aware Save interlock below (Astra M5 B14)!
+    if op != "place_box"
+        && let Some(m5_out) = dispatch_m5_op(editor, page_editor, reading, op, text, x, y, flags)
+    {
+        return m5_out;
+    }
     let saving = || save_ui.running.load(Ordering::SeqCst) > 0 || save_ui.queued.load(Ordering::SeqCst) > 0;
     // Compare ONLY the stable monotonic `draft_gen` (NOT the mutable `page_pin`) so a concurrent pin upgrade
     // during reconcile can never cause the post-check to cancel an existing dirty draft (Astra M4 R9 #2).
     let prev_gen = editor.draft_identity().map(|(g, _, _)| g);
-    if saving() && prev_gen.is_none() && matches!(op, "click" | "click_block") {
-        return TextActionOutcome::Notice("Wait until Save finishes before editing text.".into());
+    if saving() && ((prev_gen.is_none() && matches!(op, "click" | "click_block")) || op == "place_box") {
+        let msg = if op == "place_box" {
+            "Wait until Save finishes before adding a text box."
+        } else {
+            "Wait until Save finishes before editing text."
+        };
+        return TextActionOutcome::Notice(msg.into());
     }
     let out = match op {
         "hover" => {
@@ -355,17 +437,23 @@ pub fn dispatch_ui_action(
         "commit" => editor.commit(),
         "cancel" => editor.cancel(),
         "set_font" | "add_font" | "set_size" | "set_color" => editor.apply_format(op, text, flags),
+        "place_box" => place_new_text_box(editor, reading, text, x, y, flags),
         _ => TextActionOutcome::None,
     };
-    // Dekker post-check: if a save incremented `queued` concurrently while `click`/`click_block` opened a brand-new
-    // draft generation (including replacing a clean draft on another tab — Astra M4 R7, R8 #2, R9 #2), cancel ONLY that new generation!
-    if matches!(op, "click" | "click_block")
+    // Dekker post-check: if a save incremented `queued` concurrently while `click`/`click_block`/`place_box` opened a
+    // brand-new draft generation (including replacing a clean draft — Astra M4 R7/R8/R9 + M5 B14), cancel ONLY that new generation!
+    if matches!(op, "click" | "click_block" | "place_box")
         && let Some(new_gen) = editor.draft_identity().map(|(g, _, _)| g)
         && Some(new_gen) != prev_gen
         && saving()
-        && super::cancel_draft_if_gen(editor, new_gen)
+        && cancel_draft_if_gen(editor, new_gen)
     {
-        return TextActionOutcome::Notice("Wait until Save finishes before editing text.".into());
+        let msg = if op == "place_box" {
+            "Wait until Save finishes before adding a text box."
+        } else {
+            "Wait until Save finishes before editing text."
+        };
+        return TextActionOutcome::Notice(msg.into());
     }
     out
 }
@@ -486,7 +574,7 @@ pub(super) fn paper_adjusted_text_rgb(ink_rgb: u32, paper_rgb: u32) -> u32 {
 
 pub(super) fn rebuild_committed_overlays(st: &mut EditorState) {
     st.committed_overlays.clear();
-    if !st.protected_tab || st.staged.is_empty() {
+    if !st.protected_tab || (st.staged.is_empty() && st.cache.m5.staged_added.is_empty()) {
         return;
     }
     let Some(ctx) = st.cache.loaded.as_ref() else { return };
@@ -506,6 +594,31 @@ pub(super) fn rebuild_committed_overlays(st: &mut EditorState) {
             block_id: block_id.clone(),
             rect,
             mask_rect,
+            paper_rgb: st.paper_rgb,
+            native_turns: frame.turns & 3,
+            font_size: eff.font_size,
+            horiz_scale: eff.horiz_scale,
+            color_rgb: paper_adjusted_text_rgb(text_color_rgb(eff.color), st.paper_rgb),
+            lines,
+        });
+    }
+    // S5: Render committed M5 added text boxes purely in memory on protected tabs (zero disk previews!).
+    for (block_id, rect_tenths, text, style) in &st.cache.m5.staged_added {
+        if text.is_empty() {
+            continue;
+        }
+        let Ok((block, layout)) = ctx.reflow_added_box(block_id, *rect_tenths, style, text) else {
+            continue;
+        };
+        let Some(shown_rect) = pdf_rect_to_shown(frame, block.bbox) else { continue };
+        let eff = style.effective_style(&block.style);
+        let (asc, desc) = ctx.font_vertical_extents_with_style(&block, style);
+        let lines = build_overlay_lines(ctx, &block, style, frame, &layout, asc, desc);
+        st.committed_overlays.push(CommittedOverlay {
+            page: st.page,
+            block_id: block_id.clone(),
+            rect: shown_rect,
+            mask_rect: [0.0, 0.0, 0.0, 0.0],
             paper_rgb: st.paper_rgb,
             native_turns: frame.turns & 3,
             font_size: eff.font_size,
@@ -719,9 +832,14 @@ pub(super) fn hit_test_block(ctx: &LivePageContext, pdf_x: f32, pdf_y: f32) -> O
 }
 
 pub(super) fn recompute_draft_layout(draft: &mut ActiveDraft, ctx: &LivePageContext, staged: &[(String, String, TextStyleOverride)]) {
-    let res = match draft.prepared.as_ref() {
-        Some(p) => ctx.reflow_prepared_with_style(p, &draft.style_override, &draft.buffer.text),
-        None => ctx.reflow_live_with_style(&draft.block_id, staged, &draft.style_override, &draft.buffer.text),
+    let res = if let Some(rect_tenths) = draft.added_rect {
+        ctx.reflow_added_box(&draft.block_id, rect_tenths, &draft.style_override, &draft.buffer.text)
+            .map(|(_, l)| l)
+    } else {
+        match draft.prepared.as_ref() {
+            Some(p) => ctx.reflow_prepared_with_style(p, &draft.style_override, &draft.buffer.text),
+            None => ctx.reflow_live_with_style(&draft.block_id, staged, &draft.style_override, &draft.buffer.text),
+        }
     };
     match res {
         Ok(layout) => {
@@ -762,6 +880,18 @@ pub(super) fn commit_or_close_draft(st: &mut EditorState, after: Option<AfterCom
     let block = draft.block_id.clone();
     let new_text = draft.buffer.text.clone();
     let is_delete = new_text.trim().is_empty();
+    let added_rect = draft.added_rect;
+    // B7: Read creation/update state from the draft itself (survives page/tab navigation!).
+    let is_existing_added = added_rect.is_some() && draft.is_existing_added;
+    let is_brand_new_added = added_rect.is_some() && !is_existing_added;
+    // Empty brand-new added box: simply discard without emitting any history step!
+    if is_brand_new_added && is_delete {
+        st.draft = None;
+        st.cache.artwork_ready = None;
+        st.cache.needs_reconcile = true;
+        st.version = st.version.wrapping_add(1);
+        return TextActionOutcome::Changed;
+    }
     let expected_style = if is_delete {
         TextStyleOverride::default()
     } else {
@@ -774,6 +904,19 @@ pub(super) fn commit_or_close_draft(st: &mut EditorState, after: Option<AfterCom
             page,
             block: block.clone(),
             expected_instance,
+        })
+    } else if let Some(rect_tenths) = added_rect {
+        let r = recto_core::text_edit::tenths_to_rect(rect_tenths);
+        Command::from(TextEditAdd {
+            tab,
+            page,
+            rect: format!("{:.2},{:.2},{:.2},{:.2}", r.x0, r.y0, r.x1, r.y1),
+            text: new_text.clone(),
+            font,
+            size,
+            color,
+            expected_instance,
+            block_id_override: is_existing_added.then(|| block.clone()),
         })
     } else {
         Command::from(TextEditReplace {
@@ -795,10 +938,363 @@ pub(super) fn commit_or_close_draft(st: &mut EditorState, after: Option<AfterCom
         expected_text: new_text,
         expected_style,
         is_delete,
+        is_added: added_rect.is_some(),
+        added_rect,
         after,
     });
     st.version = st.version.wrapping_add(1);
     TextActionOutcome::Command(cmd)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn dispatch_m5_op(
+    editor: &TextEditor,
+    page_editor: &crate::page_editor::PageEditor,
+    _reading: &Engine,
+    op: &str,
+    text: &str,
+    x: f64,
+    y: f64,
+    flags: u32,
+) -> Option<TextActionOutcome> {
+    match op {
+        "ack_dialog" => {
+            // B9: Mark dialog acknowledged so host won't re-open it, WITHOUT dropping the pending request's target!
+            crate::page_editor::ack_dialog(page_editor);
+            let mut st = editor.lock();
+            if st.cache.m5.pending_dialog.take().is_some() {
+                st.version = st.version.wrapping_add(1);
+            }
+            Some(TextActionOutcome::Changed)
+        }
+        "cancel_dialog" => {
+            crate::page_editor::clear_dialog(page_editor);
+            let mut st = editor.lock();
+            if st.cache.m5.pending_dialog.take().is_some() {
+                st.version = st.version.wrapping_add(1);
+            }
+            Some(TextActionOutcome::Changed)
+        }
+        "insert_image" => {
+            // B8: Protect dirty draft before mutating the document.
+            if editor.dirty_draft_tab().is_some() {
+                crate::page_editor::clear_dialog(page_editor);
+                return Some(editor.commit());
+            }
+            let cmd = crate::page_editor::insert_image_command(page_editor, std::path::PathBuf::from(text));
+            crate::page_editor::clear_dialog(page_editor);
+            {
+                let mut st = editor.lock();
+                st.cache.m5.pending_dialog = None;
+                st.version = st.version.wrapping_add(1);
+            }
+            Some(cmd.map_or_else(
+                || TextActionOutcome::Notice("The document changed while picking the image, so nothing was inserted.".into()),
+                TextActionOutcome::Command,
+            ))
+        }
+        "extract_pages" => {
+            // B8: Commit any dirty text draft before extracting so uncommitted text isn't silently omitted!
+            if editor.dirty_draft_tab().is_some() {
+                crate::page_editor::clear_dialog(page_editor);
+                return Some(editor.commit());
+            }
+            let cmd = crate::page_editor::extract_command(page_editor, std::path::PathBuf::from(text), (flags & 1) != 0);
+            crate::page_editor::clear_dialog(page_editor);
+            {
+                let mut st = editor.lock();
+                st.cache.m5.pending_dialog = None;
+                st.version = st.version.wrapping_add(1);
+            }
+            Some(cmd.map_or_else(
+                || TextActionOutcome::Notice("The document changed while choosing the extract destination, so nothing was extracted.".into()),
+                TextActionOutcome::Command,
+            ))
+        }
+        "page_transfer" => {
+            if editor.dirty_draft_tab().is_some() {
+                return Some(editor.commit());
+            }
+            let parts: Vec<&str> = text.split(':').collect();
+            if parts.len() == 3
+                && let (Ok(from), Ok(to), Ok(ver)) = (parts[0].parse::<u32>(), parts[1].parse::<u32>(), parts[2].parse::<u64>())
+            {
+                return Some(crate::page_editor::transfer_command(page_editor, from, to, ver).map_or(TextActionOutcome::None, TextActionOutcome::Command));
+            }
+            Some(TextActionOutcome::None)
+        }
+        "crop_set_box" => {
+            let origin = (flags != 0).then_some((TabId(x as u32), y as u32));
+            let tab = page_editor.view().tab_id;
+            let sel = (tab != 0).then(|| page_editor.selected_pages_spec(TabId(tab))).flatten();
+            Some(
+                editor
+                    .page_box
+                    .command_from_shown_rect(text, sel, origin)
+                    .map_or(TextActionOutcome::None, TextActionOutcome::Command),
+            )
+        }
+        "crop_shift" => {
+            let origin = (flags != 0).then_some((TabId(x as u32), y as u32));
+            let tab = page_editor.view().tab_id;
+            let sel = (tab != 0).then(|| page_editor.selected_pages_spec(TabId(tab))).flatten();
+            Some(
+                editor
+                    .page_box
+                    .command_from_shown_shift(text, sel, origin)
+                    .map_or(TextActionOutcome::None, TextActionOutcome::Command),
+            )
+        }
+        "toggle_place_box" => {
+            let mut st = editor.lock();
+            if !(st.edit_mode && st.edit_tool == EditTool::Text) {
+                return Some(TextActionOutcome::None);
+            }
+            if st.draft.is_some() {
+                let outcome = commit_or_close_draft(&mut st, None);
+                if !matches!(outcome, TextActionOutcome::Changed | TextActionOutcome::None) {
+                    return Some(outcome);
+                }
+            }
+            st.cache.m5.place_box_mode = !st.cache.m5.place_box_mode;
+            st.version = st.version.wrapping_add(1);
+            Some(TextActionOutcome::Changed)
+        }
+        _ => None,
+    }
+}
+
+fn place_new_text_box(editor: &TextEditor, reading: &Engine, rect_csv: &str, x: f64, y: f64, origin_tab_id: u32) -> TextActionOutcome {
+    let mut st = editor.lock();
+    if !(st.edit_mode && st.edit_tool == EditTool::Text) || st.snapshot_on {
+        return TextActionOutcome::None;
+    }
+    // B1 gesture identity: if Swift captured the originating tab on pointer-down, refuse if the active tab changed.
+    if origin_tab_id != 0 && st.tab != Some(TabId(origin_tab_id)) {
+        st.cache.m5.place_box_mode = false;
+        st.version = st.version.wrapping_add(1);
+        return TextActionOutcome::Changed;
+    }
+    if st.draft.is_some() {
+        let outcome = commit_or_close_draft(&mut st, None);
+        if !matches!(outcome, TextActionOutcome::Changed | TextActionOutcome::None) {
+            return outcome;
+        }
+    }
+    st.cache.m5.place_box_mode = false;
+    let Some(ctx) = st.cache.loaded.clone() else {
+        return TextActionOutcome::Notice("Page is still loading — try again in a moment.".into());
+    };
+    let frame = ctx.frame();
+    // B10: Validate usable page dimensions BEFORE constructing any clamp interval (never panic on small legal pages!).
+    let page_w = frame.right - frame.left;
+    let page_h = frame.top - frame.bottom;
+    if !page_w.is_finite() || !page_h.is_finite() || page_w < 40.0 || page_h < 22.0 {
+        return TextActionOutcome::Notice("This page is too small to place a text box.".into());
+    }
+    let safe_clamp = |v: f32, lo: f32, hi: f32| if lo >= hi { lo } else { v.clamp(lo, hi) };
+    let pdf_rect = if !rect_csv.trim().is_empty() {
+        // When `origin_tab_id != 0` and drag-placing a rect, `x` encodes originating page index and `y == 1.0`.
+        if origin_tab_id != 0 && y == 1.0 && (x as u32) != st.page {
+            st.version = st.version.wrapping_add(1);
+            return TextActionOutcome::Changed;
+        }
+        let nums: Vec<f32> = rect_csv.split(',').filter_map(|s| s.trim().parse::<f32>().ok()).collect();
+        if nums.len() != 4 || nums.iter().any(|v| !v.is_finite()) {
+            return TextActionOutcome::None;
+        }
+        let (ax, ay) = shown_to_pdf(frame, nums[0], nums[1]);
+        let (bx, by) = shown_to_pdf(frame, nums[2], nums[3]);
+        PdfRect::new(ax.min(bx), ay.min(by), ax.max(bx), ay.max(by))
+    } else if let Some((page, sx, sy)) = document_to_page_point(reading, x, y) {
+        if page != st.page {
+            return TextActionOutcome::None;
+        }
+        let (px, py) = shown_to_pdf(frame, sx, sy);
+        let default_w = 240.0f32.min((page_w - 16.0).max(36.0));
+        let default_h = 60.0f32.min((page_h - 16.0).max(18.0));
+        let x0 = safe_clamp(px, frame.left + 8.0, frame.right - default_w - 8.0);
+        let y1 = safe_clamp(py, frame.bottom + default_h + 8.0, frame.top - 8.0);
+        PdfRect::new(x0, y1 - default_h, x0 + default_w, y1)
+    } else {
+        return TextActionOutcome::None;
+    };
+    let clamped = PdfRect::new(
+        safe_clamp(pdf_rect.x0, frame.left + 2.0, frame.right - 2.0),
+        safe_clamp(pdf_rect.y0, frame.bottom + 2.0, frame.top - 2.0),
+        safe_clamp(pdf_rect.x1, frame.left + 2.0, frame.right - 2.0),
+        safe_clamp(pdf_rect.y1, frame.bottom + 2.0, frame.top - 2.0),
+    );
+    let page_box = PdfRect::new(frame.left, frame.bottom, frame.right, frame.top);
+    let rect_tenths = recto_core::text_edit::rect_to_tenths(clamped);
+    if recto_core::text_edit::validate_added_rect(rect_tenths, page_box).is_err() {
+        return TextActionOutcome::Notice("Drag a slightly larger text box (at least 36 × 18 pt).".into());
+    }
+    let seq = (st.cache.m5.staged_added.len() as u64).saturating_add(1);
+    let id = recto_core::text_edit::make_added_block_id(rect_tenths, seq);
+    open_added_box_draft(&mut st, &ctx, id, rect_tenths, String::new(), TextStyleOverride::default(), false, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn open_added_box_draft(
+    st: &mut EditorState,
+    ctx: &Arc<LivePageContext>,
+    block_id: String,
+    rect_tenths: [i32; 4],
+    initial_text: String,
+    initial_style: TextStyleOverride,
+    is_existing_added: bool,
+    click: Option<(f32, f32, u32)>,
+) -> TextActionOutcome {
+    let Some(tab) = st.tab else { return TextActionOutcome::None };
+    let rect = recto_core::text_edit::tenths_to_rect(rect_tenths);
+    let (block, layout, reflow_error) = match ctx.reflow_added_box(&block_id, rect_tenths, &initial_style, &initial_text) {
+        Ok((b, l)) => (b, l, None),
+        Err(err) => {
+            let Ok((b, _)) = ctx.added_box_block(&block_id, rect_tenths, &initial_style) else {
+                return TextActionOutcome::Notice(err.to_string());
+            };
+            (
+                b,
+                ReflowLayout {
+                    lines: Vec::new(),
+                    used_bbox: rect,
+                    overflow: false,
+                    overflow_lines: 0,
+                    overflow_chars: 0,
+                    uses_fallback_font: false,
+                },
+                Some(err.to_string()),
+            )
+        }
+    };
+    let mut buffer = super::buffer::TextDraftBuffer::new(initial_text);
+    if let Some((pdf_x, pdf_y, clicks)) = click {
+        buffer.click_pdf_point(pdf_x, pdf_y, clicks, false, ctx, &block, &initial_style, &layout);
+    }
+    let page_pin = st.cache.page_pin.unwrap_or(ExpectedPageTarget {
+        instance: None,
+        origin: (0, st.page),
+    });
+    st.cache.next_draft_gen = st.cache.next_draft_gen.wrapping_add(1).max(1);
+    let draft_gen = st.cache.next_draft_gen;
+    st.draft = Some(ActiveDraft {
+        target: DraftTarget {
+            draft_gen,
+            tab,
+            position: st.page,
+            page_pin,
+            protected_tab: st.protected_tab,
+            copy_restricted: ctx.copy_restricted() || st.copy_restricted,
+        },
+        block_id: block_id.clone(),
+        original_hash: [0; 8],
+        added_rect: Some(rect_tenths),
+        is_existing_added,
+        ctx: Arc::clone(ctx),
+        buffer,
+        initial_style: initial_style.clone(),
+        style_override: initial_style,
+        prepared: None,
+        layout,
+        reflow_error,
+        committing: None,
+    });
+    st.cache.artwork_ready = None;
+    st.cache.needs_reconcile = true;
+    st.hovered_block = Some(block_id);
+    st.version = st.version.wrapping_add(1);
+    TextActionOutcome::Changed
+}
+
+pub(super) fn open_block_draft(st: &mut EditorState, ctx: &Arc<LivePageContext>, block: &EditableBlock, click: Option<(f32, f32, u32)>) -> TextActionOutcome {
+    if let Some(refusal) = block.refusal {
+        return TextActionOutcome::Notice(refusal.message().to_string());
+    }
+    if !block.editable {
+        return TextActionOutcome::Notice("This text block can't be edited safely.".into());
+    }
+    let Some(tab) = st.tab else { return TextActionOutcome::None };
+    let (initial, initial_style) = st
+        .staged
+        .iter()
+        .find(|(id, _, _)| id == &block.id)
+        .map_or_else(|| (block.text.clone(), TextStyleOverride::default()), |(_, t, s)| (t.clone(), s.clone()));
+    if let Some(ref f) = initial_style.font
+        && recto_core::text_edit::addable_font_label(f).is_some()
+        && !st.cache.added_fonts.iter().any(|a| a == f)
+    {
+        st.cache.added_fonts.push(f.clone());
+    }
+    let mut buffer = super::buffer::TextDraftBuffer::new(initial.clone());
+    let prepared = ctx.prepare_live_edit_styled(&block.id, &st.staged).ok();
+    let reflow_res = match prepared.as_ref() {
+        Some(p) => ctx.reflow_prepared_with_style(p, &initial_style, &initial),
+        None => ctx.reflow_live_with_style(&block.id, &st.staged, &initial_style, &initial),
+    };
+    let (layout, reflow_error) = match reflow_res {
+        Ok(l) => (l, None),
+        Err(err) => (
+            ReflowLayout {
+                lines: Vec::new(),
+                used_bbox: block.bbox,
+                overflow: false,
+                overflow_lines: 0,
+                overflow_chars: 0,
+                uses_fallback_font: false,
+            },
+            Some(err.to_string()),
+        ),
+    };
+    if let Some((pdf_x, pdf_y, clicks)) = click {
+        buffer.click_pdf_point(pdf_x, pdf_y, clicks, false, ctx, block, &initial_style, &layout);
+    }
+    let page_pin = st.cache.page_pin.unwrap_or(ExpectedPageTarget {
+        instance: None,
+        origin: (0, st.page),
+    });
+    st.cache.next_draft_gen = st.cache.next_draft_gen.wrapping_add(1).max(1);
+    let draft_gen = st.cache.next_draft_gen;
+    st.draft = Some(ActiveDraft {
+        target: DraftTarget {
+            draft_gen,
+            tab,
+            position: st.page,
+            page_pin,
+            protected_tab: st.protected_tab,
+            copy_restricted: ctx.copy_restricted() || st.copy_restricted,
+        },
+        block_id: block.id.clone(),
+        original_hash: block.original_hash,
+        added_rect: None,
+        is_existing_added: false,
+        ctx: Arc::clone(ctx),
+        buffer,
+        initial_style: initial_style.clone(),
+        style_override: initial_style,
+        prepared,
+        layout,
+        reflow_error,
+        committing: None,
+    });
+    st.cache.artwork_ready = None;
+    st.cache.needs_reconcile = true;
+    st.hovered_block = Some(block.id.clone());
+    st.version = st.version.wrapping_add(1);
+    TextActionOutcome::Changed
+}
+
+pub(super) fn cancel_draft_if_gen(editor: &TextEditor, target_gen: u64) -> bool {
+    let mut st = editor.lock();
+    if st.draft.as_ref().is_some_and(|d| d.target.draft_gen == target_gen) {
+        st.draft = None;
+        st.cache.artwork_ready = None;
+        st.cache.needs_reconcile = true;
+        st.version = st.version.wrapping_add(1);
+        true
+    } else {
+        false
+    }
 }
 
 pub(super) fn overflow_or_error_banner(draft: &ActiveDraft) -> Option<String> {

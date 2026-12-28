@@ -26,7 +26,12 @@ pub fn pane_context_menu(published: &std::sync::Mutex<Published>, pane: u32) -> 
 pub fn panel_model(window: &Window, published: &std::sync::Mutex<Published>, tools: &Tools) -> crate::menus::PanelModel {
     let r = lock(published).reader.clone();
     let pe = tools.page_editor().view();
-    crate::menus::window_panel(
+    let extras = crate::menus::PanelExtras {
+        page_grid: crate::page_editor::is_page_grid(tools.page_editor()),
+        has_clipped_content: tools.text_editor().page_box.has_clipped_content(),
+        crop_apply_all: crate::page_editor::crop_apply_all(tools.page_editor()),
+    };
+    crate::menus::window_panel_with_extras(
         window.panel_open(),
         r.edit_mode,
         tools.text_editor().edit_tool(),
@@ -34,6 +39,7 @@ pub fn panel_model(window: &Window, published: &std::sync::Mutex<Published>, too
         pe.caps.can_delete,
         pe.selected_count > 1,
         tools.tool().is_on(),
+        extras,
     )
 }
 
@@ -57,6 +63,10 @@ fn command_target_tab(session: &recto_session::Session<DrawableLoader>, command:
         Command::Edit(Edit::PageDelete(c)) => &c.tab,
         Command::Edit(Edit::PageMove(c)) => &c.tab,
         Command::Edit(Edit::PagePaste(c)) => &c.tab,
+        Command::Edit(Edit::PageBox(c)) => &c.tab,
+        Command::Edit(Edit::PageInsertImage(c)) => &c.tab,
+        Command::Edit(Edit::PageExtract(c)) => &c.tab,
+        Command::Edit(Edit::PageTransfer(c)) => &c.to,
         _ => return session.tabs().active(),
     };
     match *tab_ref {
@@ -125,6 +135,28 @@ fn toggle_edit_mode_now(session: &recto_session::Session<DrawableLoader>, _actor
     Ok(EditMode { set }.into())
 }
 
+/// Resolves `PageBox` target tab & pages on the session thread, enforcing Edit Mode, protected, and place gates.
+fn crop_pages_now(session: &recto_session::Session<DrawableLoader>, actor: Actor, command: Command) -> Result<Command, AgentError> {
+    let command = guard_edit_mode_place(session, actor, command)?;
+    let Command::Edit(Edit::PageBox(mut asked)) = command else {
+        return Ok(command);
+    };
+    let id = match asked.tab {
+        recto_agent::TabRef::Id(id) => id,
+        _ => match session.tabs().active() {
+            Some(id) => id,
+            None => return Ok(asked.into()),
+        },
+    };
+    asked.tab = recto_agent::TabRef::Id(id);
+    if asked.pages.is_empty()
+        && let Some(tab) = session.tabs().tab(id)
+    {
+        asked.pages = (tab.page + 1).to_string();
+    }
+    Ok(asked.into())
+}
+
 /// Resolves `pages.blank` at run time when triggered from the menu bar or palette, preserving any pinned originating tab.
 fn blank_after_now(session: &recto_session::Session<DrawableLoader>, actor: Actor, command: Command) -> Result<Command, AgentError> {
     let command = guard_edit_mode_place(session, actor, command)?;
@@ -179,6 +211,91 @@ fn answered_text_edit(parts: &super::answer_parts::AnswerParts<'_>, ran: &person
                 parts.text_edit_answered(tab, asked.page, &asked.block, None, None, err);
             }
         }
+        Command::Edit(Edit::TextEditAdd(asked)) => {
+            if let recto_agent::TabRef::Id(tab) = asked.tab {
+                let style = recto_agent::commands::text_edit::parse_style_override(asked.font.as_deref(), asked.size.as_deref(), asked.color.as_deref()).ok();
+                let block_id = ran
+                    .result
+                    .as_ref()
+                    .ok()
+                    .and_then(|v| v.get("block").and_then(serde_json::Value::as_str))
+                    .unwrap_or("");
+                parts.text_edit_answered(tab, asked.page, block_id, Some(&asked.text), style.as_ref(), err);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn answered_m5(parts: &super::answer_parts::AnswerParts<'_>, ran: &person::Ran<'_>) {
+    match ran.command {
+        Command::Edit(Edit::PageBox(_)) => match (ran.result, ran.refused()) {
+            (Ok(_), _) => parts.take_notice(),
+            (Err(_), Some(error)) => {
+                if let Some(words) = person::session_words(error) {
+                    parts.say(format!("Couldn't adjust page crop: {words}"));
+                }
+            }
+            (Err(_), None) => {}
+        },
+        Command::Edit(Edit::PageInsertImage(asked)) => match (ran.result, ran.refused()) {
+            (Ok(data), _) => {
+                parts.take_notice();
+                if let Some(tab) = data.get("tab").and_then(serde_json::Value::as_u64) {
+                    let at = asked
+                        .at
+                        .or_else(|| data.get("at").and_then(serde_json::Value::as_u64).map(|n| n as u32))
+                        .unwrap_or(1);
+                    parts.page_editor_select_after(TabId(tab as u32), at.saturating_sub(1), 1);
+                }
+            }
+            (Err(_), Some(error)) => {
+                if let Some(words) = person::session_words(error) {
+                    parts.say(format!("Couldn't insert image: {words}"));
+                } else {
+                    parts.say(error.message.clone());
+                }
+            }
+            (Err(_), None) => {}
+        },
+        Command::Edit(Edit::PageExtract(_)) => match (ran.result, ran.refused()) {
+            (Ok(data), _) => {
+                let count = data.get("pages").and_then(serde_json::Value::as_u64).unwrap_or(1);
+                let msg = if count == 1 {
+                    "Extracted 1 page.".to_string()
+                } else {
+                    format!("Extracted {count} pages.")
+                };
+                parts.say(msg);
+            }
+            (Err(_), Some(error)) => {
+                if let Some(words) = person::session_words(error) {
+                    parts.say(format!("Couldn't extract pages: {words}"));
+                } else {
+                    parts.say(error.message.clone());
+                }
+            }
+            (Err(_), None) => {}
+        },
+        Command::Edit(Edit::PageTransfer(_)) => match (ran.result, ran.refused()) {
+            (Ok(data), _) => {
+                let count = data.get("pages").and_then(serde_json::Value::as_u64).unwrap_or(1);
+                let msg = if count == 1 {
+                    "Copied 1 page to tab.".to_string()
+                } else {
+                    format!("Copied {count} pages to tab.")
+                };
+                parts.say(msg);
+            }
+            (Err(_), Some(error)) => {
+                if let Some(words) = person::session_words(error) {
+                    parts.say(format!("Couldn't copy pages to tab: {words}"));
+                } else {
+                    parts.say(error.message.clone());
+                }
+            }
+            (Err(_), None) => {}
+        },
         _ => {}
     }
 }
@@ -263,7 +380,8 @@ pub fn answered(parts: &super::answer_parts::AnswerParts<'_>, ran: &person::Ran<
             }
             (Err(_), None) => {}
         },
-        Command::Edit(Edit::TextEditReplace(_) | Edit::TextEditDelete(_)) => answered_text_edit(parts, ran),
+        Command::Edit(Edit::TextEditReplace(_) | Edit::TextEditDelete(_) | Edit::TextEditAdd(_)) => answered_text_edit(parts, ran),
+        Command::Edit(Edit::PageBox(_) | Edit::PageInsertImage(_) | Edit::PageExtract(_) | Edit::PageTransfer(_)) => answered_m5(parts, ran),
         Command::Edit(Edit::PageDelete(asked)) => match (ran.result, ran.refused()) {
             (Ok(data), _) => {
                 parts.take_notice();
@@ -406,6 +524,70 @@ pub fn row<'a>(parts: &super::row_parts::RowParts<'a>, asked: &super::menu_rows:
             },
             None => Row::Nothing,
         },
+        menus::Action::PageInsertImage => {
+            let parts = *parts;
+            Row::window("system image open panel", Agents::ItsOwn("page insert-image"), move || {
+                crate::page_editor::request_dialog(parts.page_editor(), "insert_image", None);
+                parts.reconcile();
+                parts.tell_host();
+                HostAction::None
+            })
+        }
+        menus::Action::PageExtract => {
+            let parts = *parts;
+            Row::window("system extract save panel", Agents::ItsOwn("page extract"), move || {
+                crate::page_editor::request_dialog(parts.page_editor(), "extract", None);
+                parts.reconcile();
+                parts.tell_host();
+                HostAction::None
+            })
+        }
+        menus::Action::CropApplyAll => {
+            let parts = *parts;
+            Row::window("crop tool apply-to-all toggle", Agents::AT_FULL, move || {
+                crate::page_editor::toggle_crop_apply_all(parts.page_editor());
+                parts.reconcile();
+                parts.tell_host();
+                HostAction::None
+            })
+        }
+        menus::Action::CropFitContent | menus::Action::CropSwapOrientation | menus::Action::CropReset => {
+            let editor = parts.page_editor();
+            let (tab, pages) = if crate::page_editor::crop_apply_all(editor) {
+                (active(), "all".into())
+            } else {
+                parts
+                    .published(|p| Some(TabId(p.reader.shown_tab)))
+                    .filter(|id| id.0 != 0)
+                    .and_then(|id| editor.selected_pages_spec(id).map(|spec| (recto_agent::TabRef::Id(id), spec)))
+                    .unwrap_or_else(|| (active(), String::new()))
+            };
+            let mut cmd = recto_agent::commands::page_box::PageBox {
+                tab,
+                pages,
+                fit_content: false,
+                margin: None,
+                swap_orientation: false,
+                reset: false,
+                r#box: None,
+                inset: None,
+                shift: None,
+            };
+            match asked.action.as_ref()? {
+                menus::Action::CropFitContent => {
+                    cmd.fit_content = true;
+                    cmd.margin = Some(crate::page_box_ui::DEFAULT_FIT_MARGIN_PT.to_string());
+                }
+                menus::Action::CropSwapOrientation => cmd.swap_orientation = true,
+                menus::Action::CropReset => cmd.reset = true,
+                _ => {}
+            }
+            Row::Command {
+                command: cmd.into(),
+                when_run: Some(crop_pages_now),
+                host: HostAction::None,
+            }
+        }
         _ => return None,
     })
 }

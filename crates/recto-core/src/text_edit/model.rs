@@ -378,17 +378,20 @@ impl TextStyleOverride {
     }
 }
 
-/// Logical text replacement to apply to a single page during Save rewrite or preview.
+/// Logical text replacement (or added text box when `added_rect` is `Some`) to apply to a single page during Save rewrite or preview.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TextReplacement {
-    /// Deterministic block ID (`blk-<16hex>`).
+    /// Deterministic block ID (`blk-<16hex>` for existing blocks, `add-<16hex>` for added text boxes).
     pub block_id: String,
-    /// 8-byte original fingerprint verified before rewriting so edits never land on the wrong block.
+    /// 8-byte original fingerprint verified before rewriting (`[0; 8]` for added text boxes).
     pub original_hash: [u8; 8],
     /// Replacement Unicode text (`""` deletes the block cleanly).
     pub new_text: String,
     /// Optional font, size, and colour overrides (empty = preserve original block style).
     pub style: TextStyleOverride,
+    /// When `Some([x0, y0, x1, y1])` in tenths of a PDF point, creates a new text box at this rectangle
+    /// instead of replacing an existing inspected block (M5 Add Text Box).
+    pub added_rect: Option<[i32; 4]>,
 }
 
 /// All staged text replacements targeting one output page position during Save.

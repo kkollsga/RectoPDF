@@ -25,6 +25,10 @@ pub fn row<'a>(parts: &RowParts<'a>, asked: &Asked<'_>) -> Option<Row<'a>> {
             agent_icon: Some(Shown::Toggle),
             ..View::default()
         },
+        Action::TogglePageGrid => View {
+            grid: Some(Shown::Toggle),
+            ..View::default()
+        },
         Action::SetSpread(spread) => View {
             layout: Some(*spread),
             tab: parts.reading_tab().map(recto_agent::TabRef::Id),

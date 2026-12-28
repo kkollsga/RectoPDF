@@ -125,6 +125,7 @@ impl<L: DocLoader> Session<L> {
                 needs_own_pages: list.needs_own_pages(),
                 marks: edit::marks::SaveMarks::try_of(list).map_err(SessionError::Edit)?,
                 text_edits: edit::text::for_save(list),
+                box_edits: edit::page_box::for_save(list),
             },
             // A Save As of the document as it is: every page in its place.
             None if even_unedited => {
@@ -145,6 +146,7 @@ impl<L: DocLoader> Session<L> {
                     needs_own_pages: false,
                     marks: edit::marks::SaveMarks::default(),
                     text_edits: Vec::new(),
+                    box_edits: Vec::new(),
                 }
             }
             None => return Ok(None),

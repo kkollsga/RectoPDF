@@ -14,8 +14,8 @@
 
 use super::{EditError, PageEdits, PageSlot, Step};
 use crate::record::{
-    CURRENT_VERSION, EditsRecord, INSTANCED_JOURNAL_VERSION, JournalOp, MARKED_JOURNAL_VERSION, MULTI_EDIT_JOURNAL_VERSION, SlotRun, StepRecord,
-    TEXT_EDIT_JOURNAL_VERSION,
+    CURRENT_VERSION, EditsRecord, INSTANCED_JOURNAL_VERSION, JournalOp, MARKED_JOURNAL_VERSION, MULTI_EDIT_JOURNAL_VERSION, PAGE_BOX_JOURNAL_VERSION, SlotRun,
+    StepRecord, TEXT_EDIT_JOURNAL_VERSION,
 };
 use serde::{Deserialize, Deserializer, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -343,6 +343,11 @@ pub(super) fn sync_after_load(edits: &mut PageEdits) {
                 }
             }
             Step::Text(step) => inst.count_past(step.instance),
+            Step::PageBox(step) => {
+                for it in &step.items {
+                    inst.count_past(it.instance);
+                }
+            }
             _ => {}
         }
     }
@@ -620,7 +625,8 @@ pub(super) fn remap(edits: &mut PageEdits, positions: &[Option<u32>], new_len: u
 pub(super) fn prune_unreachable_marks(edits: &mut PageEdits) {
     let has_marks = !edits.marks.is_empty() && edits.marks.iter().any(|mark| mark.instance.is_some());
     let has_text = super::text::has_any(edits);
-    if !has_marks && !has_text {
+    let has_boxes = super::page_box::has_any(edits);
+    if !has_marks && !has_text && !has_boxes {
         return;
     }
     let mut reachable: HashSet<PageInstanceId> = slot_ids(edits).map_or_else(HashSet::new, |ids| ids.iter().copied().collect());
@@ -649,6 +655,30 @@ pub(super) fn prune_unreachable_marks(edits: &mut PageEdits) {
     if has_text {
         super::text::prune_unreachable(edits, &reachable);
     }
+    if has_boxes {
+        super::page_box::prune_unreachable(edits, &reachable);
+    }
+}
+
+/// Whether a checkpoint record carries Edit Mode M5 (v6) page-box or added-text-box edits (Astra M5 S1).
+pub fn record_has_page_box(base: &EditsRecord) -> bool {
+    !base.box_edits.is_empty()
+        || base.text_edits.iter().any(|e| e.added_rect.is_some())
+        || base.undo.iter().chain(&base.redo).any(|entry| match &entry.step {
+            StepRecord::PageBox(_) => true,
+            StepRecord::Text(t) => t.added_rect.is_some(),
+            _ => false,
+        })
+}
+
+/// Whether journal operations carry Edit Mode M5 (v6) page-box or added-text-box edits (Astra M5 S1).
+pub fn ops_have_page_box(ops: &[JournalOp]) -> bool {
+    ops.iter().any(|op| match op {
+        JournalOp::PageBox(_) => true,
+        JournalOp::Text(super::text::TextOp::Replace { added_rect, .. }) => added_rect.is_some(),
+        JournalOp::Text(super::text::TextOp::Clear { block_id, .. }) => recto_core::text_edit::is_added_block_id(block_id),
+        _ => false,
+    })
 }
 
 /// Whether a checkpoint record carries Edit Mode M3 (v5) logical text edits.
@@ -698,7 +728,9 @@ pub fn ops_have_instances(ops: &[JournalOp]) -> bool {
 
 /// Minimum journal version required to faithfully read `base`.
 pub fn journal_version_for_record(base: &EditsRecord) -> u32 {
-    if record_has_text_edit(base) {
+    if record_has_page_box(base) {
+        PAGE_BOX_JOURNAL_VERSION
+    } else if record_has_text_edit(base) {
         TEXT_EDIT_JOURNAL_VERSION
     } else if record_has_multi_edit(base) {
         MULTI_EDIT_JOURNAL_VERSION
@@ -713,7 +745,9 @@ pub fn journal_version_for_record(base: &EditsRecord) -> u32 {
 
 /// Minimum journal version required to faithfully represent the live state of `edits`.
 pub fn journal_version_for_edits(edits: &PageEdits) -> u32 {
-    if super::text::has_any_or_history(edits) {
+    if super::page_box::has_any_or_history(edits) || super::text::has_any_added_box_or_history(edits) {
+        PAGE_BOX_JOURNAL_VERSION
+    } else if super::text::has_any_or_history(edits) {
         TEXT_EDIT_JOURNAL_VERSION
     } else {
         journal_version_for_edits_redacted(edits)
@@ -722,7 +756,9 @@ pub fn journal_version_for_edits(edits: &PageEdits) -> u32 {
 
 /// Minimum journal version required to represent `edits` when protected text edits are redacted from disk.
 pub(crate) fn journal_version_for_edits_redacted(edits: &PageEdits) -> u32 {
-    if edits.added.iter().any(|a| a.blank.is_some() || a.managed)
+    if super::page_box::has_any_or_history(edits) {
+        PAGE_BOX_JOURNAL_VERSION
+    } else if edits.added.iter().any(|a| a.blank.is_some() || a.managed)
         || edits
             .history
             .undo
@@ -749,7 +785,9 @@ pub(crate) fn journal_version_for_edits_redacted(edits: &PageEdits) -> u32 {
 
 /// Minimum journal version required to faithfully read `ops`.
 pub fn journal_version_for_ops(ops: &[JournalOp]) -> u32 {
-    if ops_have_text_edit(ops) {
+    if ops_have_page_box(ops) {
+        PAGE_BOX_JOURNAL_VERSION
+    } else if ops_have_text_edit(ops) {
         TEXT_EDIT_JOURNAL_VERSION
     } else if ops_have_multi_edit(ops) {
         MULTI_EDIT_JOURNAL_VERSION

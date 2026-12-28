@@ -290,28 +290,32 @@ impl Inner {
             }
             UiAction::ThumbFocus { focused } => return notify_if(self.tools.page_editor().set_focused(focused), &*self.listener),
             UiAction::ThumbKey { key, shift } => {
-                let (cmd, changed) = crate::page_editor::handle_thumb_key(self.tools.page_editor(), &key, shift);
-                if changed {
-                    self.listener.model_changed();
+                if key == "delete" {
+                    let p = super::person::Person::of(self);
+                    act_thumb_mut(&self.window, &self.core, &*self.listener, p, &self.tools, UiAction::ThumbKey { key, shift })
+                } else {
+                    let (cmd, changed) = crate::page_editor::handle_thumb_key(self.tools.page_editor(), &key, shift);
+                    if changed {
+                        self.listener.model_changed();
+                    }
+                    cmd
                 }
-                cmd
             }
-            UiAction::ThumbDragMove { tab, map_version, gap } => self.tools.page_editor().drag_move_command_checked(tab, map_version, gap),
-            UiAction::ThumbDropPdf { path, gap } => self.tools.page_editor().drop_pdf_command(PathBuf::from(path), gap),
-            UiAction::ThumbContext { page, id } => crate::page_editor::handle_thumb_context(self.tools.page_editor(), page, &id),
+            UiAction::ThumbDragMove { .. } | UiAction::ThumbDropPdf { .. } | UiAction::ThumbContext { .. } => {
+                let p = super::person::Person::of(self);
+                act_thumb_mut(&self.window, &self.core, &*self.listener, p, &self.tools, action)
+            }
             UiAction::ClearPageClipboard => return notify_if(self.tools.page_editor().clear_person_clipboard(), &*self.listener),
             UiAction::TextEdit { op, text, x, y, flags } => {
-                let reading = self.panes.reading_engine(&self.engine);
-                let out = crate::text_editor::dispatch_ui_action(self.tools.text_editor(), &reading, self.tools.save_ui(), &op, &text, x, y, flags);
-                let _ = handle_text_outcome(
+                return act_text_edit(
                     &self.window,
                     &self.core,
                     &*self.listener,
                     super::person::Person::of(self),
-                    self.tools.text_editor(),
-                    out,
+                    &self.panes.reading_engine(&self.engine),
+                    &self.tools,
+                    (&op, &text, x, y, flags),
                 );
-                return Acted::DONE;
             }
         };
         if let Some(command) = command {
@@ -319,6 +323,58 @@ impl Inner {
         }
         Acted::DONE
     }
+}
+
+fn act_text_edit(
+    window: &super::Window,
+    core: &Arc<super::CoreQueue>,
+    listener: &dyn crate::Listener,
+    person: super::person::Person<'_>,
+    reading: &recto_reader::Engine,
+    tools: &super::Tools,
+    (op, text, x, y, flags): (&str, &str, f64, f64, u32),
+) -> Acted {
+    let out = crate::text_editor::dispatch_ui_action(tools.text_editor(), tools.page_editor(), reading, tools.save_ui(), op, text, x, y, flags);
+    let _ = handle_text_outcome(window, core, listener, person, tools.text_editor(), out);
+    Acted::DONE
+}
+
+fn act_thumb_mut(
+    window: &super::Window,
+    core: &Arc<super::CoreQueue>,
+    listener: &dyn crate::Listener,
+    person: super::person::Person<'_>,
+    tools: &super::Tools,
+    action: UiAction,
+) -> Option<recto_agent::Command> {
+    let is_copy = matches!(&action, UiAction::ThumbContext { id, .. } if id == "thumb.copy");
+    if !is_copy && tools.text_editor().dirty_draft_tab().is_some() {
+        let out = tools.text_editor().commit();
+        let _ = handle_text_outcome(window, core, listener, person, tools.text_editor(), out);
+        return None;
+    }
+    match action {
+        UiAction::ThumbDragMove { tab, map_version, gap } => tools.page_editor().drag_move_command_checked(tab, map_version, gap),
+        UiAction::ThumbDropPdf { path, gap } => tools.page_editor().drop_pdf_command(PathBuf::from(path), gap),
+        UiAction::ThumbContext { page, id } => act_thumb_context(tools.page_editor(), core, listener, page, &id),
+        UiAction::ThumbKey { key, shift } => crate::page_editor::handle_thumb_key(tools.page_editor(), &key, shift).0,
+        _ => None,
+    }
+}
+
+fn act_thumb_context(
+    editor: &crate::page_editor::PageEditor,
+    core: &Arc<super::CoreQueue>,
+    listener: &dyn crate::Listener,
+    page: u32,
+    id: &str,
+) -> Option<recto_agent::Command> {
+    let cmd = crate::page_editor::handle_thumb_context(editor, page, id);
+    if id == "thumb.extract" {
+        core.push(super::CoreCall::Reconcile);
+        listener.model_changed();
+    }
+    cmd
 }
 
 fn notify_if(changed: bool, listener: &dyn crate::Listener) -> Acted {

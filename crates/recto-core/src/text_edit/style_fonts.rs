@@ -470,6 +470,7 @@ mod tests {
             original_hash: blk.original_hash,
             new_text: "Styled text".into(),
             style: style_existing,
+            added_rect: None,
         }];
         let req = SaveRequest {
             path: &src,
@@ -487,6 +488,7 @@ mod tests {
                 position: 0,
                 replacements: &repl_existing,
             }],
+            box_edits: &[],
         };
         save(&req, Target::NewFile(&out_existing), None, &mut AllowRewrite).expect("save existing font style");
         let r2 = open_for_save(&out_existing).expect("reopen existing");
@@ -515,6 +517,7 @@ mod tests {
             original_hash: blk.original_hash,
             new_text: "Mono blue".into(),
             style: style_courier,
+            added_rect: None,
         }];
         let req2 = SaveRequest {
             text_edits: &[PageTextEdit {

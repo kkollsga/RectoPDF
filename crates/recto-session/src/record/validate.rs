@@ -63,6 +63,7 @@ fn steps_fit(steps: &[EntryRecord], mut length: u64, file_pages: u32, added: &[A
                     return Err(bad("a text edit out of range"));
                 }
             }
+            StepRecord::PageBox(_) => {}
         }
     }
     Ok(())
@@ -95,7 +96,8 @@ fn validate_instances(edits: &EditsRecord, length: u64) -> Result<(), RecordErro
         _ => false,
     });
     let any_text = !edits.text_edits.is_empty() || edits.undo.iter().chain(&edits.redo).any(|e| matches!(&e.step, StepRecord::Text(_)));
-    if !has_slots && (edits.next_instance_id > 0 || any_mark_has_instance || any_restore_has_instance || any_text) {
+    let any_box = !edits.box_edits.is_empty() || edits.undo.iter().chain(&edits.redo).any(|e| matches!(&e.step, StepRecord::PageBox(_)));
+    if !has_slots && (edits.next_instance_id > 0 || any_mark_has_instance || any_restore_has_instance || any_text || any_box) {
         return Err(bad("partial slot instances"));
     }
     if !has_slots {
@@ -169,6 +171,19 @@ fn validate_instances(edits: &EditsRecord, length: u64) -> Result<(), RecordErro
                     _ => return Err(bad("a text edit instance disagrees with its page")),
                 }
             }
+            StepRecord::PageBox(step) => {
+                for it in &step.items {
+                    let raw = it.instance.get();
+                    if raw > MAX_INSTANCE_ID {
+                        return Err(bad("a page-box instance out of range"));
+                    }
+                    max_id = max_id.max(raw);
+                    match index.origin_of(raw) {
+                        Some(origin) if origin == (it.source, it.page) => {}
+                        _ => return Err(bad("a page-box instance disagrees with its page")),
+                    }
+                }
+            }
             _ => {}
         }
     }
@@ -181,6 +196,17 @@ fn validate_instances(edits: &EditsRecord, length: u64) -> Result<(), RecordErro
         match index.origin_of(raw) {
             Some(origin) if origin == (rec.source, rec.page) => {}
             _ => return Err(bad("a text edit instance disagrees with its page")),
+        }
+    }
+    for rec in &edits.box_edits {
+        let raw = rec.instance.get();
+        if raw > MAX_INSTANCE_ID {
+            return Err(bad("a page-box instance out of range"));
+        }
+        max_id = max_id.max(raw);
+        match index.origin_of(raw) {
+            Some(origin) if origin == (rec.source, rec.page) => {}
+            _ => return Err(bad("a page-box instance disagrees with its page")),
         }
     }
     validate_text_history(edits)?;
@@ -197,27 +223,48 @@ fn validate_instances(edits: &EditsRecord, length: u64) -> Result<(), RecordErro
 }
 
 /// Validates that every `StepRecord::Text` transition in `undo` and `redo` is consistent with live `text_edits`
-/// (SF2): walking each stack in execution order (newest first) must find `current == step.before`, `before != after`,
-/// consistent `original_hash` per `(instance, block_id)`, and live count/bytes within bounds.
+/// (SF2 + Astra M5 B13): walking each stack in execution order (newest first) must find full `(text, style)` matching
+/// `step.before`/`before_style`, at least one of text or style changing (so legitimate style-only edits pass!),
+/// consistent `original_hash` and `added_rect` per `(instance, block_id)`, and live count/bytes (including style
+/// heap allocations) within bounds.
 fn validate_text_history(edits: &EditsRecord) -> Result<(), RecordError> {
+    use recto_core::text_edit::TextStyleOverride;
     let bad = RecordError::Damaged;
     let has_text_steps = edits.undo.iter().chain(&edits.redo).any(|e| matches!(e.step, StepRecord::Text(_)));
     if !has_text_steps {
         return Ok(());
     }
-    let mut base_live: std::collections::HashMap<(instances::PageInstanceId, &str), &str> = std::collections::HashMap::with_capacity(edits.text_edits.len());
+    type LiveVal<'a> = (&'a str, TextStyleOverride);
+    let mut base_live: std::collections::HashMap<(instances::PageInstanceId, &str), LiveVal<'_>> =
+        std::collections::HashMap::with_capacity(edits.text_edits.len());
     let mut hashes: std::collections::HashMap<(instances::PageInstanceId, &str), &str> = std::collections::HashMap::with_capacity(edits.text_edits.len());
+    let mut added_rects: std::collections::HashMap<(instances::PageInstanceId, &str), Option<[i32; 4]>> =
+        std::collections::HashMap::with_capacity(edits.text_edits.len());
     let mut base_bytes = 0usize;
     for rec in &edits.text_edits {
+        let style = TextStyleOverride {
+            font: rec.font.clone(),
+            font_size_tenths: rec.font_size_tenths,
+            color_rgb: rec.color_rgb,
+        };
+        if !style.is_valid() {
+            return Err(bad("invalid style in live text edit"));
+        }
         let key = (rec.instance, rec.block_id.as_str());
         if let Some(&prev_hash) = hashes.get(&key)
             && prev_hash != rec.original_hash.as_str()
         {
             return Err(bad("text edit anchor hash disagrees"));
         }
+        if let Some(&prev_rect) = added_rects.get(&key)
+            && prev_rect != rec.added_rect
+        {
+            return Err(bad("added text box geometry disagrees"));
+        }
         hashes.insert(key, rec.original_hash.as_str());
-        base_live.insert(key, rec.new_text.as_str());
-        base_bytes = base_bytes.saturating_add(rec.new_text.len());
+        added_rects.insert(key, rec.added_rect);
+        base_bytes = base_bytes.saturating_add(rec.new_text.len() + style.heap_bytes());
+        base_live.insert(key, (rec.new_text.as_str(), style));
     }
     for stack in [&edits.undo, &edits.redo] {
         let mut live = base_live.clone();
@@ -226,7 +273,23 @@ fn validate_text_history(edits: &EditsRecord) -> Result<(), RecordError> {
             let StepRecord::Text(step) = &entry.step else {
                 continue;
             };
-            if step.before == step.after {
+            let before_style = TextStyleOverride {
+                font: step.before_font.clone(),
+                font_size_tenths: step.before_font_size_tenths,
+                color_rgb: step.before_color_rgb,
+            };
+            let after_style = TextStyleOverride {
+                font: step.after_font.clone(),
+                font_size_tenths: step.after_font_size_tenths,
+                color_rgb: step.after_color_rgb,
+            };
+            if !before_style.is_valid() || !after_style.is_valid() {
+                return Err(bad("invalid style in text edit history"));
+            }
+            if (step.before.is_none() && !before_style.is_empty()) || (step.after.is_none() && !after_style.is_empty()) {
+                return Err(bad("style present on empty text state in history"));
+            }
+            if step.before == step.after && before_style == after_style {
                 return Err(bad("no-op text edit step in history"));
             }
             let key = (step.instance, step.block_id.as_str());
@@ -237,23 +300,34 @@ fn validate_text_history(edits: &EditsRecord) -> Result<(), RecordError> {
             } else {
                 hashes.insert(key, step.original_hash.as_str());
             }
-            let current = live.get(&key).copied();
-            if current != step.before.as_deref() {
+            if let Some(&prev_rect) = added_rects.get(&key) {
+                if prev_rect != step.added_rect {
+                    return Err(bad("text edit history added_rect disagrees"));
+                }
+            } else {
+                added_rects.insert(key, step.added_rect);
+            }
+            if let Some(rect) = step.added_rect
+                && (!recto_core::text_edit::is_added_block_id(&step.block_id)
+                    || step.original_hash != "0000000000000000"
+                    || rect[0] >= rect[2]
+                    || rect[1] >= rect[3])
+            {
+                return Err(bad("invalid added text box step in history"));
+            }
+            let expected_before = step.before.as_deref().map(|t| (t, &before_style));
+            let current = live.get(&key).map(|(t, s)| (*t, s));
+            if current != expected_before {
                 return Err(bad("text edit history disagrees with live state"));
             }
-            if let Some(old) = current {
-                bytes = bytes.saturating_sub(old.len());
+            if let Some((old_text, old_style)) = live.remove(&key) {
+                bytes = bytes.saturating_sub(old_text.len() + old_style.heap_bytes());
             }
-            match step.after.as_deref() {
-                Some(next) => {
-                    live.insert(key, next);
-                    bytes = bytes.saturating_add(next.len());
-                    if live.len() > crate::edit::text::MAX_TEXT_EDITS || bytes > crate::edit::text::MAX_TOTAL_TEXT_EDIT_BYTES {
-                        return Err(bad("text edit history exceeds cap"));
-                    }
-                }
-                None => {
-                    live.remove(&key);
+            if let Some(next) = step.after.as_deref() {
+                bytes = bytes.saturating_add(next.len() + after_style.heap_bytes());
+                live.insert(key, (next, after_style));
+                if live.len() > crate::edit::text::MAX_TEXT_EDITS || bytes > crate::edit::text::MAX_TOTAL_TEXT_EDIT_BYTES {
+                    return Err(bad("text edit history exceeds cap"));
                 }
             }
         }
@@ -303,6 +377,13 @@ pub fn validate_edits(edits: &EditsRecord) -> Result<(), RecordError> {
             StepRecord::Text(step) => {
                 held_bytes = held_bytes.saturating_add(crate::edit::text::step_record_held_bytes(step));
             }
+            StepRecord::PageBox(step) => {
+                held_bytes = held_bytes.saturating_add(
+                    (size_of::<crate::edit::page_box::PageBoxEditRecord>() as u64)
+                        .saturating_mul(step.items.len() as u64)
+                        .saturating_add(32),
+                );
+            }
             _ => {}
         }
     }
@@ -311,6 +392,20 @@ pub fn validate_edits(edits: &EditsRecord) -> Result<(), RecordError> {
     }
     if !crate::edit::text::records_fit(&edits.text_edits, edits.file_pages, &edits.added) {
         return Err(bad("a text edit out of range"));
+    }
+    if !crate::edit::page_box::validate_box_records(
+        &edits.box_edits,
+        &edits.undo,
+        &edits.redo,
+        edits.file_pages,
+        &edits.added,
+        if edits.next_instance_id == 0 {
+            MAX_INSTANCE_ID
+        } else {
+            edits.next_instance_id
+        },
+    ) {
+        return Err(bad("a page-box edit out of range"));
     }
     if !MarkRecord::all_fit(&edits.marks, edits.file_pages, &edits.added) {
         return Err(bad("a highlight out of range"));

@@ -37,12 +37,14 @@ fn detects_running_header_and_body_and_replaces_true_operators() {
             original_hash: blocks[0].original_hash,
             new_text: "Quarterly Summary 2027".into(),
             style: TextStyleOverride::default(),
+            added_rect: None,
         },
         TextReplacement {
             block_id: blocks[1].id.clone(),
             original_hash: blocks[1].original_hash,
             new_text: "Updated shorter body text that reflows cleanly.".into(),
             style: TextStyleOverride::default(),
+            added_rect: None,
         },
     ];
     let map = reader.page_map().expect("map");
@@ -94,6 +96,7 @@ fn overflow_is_detected_and_blocks_rewrite_without_shrinking_or_overlapping() {
         original_hash: body.original_hash,
         new_text: long_text,
         style: TextStyleOverride::default(),
+        added_rect: None,
     }];
     let err = apply_page_text_edits(&reader, 0, &repl, |_| Ok::<_, ()>((999, 0)), |()| TextEditError::UnreadablePage).unwrap_err();
     assert!(matches!(err, TextEditError::Overflow { .. }), "expected Overflow, got {err:?}");
@@ -117,6 +120,7 @@ fn deleting_block_and_char_range_reflow_work_cleanly() {
         original_hash: blocks[0].original_hash,
         new_text: String::new(),
         style: TextStyleOverride::default(),
+        added_rect: None,
     }];
     lopdf::rewrite_atomically(&reader, AppendDestination::NewFile(&out), RewriteOptions::new(), |changes| {
         let updated = apply_page_text_edits(
@@ -161,6 +165,7 @@ fn missing_glyphs_embed_subsetted_fallback_font_with_tounicode_roundtrip() {
         original_hash: target.original_hash,
         new_text: unicode_text.into(),
         style: TextStyleOverride::default(),
+        added_rect: None,
     }];
     lopdf::rewrite_atomically(&reader, AppendDestination::NewFile(&out), RewriteOptions::new(), |changes| {
         let updated = apply_page_text_edits(
@@ -192,6 +197,7 @@ fn missing_glyphs_embed_subsetted_fallback_font_with_tounicode_roundtrip() {
         original_hash: after[0].original_hash,
         new_text: second_text.into(),
         style: TextStyleOverride::default(),
+        added_rect: None,
     }];
     lopdf::rewrite_atomically(&reread, AppendDestination::NewFile(&out2), RewriteOptions::new(), |changes| {
         let updated = apply_page_text_edits(
@@ -253,6 +259,7 @@ fn single_bt_multi_block_page_splices_cleanly_without_corrupting_siblings() {
         original_hash: blocks[0].original_hash,
         new_text: "Edited top.".into(),
         style: TextStyleOverride::default(),
+        added_rect: None,
     }];
     lopdf::rewrite_atomically(&reader, AppendDestination::NewFile(&out), RewriteOptions::new(), |changes| {
         let updated = apply_page_text_edits(
@@ -316,12 +323,14 @@ fn save_pipeline_forces_rewrite_and_preserves_text_edits_on_own_and_imported_pag
         original_hash: main_blocks[0].original_hash,
         new_text: "Saved Header 2027".into(),
         style: TextStyleOverride::default(),
+        added_rect: None,
     }];
     let repl_added = [TextReplacement {
         block_id: added_blocks[0].id.clone(),
         original_hash: added_blocks[0].original_hash,
         new_text: "Imported Ω Header".into(),
         style: TextStyleOverride::default(),
+        added_rect: None,
     }];
     let page_refs = [
         PageRef {
@@ -359,6 +368,7 @@ fn save_pipeline_forces_rewrite_and_preserves_text_edits_on_own_and_imported_pag
         highlights: &[],
         highlights_gone: &[],
         text_edits: &text_edits,
+        box_edits: &[],
     };
 
     // Control-level caller (`may_rewrite() == false`) MUST be refused!
@@ -399,6 +409,7 @@ fn editing_visible_block_preserves_refused_ocr_sibling_in_same_bt() {
         original_hash: visible.original_hash,
         new_text: "Updated Heading".into(),
         style: TextStyleOverride::default(),
+        added_rect: None,
     }];
     let text_edits = vec![PageTextEdit {
         position: 0,
@@ -418,6 +429,7 @@ fn editing_visible_block_preserves_refused_ocr_sibling_in_same_bt() {
         highlights: &[],
         highlights_gone: &[],
         text_edits: &text_edits,
+        box_edits: &[],
     };
     struct Allow;
     impl crate::save::SaveHooks for Allow {
@@ -454,6 +466,7 @@ fn translated_ctm_and_persistent_state_across_bt_survive_rewrite() {
         original_hash: first.original_hash,
         new_text: "Replaced Line".into(),
         style: TextStyleOverride::default(),
+        added_rect: None,
     }];
     let text_edits = vec![PageTextEdit {
         position: 0,
@@ -473,6 +486,7 @@ fn translated_ctm_and_persistent_state_across_bt_survive_rewrite() {
         highlights: &[],
         highlights_gone: &[],
         text_edits: &text_edits,
+        box_edits: &[],
     };
     struct Allow;
     impl crate::save::SaveHooks for Allow {
@@ -604,6 +618,7 @@ fn hostile_bounds_symbol_font_actual_text_narrow_page_and_inherited_imported_res
         original_hash: hi.original_hash,
         new_text: "Ω".into(),
         style: TextStyleOverride::default(),
+        added_rect: None,
     }];
     let text_edits = vec![PageTextEdit {
         position: 1,
@@ -633,6 +648,7 @@ fn hostile_bounds_symbol_font_actual_text_narrow_page_and_inherited_imported_res
         highlights: &[],
         highlights_gone: &[],
         text_edits: &text_edits,
+        box_edits: &[],
     };
     struct Allow;
     impl crate::save::SaveHooks for Allow {
@@ -691,6 +707,7 @@ fn round2_gstate_own_inherited_resources_b9_preview_b10_fonts_and_sf5_properties
         original_hash: blocks[3].original_hash,
         new_text: "Still visible!".into(),
         style: TextStyleOverride::default(),
+        added_rect: None,
     }];
     lopdf::rewrite_atomically(&r, AppendDestination::NewFile(&out_gstate), RewriteOptions::new(), |changes| {
         let updated = apply_page_text_edits(&r, 0, &repl, |obj| changes.add_object(obj), |e| TextEditError::RewriteFailed(format!("{e:?}")))
@@ -734,6 +751,7 @@ fn round2_gstate_own_inherited_resources_b9_preview_b10_fonts_and_sf5_properties
         original_hash: inh_blocks[0].original_hash,
         new_text: "Ω".into(),
         style: TextStyleOverride::default(),
+        added_rect: None,
     }];
     let text_edits = [PageTextEdit {
         // Reordering page 2 before page 1 places edited original page 0 at output position 1 and forces `new_tree = Some(...)`!
@@ -760,6 +778,7 @@ fn round2_gstate_own_inherited_resources_b9_preview_b10_fonts_and_sf5_properties
         highlights: &[],
         highlights_gone: &[],
         text_edits: &text_edits,
+        box_edits: &[],
     };
     struct Allow;
     impl crate::save::SaveHooks for Allow {
@@ -905,6 +924,7 @@ fn round2_gstate_own_inherited_resources_b9_preview_b10_fonts_and_sf5_properties
         original_hash: b3[4].original_hash,
         new_text: "DCBA".into(),
         style: TextStyleOverride::default(),
+        added_rect: None,
     }];
     lopdf::rewrite_atomically(&r3, AppendDestination::NewFile(&out_scaled), RewriteOptions::new(), |changes| {
         let updated = apply_page_text_edits(
@@ -1047,6 +1067,7 @@ fn round2_gstate_own_inherited_resources_b9_preview_b10_fonts_and_sf5_properties
         original_hash: trail_blk.original_hash,
         new_text: "EditedColor".into(),
         style: TextStyleOverride::default(),
+        added_rect: None,
     }];
     lopdf::rewrite_atomically(&r5, AppendDestination::NewFile(&out_r5), RewriteOptions::new(), |changes| {
         let updated = apply_page_text_edits(
@@ -1121,6 +1142,7 @@ fn round2_gstate_own_inherited_resources_b9_preview_b10_fonts_and_sf5_properties
         original_hash: spot_to_gray.original_hash,
         new_text: "EditedGray".into(),
         style: TextStyleOverride::default(),
+        added_rect: None,
     }];
     lopdf::rewrite_atomically(&r6, AppendDestination::NewFile(&out_r6), RewriteOptions::new(), |changes| {
         let updated = apply_page_text_edits(
@@ -1350,6 +1372,7 @@ fn round2_gstate_own_inherited_resources_b9_preview_b10_fonts_and_sf5_properties
         original_hash: lead15.original_hash,
         new_text: "ɣ\nŮ".into(),
         style: TextStyleOverride::default(),
+        added_rect: None,
     }];
     lopdf::rewrite_atomically(&r8, AppendDestination::NewFile(&out_r9), RewriteOptions::new(), |changes| {
         let updated = apply_page_text_edits(

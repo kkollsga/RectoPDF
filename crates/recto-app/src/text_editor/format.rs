@@ -12,14 +12,32 @@ use serde::Serialize;
 /// Maximum fonts a user may explicitly stage into the page's in-session font picker.
 const MAX_ADDED_FONTS: usize = 16;
 
-/// Editorial colour swatches offered in the sidebar Text formatting strip (Rust-decided).
+/// Modern 4×4 rainbow editorial colour palette offered in the sidebar Text colour popover (Rust-decided).
+/// Row 1: Neutrals (Ink → Graphite → Cool Gray → White)
+/// Row 2: Warm spectrum (Crimson → Tangerine → Amber → Gold)
+/// Row 3: Cool spectrum (Emerald → Teal → Sky → Cobalt)
+/// Row 4: Deep & vivid accents (Indigo → Violet → Fuchsia → Rose)
 pub const COLOR_SWATCHES: &[(u32, &str, &str)] = &[
-    (0x11_11_11, "#111111", "Black"),
-    (0x4B_55_63, "#4B5563", "Slate"),
-    (0xDC_26_26, "#DC2626", "Red"),
-    (0x25_63_EB, "#2563EB", "Blue"),
-    (0x16_A3_4A, "#16A34A", "Green"),
+    // Row 1 — Neutrals
+    (0x11_18_27, "#111827", "Ink"),
+    (0x4B_55_63, "#4B5563", "Graphite"),
+    (0x9C_A3_AF, "#9CA3AF", "Cool Gray"),
+    (0xFF_FF_FF, "#FFFFFF", "White"),
+    // Row 2 — Warm spectrum
+    (0xDC_26_26, "#DC2626", "Crimson"),
+    (0xEA_58_0C, "#EA580C", "Tangerine"),
     (0xD9_77_06, "#D97706", "Amber"),
+    (0xEA_B3_08, "#EAB308", "Gold"),
+    // Row 3 — Cool spectrum
+    (0x16_A3_4A, "#16A34A", "Emerald"),
+    (0x0D_94_88, "#0D9488", "Teal"),
+    (0x02_84_C7, "#0284C7", "Sky"),
+    (0x25_63_EB, "#2563EB", "Cobalt"),
+    // Row 4 — Deep & vivid accents
+    (0x4F_46_E5, "#4F46E5", "Indigo"),
+    (0x7C_3A_ED, "#7C3AED", "Violet"),
+    (0xC0_26_D3, "#C026D3", "Fuchsia"),
+    (0xE1_1D_48, "#E11D48", "Rose"),
 ];
 
 /// One font option in the sidebar Font menu or "Add Font to PDF…" submenu.
@@ -46,6 +64,8 @@ pub struct FormatLabels {
     pub add_font_label: String,
     pub size_down_help: String,
     pub size_up_help: String,
+    pub add_box_label: String,
+    pub place_box_mode: bool,
 }
 
 /// Complete Rust-decided view model for the Text formatting controls inside the Edit Mode sidebar card.
@@ -98,7 +118,7 @@ fn format_pt_label(pt: f32) -> String {
 
 /// Builds the complete [`TextFormatView`] from the inspected page context, active draft, and session-added fonts.
 #[must_use]
-pub(super) fn build_format_view(ctx: Option<&LivePageContext>, draft: Option<&ActiveDraft>, added_fonts: &[String]) -> TextFormatView {
+pub(super) fn build_format_view(ctx: Option<&LivePageContext>, draft: Option<&ActiveDraft>, added_fonts: &[String], place_box_mode: bool) -> TextFormatView {
     let mut available_fonts: Vec<FontOption> = ctx
         .map(|c| {
             c.available_fonts()
@@ -141,7 +161,12 @@ pub(super) fn build_format_view(ctx: Option<&LivePageContext>, draft: Option<&Ac
 
     let (enabled, has_draft, selected_font, selected_font_label, font_size, color_rgb) = match (ctx, draft) {
         (Some(c), Some(d)) => {
-            let block = c.block(&d.block_id);
+            let default_style = TextStyleOverride::default();
+            let synthetic = d
+                .added_rect
+                .and_then(|r| c.added_box_block(&d.block_id, r, &default_style).ok())
+                .map(|(b, _)| b);
+            let block = synthetic.as_ref().or_else(|| c.block(&d.block_id));
             let orig_font_id = block.map(|b| String::from_utf8_lossy(&b.style.font_name).into_owned()).unwrap_or_default();
             let sel_font = d.style_override.font.clone().unwrap_or(orig_font_id);
             let sel_label = available_fonts
@@ -153,7 +178,7 @@ pub(super) fn build_format_view(ctx: Option<&LivePageContext>, draft: Option<&Ac
                 .unwrap_or_else(|| sel_font.clone());
             let base_sz = block.map_or(12.0, |b| b.style.font_size);
             let sz = d.style_override.font_size().unwrap_or(base_sz);
-            let base_rgb = block.map_or(0x11_11_11, |b| text_color_rgb(b.style.color));
+            let base_rgb = block.map_or(0x11_18_27, |b| text_color_rgb(b.style.color));
             let rgb = d.style_override.color_rgb.unwrap_or(base_rgb);
             (d.committing.is_none(), true, sel_font, sel_label, sz, rgb)
         }
@@ -162,7 +187,7 @@ pub(super) fn build_format_view(ctx: Option<&LivePageContext>, draft: Option<&Ac
                 .first()
                 .map(|f| (f.id.clone(), f.label.clone()))
                 .unwrap_or_else(|| (String::new(), "Embedded Font".to_owned()));
-            (false, false, first_id, first_label, 12.0, 0x11_11_11)
+            (false, false, first_id, first_label, 12.0, 0x11_18_27)
         }
     };
 
@@ -197,6 +222,12 @@ pub(super) fn build_format_view(ctx: Option<&LivePageContext>, draft: Option<&Ac
             add_font_label: "Add Font to PDF…".to_owned(),
             size_down_help: "Decrease font size".to_owned(),
             size_up_help: "Increase font size".to_owned(),
+            add_box_label: if place_box_mode {
+                "Click or drag on page…".to_owned()
+            } else {
+                "+ Text Box".to_owned()
+            },
+            place_box_mode,
         },
     }
 }
@@ -205,8 +236,8 @@ fn is_close_swatch(actual: u32, swatch: u32) -> bool {
     if actual == swatch {
         return true;
     }
-    // Treat pure PDF black (#000000) as matching our Black (#111111) ink swatch.
-    swatch == 0x11_11_11 && actual <= 0x18_18_18 && {
+    // Treat pure PDF black (#000000..#181818) as matching our Ink (#111827) swatch.
+    swatch == 0x11_18_27 && actual <= 0x18_18_18 && {
         let r = (actual >> 16) & 0xFF;
         let g = (actual >> 8) & 0xFF;
         let b = actual & 0xFF;
@@ -259,7 +290,12 @@ pub(super) fn apply_format_op(st: &mut EditorState, op: &str, text: &str, flags:
         return TextActionOutcome::None;
     }
     let dctx = std::sync::Arc::clone(&draft.ctx);
-    let Some(block) = dctx.block(&draft.block_id) else {
+    let default_style = TextStyleOverride::default();
+    let synthetic = draft
+        .added_rect
+        .and_then(|r| dctx.added_box_block(&draft.block_id, r, &default_style).ok())
+        .map(|(b, _)| b);
+    let Some(block) = synthetic.as_ref().or_else(|| dctx.block(&draft.block_id)) else {
         return TextActionOutcome::None;
     };
 

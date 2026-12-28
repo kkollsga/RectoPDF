@@ -40,6 +40,11 @@ pub struct PageBox {
     pub height: f32,
 }
 
+/// Marks a single page's size unknown so the renderer re-queries it (used when a box-edit override changes page dimensions).
+pub(crate) fn forget_page(layout: &mut PageLayout, page: u32) {
+    layout.known.remove(&page);
+}
+
 fn swap(size: PageBox) -> PageBox {
     PageBox {
         width: size.height,

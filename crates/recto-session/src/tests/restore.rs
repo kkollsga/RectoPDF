@@ -74,6 +74,7 @@ fn a_session_comes_back_whole_from_its_record_and_journals() {
         paper: Some(Paper::Warm),
         sidebar_hidden: true,
         agent_icon_hidden: true,
+        page_grid: false,
     });
     let mut files = HashMap::new();
     write_journal(&mut s, &mut files);

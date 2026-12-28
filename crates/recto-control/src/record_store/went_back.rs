@@ -239,7 +239,7 @@ pub(super) fn take_earlier(
 ) {
     let of_two = |read: &JournalRead| {
         let newer_v = read.parsed.header.version >= record::MARKED_JOURNAL_VERSION;
-        let older_v = read.parsed.header.version < record::TEXT_EDIT_JOURNAL_VERSION;
+        let older_v = read.parsed.header.version < record::PAGE_BOX_JOURNAL_VERSION;
         (newer_v && newer_key(&read.name).is_some()) || (older_v && older_key(&read.name).is_some())
     };
     if set_aside.is_empty() && !unclaimed.iter().any(of_two) {
@@ -267,7 +267,7 @@ pub(super) fn take_earlier(
     while at_read < unclaimed.len() {
         let read = &unclaimed[at_read];
         let newer_v = read.parsed.header.version >= record::MARKED_JOURNAL_VERSION;
-        let older_v = read.parsed.header.version < record::TEXT_EDIT_JOURNAL_VERSION;
+        let older_v = read.parsed.header.version < record::PAGE_BOX_JOURNAL_VERSION;
         let newer = newer_key(&read.name).filter(|_| newer_v).and_then(|key| older_tabs.get(key).copied());
         let older = older_key(&read.name).filter(|_| older_v).and_then(|key| newer_tabs.get(key).copied());
         match newer.or(older).filter(|at| !done.contains(at)) {

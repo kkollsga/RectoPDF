@@ -598,50 +598,85 @@ pub fn execute<A: SessionAccess>(access: &A, actor: Actor, command: &Command, ev
     if command.route() == Runs::Record {
         return execute_held(access, actor, command, events);
     }
-    // A protected document the person opened with its password gives an agent nothing read from it: agent report §5.5. Closing it, tapping its row or asking where it is reads nothing of it, and what they answer leaves it out and says why. Asked before the tab is touched, woken or held.
-    // Whose document it reads is the command's to say ([`commands::Cmd::ABOUT`]): Find's is the document being read, though it names no tab.
-    if let Some(selector) = command.about()
-        && !command.protected_ok()
-        && !actor.sees_protected()
-        && access.with(|s| select(s, selector).is_ok_and(|id| s.tabs().withheld_from_agents(id)))
-    {
-        return Err(protected_refusal());
-    }
-    // What starts from where a tab is, an agent can't do while that place follows a protected document's (S2's round): [`place`].
-    // Asked of the session only for an agent's command that starts from a place, so no other takes a lock more.
-    if let Some(selector) = command.about()
-        && command.starts_from() != commands::FromPlace::No
-        && !actor.sees_protected()
-        && access.with(|s| select(s, selector).is_ok_and(|id| place::refuses(s, actor, command.starts_from(), id)))
-    {
-        return Err(place::place_withheld_refusal());
-    }
-    // A command about a tab is someone working on it, so it doesn't go dormant from under them, and what it reads is there to read. Every route's through here.
-    let held = command.tab_selector().and_then(|selector| {
-        access.with(|s| {
-            let id = select(s, selector).ok()?;
-            // Its edits' list, if it's asleep, is read back from its journal: a bounded private file in the app's own state folder, never the PDF or its
-            // volume, so it's read here, on whatever thread runs this, the window's session thread included, as that thread's own taps, opens and edits
-            // always have (coordinator, 2026-11-13).
-            let awake = s.sleeper().wake_list(id);
-            s.sleeper().touch(id);
-            s.dormancy_mut().hold(id);
-            Some((id, awake))
-        })
-    });
+    // Resolve, authorize, check place-withholding, wake, and hold tabs in ONE atomic session critical section so a
+    // concurrent active-tab switch can never redirect an authorized agent command onto a protected tab (Astra M5 B11).
+    let extra_tab = match command {
+        Command::Edit(commands::Edit::PageTransfer(t)) => Some(&t.from),
+        _ => None,
+    };
+    let (held_ids, all_awake, primary_id, extra_id, about_id) = access.with(|s| {
+        // Propagate required tab-selector errors immediately on `Runs::Session` (no `.ok()` swallowing
+        // `AmbiguousTab` / `NoSuchTab`) so an ambiguous name can NEVER skip authorization and later resolve
+        // uniquely to a protected tab (Astra M5 B11 Round 3).
+        let resolve_sel = |sel: Option<&TabRef>, required: bool| -> Result<Option<TabId>, AgentError> {
+            match sel {
+                Some(r) => match select(s, r) {
+                    Ok(id) => Ok(Some(id)),
+                    // Dynamic selectors (`Active`, `Name`) MUST fail closed immediately so an ambiguous/missing
+                    // name can never skip authorization and later resolve to a protected tab; already-pinned
+                    // `TabRef::Id(_)` cannot redirect and preserves per-command prerequisite errors.
+                    Err(err) if required && !matches!(r, TabRef::Id(_)) => Err(err),
+                    Err(_) => Ok(None),
+                },
+                None => Ok(None),
+            }
+        };
+        let is_session = command.route() == Runs::Session;
+        let primary_id = resolve_sel(command.tab_selector(), is_session)?;
+        let extra_id = resolve_sel(extra_tab, is_session)?;
+        let about_id = if command.about() == command.tab_selector() {
+            primary_id
+        } else {
+            resolve_sel(command.about(), false)?
+        };
+        // A protected document the person opened with its password gives an agent nothing read from it: agent report §5.5.
+        // Asked before any tab is touched, woken, or held.
+        if !command.protected_ok() && !actor.sees_protected() {
+            for id in [about_id, primary_id, extra_id].into_iter().flatten() {
+                if s.tabs().withheld_from_agents(id) {
+                    return Err(protected_refusal());
+                }
+            }
+        }
+        // What starts from where a tab is, an agent can't do while that place follows a protected document's (S2's round): [`place`].
+        if command.starts_from() != commands::FromPlace::No
+            && !actor.sees_protected()
+            && about_id.is_some_and(|id| place::refuses(s, actor, command.starts_from(), id))
+        {
+            return Err(place::place_withheld_refusal());
+        }
+        // Hold every resolved tab awake for the lifetime of the command so neither goes dormant mid-operation.
+        let mut ids = Vec::with_capacity(2);
+        let mut ok = true;
+        for id in [primary_id, extra_id].into_iter().flatten() {
+            if !ids.contains(&id) {
+                let awake = s.sleeper().wake_list(id);
+                s.sleeper().touch(id);
+                s.dormancy_mut().hold(id);
+                ok &= awake;
+                ids.push(id);
+            }
+        }
+        Ok((ids, ok, primary_id, extra_id, about_id))
+    })?;
+    let bound_command = commands::bind_command_tabs(command, primary_id, extra_id, about_id);
     // Its edits say what's on its pages, and they can't be read just now: anything that reads a page says so, rather than that there's no such page (review).
-    let result = match held {
-        Some((_, false)) if command.reads_pages() => Err(AgentError::new(
+    let result = if !all_awake && command.reads_pages() {
+        Err(AgentError::new(
             Code::lower(recto_session::SessionError::EditsUnreadable.code()),
             recto_session::SessionError::EditsUnreadable.message(),
             exit::FAILED,
         )
-        .then("`recto discard` gives up on them, and `recto session show` says what's known of them.")),
-        _ => execute_held(access, actor, command, events),
+        .then("`recto discard` gives up on them, and `recto session show` says what's known of them."))
+    } else {
+        execute_held(access, actor, bound_command.as_ref(), events)
     };
-    let held = held.map(|(id, _)| id);
-    if let Some(id) = held {
-        access.with(|s| s.sleeper().let_go(id));
+    if !held_ids.is_empty() {
+        access.with(|s| {
+            for id in held_ids {
+                s.sleeper().let_go(id);
+            }
+        });
     }
     result
 }
@@ -1891,7 +1926,8 @@ mod tests {
                 agent_icon: None,
                 zoom: None,
                 layout: None,
-                tab: None
+                tab: None,
+                grid: None,
             })
             .access(),
             Access::At(Level::ReadOnly)
@@ -1903,7 +1939,8 @@ mod tests {
                 agent_icon: None,
                 zoom: None,
                 layout: None,
-                tab: None
+                tab: None,
+                grid: None,
             })
             .access(),
             Access::At(Level::Control)
@@ -1915,7 +1952,8 @@ mod tests {
                 agent_icon: None,
                 zoom: None,
                 layout: None,
-                tab: None
+                tab: None,
+                grid: None,
             })
             .access(),
             Access::At(Level::Control)

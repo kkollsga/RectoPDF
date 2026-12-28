@@ -307,7 +307,7 @@
 {"cmd":"Budget"}
   refused cmd=unknown code=bad_command
 {"cmd":"view"}
-  reply {"cmd":"view","data":{"agent_icon":true,"layout":"single","paper":"auto","papers":["white","warm","dark"],"sidebar":true},"ok":true,"v":1}
+  reply {"cmd":"view","data":{"agent_icon":true,"grid":false,"layout":"single","paper":"auto","papers":["white","warm","dark"],"sidebar":true},"ok":true,"v":1}
   events 
   words "Paper: auto. Sidebar: shown. Agent icon: on. Layout: single."
 {"cmd":"view","paper":"warm","sidebar":"off","agent_icon":"off","zoom":"fit","layout":"two_up"}
@@ -317,35 +317,35 @@
 {"cmd":"view","paper":{}}
   refused cmd=unknown code=bad_command
 {"cmd":"view","paper":null}
-  reply {"cmd":"view","data":{"agent_icon":true,"layout":"single","paper":"auto","papers":["white","warm","dark"],"sidebar":true},"ok":true,"v":1}
+  reply {"cmd":"view","data":{"agent_icon":true,"grid":false,"layout":"single","paper":"auto","papers":["white","warm","dark"],"sidebar":true},"ok":true,"v":1}
   events 
   words "Paper: auto. Sidebar: shown. Agent icon: on. Layout: single."
 {"cmd":"view","sidebar":{}}
   refused cmd=unknown code=bad_command
 {"cmd":"view","sidebar":null}
-  reply {"cmd":"view","data":{"agent_icon":true,"layout":"single","paper":"auto","papers":["white","warm","dark"],"sidebar":true},"ok":true,"v":1}
+  reply {"cmd":"view","data":{"agent_icon":true,"grid":false,"layout":"single","paper":"auto","papers":["white","warm","dark"],"sidebar":true},"ok":true,"v":1}
   events 
   words "Paper: auto. Sidebar: shown. Agent icon: on. Layout: single."
 {"cmd":"view","agent_icon":{}}
   refused cmd=unknown code=bad_command
 {"cmd":"view","agent_icon":null}
-  reply {"cmd":"view","data":{"agent_icon":true,"layout":"single","paper":"auto","papers":["white","warm","dark"],"sidebar":true},"ok":true,"v":1}
+  reply {"cmd":"view","data":{"agent_icon":true,"grid":false,"layout":"single","paper":"auto","papers":["white","warm","dark"],"sidebar":true},"ok":true,"v":1}
   events 
   words "Paper: auto. Sidebar: shown. Agent icon: on. Layout: single."
 {"cmd":"view","zoom":{}}
   refused cmd=unknown code=bad_command
 {"cmd":"view","zoom":null}
-  reply {"cmd":"view","data":{"agent_icon":true,"layout":"single","paper":"auto","papers":["white","warm","dark"],"sidebar":true},"ok":true,"v":1}
+  reply {"cmd":"view","data":{"agent_icon":true,"grid":false,"layout":"single","paper":"auto","papers":["white","warm","dark"],"sidebar":true},"ok":true,"v":1}
   events 
   words "Paper: auto. Sidebar: shown. Agent icon: on. Layout: single."
 {"cmd":"view","layout":{}}
   refused cmd=unknown code=bad_command
 {"cmd":"view","layout":null}
-  reply {"cmd":"view","data":{"agent_icon":true,"layout":"single","paper":"auto","papers":["white","warm","dark"],"sidebar":true},"ok":true,"v":1}
+  reply {"cmd":"view","data":{"agent_icon":true,"grid":false,"layout":"single","paper":"auto","papers":["white","warm","dark"],"sidebar":true},"ok":true,"v":1}
   events 
   words "Paper: auto. Sidebar: shown. Agent icon: on. Layout: single."
 ["view"]
-  reply {"cmd":"view","data":{"agent_icon":true,"layout":"single","paper":"auto","papers":["white","warm","dark"],"sidebar":true},"ok":true,"v":1}
+  reply {"cmd":"view","data":{"agent_icon":true,"grid":false,"layout":"single","paper":"auto","papers":["white","warm","dark"],"sidebar":true},"ok":true,"v":1}
   events 
   words "Paper: auto. Sidebar: shown. Agent icon: on. Layout: single."
 ["view","warm","off","off","fit","two_up"]
@@ -2137,7 +2137,7 @@ null
   events 
   words ""
 {"cmd":"view","paper":"warm"}
-  reply {"cmd":"view","data":{"agent_icon":true,"layout":"single","paper":"warm","papers":["white","warm","dark"],"sidebar":true},"ok":true,"v":1}
+  reply {"cmd":"view","data":{"agent_icon":true,"grid":false,"layout":"single","paper":"warm","papers":["white","warm","dark"],"sidebar":true},"ok":true,"v":1}
   events {"event":"view_changed","paper":"warm","sidebar":true}
   words "Paper: warm. Sidebar: shown. Agent icon: on. Layout: single."
 {"cmd":"palette","run":true}
@@ -2324,3 +2324,27 @@ null
   refused cmd=unknown code=bad_command
 {"cmd":"text_edit_delete","page":1}
   refused cmd=unknown code=bad_command
+{"cmd":"page_box_info","page":1,"extra":1}
+  refused cmd=unknown code=bad_command
+{"cmd":"page_box","pages":"1","swap_orientation":true,"extra":1}
+  refused cmd=unknown code=bad_command
+{"cmd":"page_insert_image","path":"/d/photo.png","at":2,"fit":"median"}
+  reply {"cmd":"page_insert_image","error":{"candidates":[],"code":"edits_version_unknown","exit":1,"message":"Which version of this file these edits were made on isn't known, so saving them could put them on the wrong pages. Nothing was written, and your edits are kept.","next":"Tell the user: which version of the file these edits were made on isn't known, so they can't be saved, here or as a copy. The edits are kept until the user discards them."},"ok":false,"v":1}
+  events 
+  words ""
+{"cmd":"page_insert_image","path":"/d/photo.png","extra":1}
+  refused cmd=unknown code=bad_command
+{"cmd":"page_extract","pages":"1-2","out":"/d/out.pdf","replace":true,"extra":1}
+  refused cmd=unknown code=bad_command
+{"cmd":"page_transfer","from":"#1","pages":"1-2","extra":1}
+  refused cmd=unknown code=bad_command
+{"cmd":"text_edit_add","page":1,"rect":"72,620,420,720","text":"Hello","extra":1}
+  refused cmd=unknown code=bad_command
+{"cmd":"view","grid":"toggle"}
+  reply {"cmd":"view","data":{"agent_icon":true,"grid":true,"layout":"single","paper":"warm","papers":["white","warm","dark"],"sidebar":true},"ok":true,"v":1}
+  events {"event":"view_changed","paper":"warm","sidebar":true}
+  words "Paper: warm. Sidebar: shown. Agent icon: on. Layout: single."
+{"cmd":"edit_tool","tool":"crop"}
+  reply {"cmd":"edit_tool","data":{"changed":true,"edit_mode":true,"tool":"crop"},"ok":true,"v":1}
+  events 
+  words "Edit tool is now crop."

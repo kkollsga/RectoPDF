@@ -282,12 +282,40 @@ final class PageThumbTable: NSTableView {
     }
 }
 
-/// Virtualized sidebar thumbnail strip controller. All policy, selection, drag math, and Rust LRU limits live in Rust;
-/// host CGImage cache is strictly byte-bounded at 4 MiB so Rust (<= 4 MiB) + Host (<= 4 MiB) <= 8 MiB combined (Astra M2 B1).
-@MainActor final class PageThumbnailsPane: NSObject, NSTableViewDataSource, NSTableViewDelegate {
-    static let rowHeight: CGFloat = 132
-    static let maxEdgePx: UInt16 = 220
-    private static let maxHostImageBytes = 4 * 1024 * 1024
+/// Process-local drag authentication binding a local page-thumbnail drag session to its originating tab,
+/// map version, and a fresh random UUID nonce so external pasteboard strings can never forge a transfer (Astra M5 S7).
+@MainActor final class PageDragAuth {
+    static let shared = PageDragAuth()
+    private var active: (nonce: String, tab: UInt32, mapVersion: UInt64)?
+
+    func begin(tab: UInt32, mapVersion: UInt64) -> String {
+        let nonce = UUID().uuidString
+        active = (nonce, tab, mapVersion)
+        return "\(tab):\(mapVersion):\(nonce)"
+    }
+
+    func end() {
+        active = nil
+    }
+
+    func verify(_ raw: String) -> (tab: UInt32, mapVersion: UInt64)? {
+        guard let cur = active else { return nil }
+        let parts = raw.split(separator: ":")
+        guard parts.count >= 3,
+              let tab = UInt32(parts[0]),
+              let ver = UInt64(parts[1]),
+              String(parts[2]) == cur.nonce,
+              tab == cur.tab,
+              ver == cur.mapVersion
+        else { return nil }
+        return (tab, ver)
+    }
+}
+
+/// One shared byte-accounted host CGImage LRU (capped at 4 MiB so Rust ≤ 4 MiB + Host ≤ 4 MiB ≤ 8 MiB combined)
+/// reused by BOTH the sidebar thumbnail strip and the Central Page Overview Grid (Astra M5 S8).
+@MainActor final class SharedThumbImageCache {
+    static let maxHostImageBytes = 4 * 1024 * 1024
 
     private struct CachedImage {
         let image: CGImage
@@ -295,9 +323,71 @@ final class PageThumbTable: NSTableView {
         var tick: UInt64
     }
 
+    private var entries: [UInt64: CachedImage] = [:]
+    private(set) var totalBytes: Int = 0
+    private var tick: UInt64 = 0
+    var count: Int { entries.count }
+
+    func clear() {
+        entries.removeAll(keepingCapacity: false)
+        totalBytes = 0
+    }
+
+    func image(for row: PageThumbRow, onEvict: ((UInt64) -> Void)? = nil) -> CGImage? {
+        guard !row.isBlank, row.imageId != 0 else { return nil }
+        if var hit = entries[row.imageId] {
+            tick &+= 1
+            hit.tick = tick
+            entries[row.imageId] = hit
+            return hit.image
+        }
+        guard !row.bgra.isEmpty, row.widthPx > 0, row.heightPx > 0 else { return nil }
+        let w = Int(row.widthPx)
+        let h = Int(row.heightPx)
+        let bytes = w * h * 4
+        guard bytes <= Self.maxHostImageBytes, row.bgra.count >= bytes else { return nil }
+        let data = Data(row.bgra.prefix(bytes)) as CFData
+        guard let provider = CGDataProvider(data: data),
+              let cs = CGColorSpace(name: CGColorSpace.sRGB),
+              let img = CGImage(
+                  width: w,
+                  height: h,
+                  bitsPerComponent: 8,
+                  bitsPerPixel: 32,
+                  bytesPerRow: w * 4,
+                  space: cs,
+                  bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue),
+                  provider: provider,
+                  decode: nil,
+                  shouldInterpolate: true,
+                  intent: .defaultIntent
+              )
+        else { return nil }
+        while totalBytes + bytes > Self.maxHostImageBytes,
+              let oldest = entries.min(by: { $0.value.tick < $1.value.tick })?.key {
+            if let removed = entries.removeValue(forKey: oldest) {
+                totalBytes = max(totalBytes - removed.bytes, 0)
+            }
+            onEvict?(oldest)
+        }
+        tick &+= 1
+        entries[row.imageId] = CachedImage(image: img, bytes: bytes, tick: tick)
+        totalBytes += bytes
+        return img
+    }
+}
+
+/// Virtualized sidebar thumbnail strip controller. All policy, selection, drag math, and Rust LRU limits live in Rust;
+/// shares one 4 MiB host CGImage cache with PageGridPane so combined Rust + Host <= 8 MiB (Astra M2 B1 + M5 S8).
+@MainActor final class PageThumbnailsPane: NSObject, NSTableViewDataSource, NSTableViewDelegate {
+    static let rowHeight: CGFloat = 132
+    static let maxEdgePx: UInt16 = 220
+
     let scroll = NSScrollView()
     let table = PageThumbTable()
     let thumb = ThumbView()
+    let imageCache = SharedThumbImageCache()
+    var pausedForGrid = false
     private let core: AppCore
     var performAction: ((String) -> Void)?
     var canPerformAction: ((String) -> Bool)?
@@ -319,10 +409,6 @@ final class PageThumbTable: NSTableView {
         thumbGeneration: 0,
         version: 0
     )
-    /// Bounded host CGImage LRU keyed by Rust's monotonic `imageId`, capped at 4 MiB and cleared on generation/tab/visibility changes.
-    private var images: [UInt64: CachedImage] = [:]
-    private var imageBytes: Int = 0
-    private var imageTick: UInt64 = 0
     private var lastGeneration: UInt64 = 0
     private var lastTabId: UInt32 = 0
     private var contextPage: UInt32 = 0
@@ -348,7 +434,8 @@ final class PageThumbTable: NSTableView {
         table.dataSource = self
         table.delegate = self
         table.registerForDraggedTypes([PageThumbTable.internalDragType, .fileURL])
-        table.setDraggingSourceOperationMask(.move, forLocal: true)
+        // S7: Advertise BOTH `.move` (within-tab reorder) and `.copy` (cross-tab transfer onto sidebar tab row).
+        table.setDraggingSourceOperationMask([.move, .copy], forLocal: true)
 
         table.onFocusChanged = { [weak self] focused in
             MainActor.assumeIsolated {
@@ -390,40 +477,21 @@ final class PageThumbTable: NSTableView {
     }
 
     private func clearHostImages() {
-        images.removeAll(keepingCapacity: false)
-        imageBytes = 0
+        imageCache.clear()
         table.enumerateAvailableRowViews { [self] _, row in
             (table.view(atColumn: 0, row: row, makeIfNecessary: false) as? PageThumbCell)?.clearImage()
         }
     }
 
     private func imageFor(row: PageThumbRow) -> CGImage? {
-        guard !row.isBlank, row.imageId != 0 else { return nil }
-        if var hit = images[row.imageId] {
-            imageTick &+= 1
-            hit.tick = imageTick
-            images[row.imageId] = hit
-            return hit.image
-        }
-        guard !row.bgra.isEmpty, row.widthPx > 0, row.heightPx > 0 else { return nil }
-        let bytes = Int(row.widthPx) * Int(row.heightPx) * 4
-        guard bytes <= Self.maxHostImageBytes else { return nil }
-        guard let img = makeCGImage(bgra: row.bgra, width: Int(row.widthPx), height: Int(row.heightPx)) else { return nil }
-        while imageBytes + bytes > Self.maxHostImageBytes,
-              let oldest = images.min(by: { $0.value.tick < $1.value.tick })?.key {
-            if let removed = images.removeValue(forKey: oldest) {
-                imageBytes = max(imageBytes - removed.bytes, 0)
-            }
-            table.enumerateAvailableRowViews { [self] _, row in
-                if let cell = table.view(atColumn: 0, row: row, makeIfNecessary: false) as? PageThumbCell, cell.shownImageId == oldest {
+        imageCache.image(for: row) { [weak self] evictedId in
+            guard let self else { return }
+            self.table.enumerateAvailableRowViews { [self] _, r in
+                if let cell = self.table.view(atColumn: 0, row: r, makeIfNecessary: false) as? PageThumbCell, cell.shownImageId == evictedId {
                     cell.clearImage()
                 }
             }
         }
-        imageTick &+= 1
-        images[row.imageId] = CachedImage(image: img, bytes: bytes, tick: imageTick)
-        imageBytes += bytes
-        return img
     }
 
     func update() {
@@ -478,7 +546,7 @@ final class PageThumbTable: NSTableView {
 
     /// Pulls ONLY visible rows (bounded <= 64 by Rust) and paints cached BGRA bitmaps cleanly on main.
     func refreshVisibleCells() {
-        guard model.caps.thumbsVisible, model.pageCount > 0 else { return }
+        guard !pausedForGrid, model.caps.thumbsVisible, model.pageCount > 0 else { return }
         var visible = table.rows(in: table.visibleRect)
         if visible.length == 0 {
             visible = NSRange(location: 0, length: min(Int(model.pageCount), 8))
@@ -495,25 +563,6 @@ final class PageThumbTable: NSTableView {
                 cell.show(row: row, image: img, focused: model.focused)
             }
         }
-    }
-
-    private func makeCGImage(bgra: Data, width: Int, height: Int) -> CGImage? {
-        guard bgra.count == width * height * 4 else { return nil }
-        guard let provider = CGDataProvider(data: bgra as CFData) else { return nil }
-        let bitmapInfo = CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue)
-        return CGImage(
-            width: width,
-            height: height,
-            bitsPerComponent: 8,
-            bitsPerPixel: 32,
-            bytesPerRow: width * 4,
-            space: CGColorSpaceCreateDeviceRGB(),
-            bitmapInfo: bitmapInfo,
-            provider: provider,
-            decode: nil,
-            shouldInterpolate: true,
-            intent: .defaultIntent
-        )
     }
 
     private func buildContextMenu(row: Int) -> NSMenu? {
@@ -541,9 +590,7 @@ final class PageThumbTable: NSTableView {
 
     private func parseInternalDrag(_ pb: NSPasteboard) -> (tab: UInt32, mapVersion: UInt64)? {
         guard let raw = pb.string(forType: PageThumbTable.internalDragType) else { return nil }
-        let parts = raw.split(separator: ":")
-        guard parts.count >= 2, let tab = UInt32(parts[0]), let mapVersion = UInt64(parts[1]) else { return nil }
-        return (tab, mapVersion)
+        return PageDragAuth.shared.verify(raw)
     }
 
     // MARK: NSTableViewDataSource & Drag-and-Drop
@@ -559,10 +606,12 @@ final class PageThumbTable: NSTableView {
             made.identifier = id
             return made
         }()
-        let fetched = pageEditorThumbs(core: core, first: UInt32(row), count: 1, maxEdge: Self.maxEdgePx)
-        if let item = fetched.first {
-            let img = imageFor(row: item)
-            cell.show(row: item, image: img, focused: model.focused)
+        if !pausedForGrid {
+            let fetched = pageEditorThumbs(core: core, first: UInt32(row), count: 1, maxEdge: Self.maxEdgePx)
+            if let item = fetched.first {
+                let img = imageFor(row: item)
+                cell.show(row: item, image: img, focused: model.focused)
+            }
         }
         return cell
     }
@@ -572,12 +621,17 @@ final class PageThumbTable: NSTableView {
     func tableView(_ tableView: NSTableView, pasteboardWriterForRow row: Int) -> (any NSPasteboardWriting)? {
         guard model.editMode && model.caps.canEdit else { return nil }
         let item = NSPasteboardItem()
-        item.setString("\(model.tabId):\(model.mapVersion):\(row)", forType: PageThumbTable.internalDragType)
+        let token = PageDragAuth.shared.begin(tab: model.tabId, mapVersion: model.mapVersion)
+        item.setString("\(token):\(row)", forType: PageThumbTable.internalDragType)
         return item
     }
 
     func tableView(_ tableView: NSTableView, draggingSession session: NSDraggingSession, willBeginAt screenPoint: NSPoint, forRowIndexes rowIndexes: IndexSet) {
         table.didStartDrag = true
+    }
+
+    func tableView(_ tableView: NSTableView, draggingSession session: NSDraggingSession, endedAt screenPoint: NSPoint, operation: NSDragOperation) {
+        PageDragAuth.shared.end()
     }
 
     func tableView(_ tableView: NSTableView, validateDrop info: any NSDraggingInfo, proposedRow row: Int, proposedDropOperation dropOperation: NSTableView.DropOperation) -> NSDragOperation {
@@ -588,13 +642,18 @@ final class PageThumbTable: NSTableView {
             tableView.setDropRow(row, dropOperation: .above)
             return .move
         }
-        // External PDFs insert ONLY on explicit between-page gap drops (`.above`); `.on` drops fall through to RootView to open as tabs (Astra M2 SF5).
+        // External PDFs and PNG/JPEG images insert ONLY on explicit between-page gap drops (`.above`); `.on` drops fall through to RootView (Astra M2 SF5 + M5).
         if dropOperation == .above,
            let urls = pb.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL],
-           urls.contains(where: { $0.pathExtension.lowercased() == "pdf" }) {
+           urls.contains(where: { Self.isInsertableDropURL($0) }) {
             return .copy
         }
         return []
+    }
+
+    private static func isInsertableDropURL(_ url: URL) -> Bool {
+        let ext = url.pathExtension.lowercased()
+        return ext == "pdf" || ext == "png" || ext == "jpg" || ext == "jpeg"
     }
 
     func tableView(_ tableView: NSTableView, acceptDrop info: any NSDraggingInfo, row: Int, dropOperation: NSTableView.DropOperation) -> Bool {
@@ -607,8 +666,8 @@ final class PageThumbTable: NSTableView {
         }
         if dropOperation == .above,
            let urls = pb.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL],
-           let pdf = urls.first(where: { $0.pathExtension.lowercased() == "pdf" }) {
-            _ = core.act(action: .thumbDropPdf(path: pdf.path, gap: UInt32(max(row, 0))))
+           let dropped = urls.first(where: { Self.isInsertableDropURL($0) }) {
+            _ = core.act(action: .thumbDropPdf(path: dropped.path, gap: UInt32(max(row, 0))))
             return true
         }
         return false
@@ -627,8 +686,8 @@ final class PageThumbTable: NSTableView {
             "can_paste": model.caps.canPaste,
             "undo_title": model.labels.undoTitle,
             "redo_title": model.labels.redoTitle,
-            "cached_images": images.count,
-            "cached_bytes": imageBytes,
+            "cached_images": imageCache.count,
+            "cached_bytes": imageCache.totalBytes,
         ]
     }
 }

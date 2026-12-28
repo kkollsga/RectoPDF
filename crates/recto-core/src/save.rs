@@ -80,8 +80,10 @@ pub struct SaveRequest<'a> {
     pub highlights: &'a [NewHighlight<'a>],
     /// Highlights already in the file to take out (review of R4.3, S2), which makes the save a rewrite.
     pub highlights_gone: &'a [GoneHighlight],
-    /// Verified text block replacements by output page position (M3), which forces a copy-on-write rewrite.
+    /// Verified text block replacements by output page position (M3/M5), which forces a copy-on-write rewrite.
     pub text_edits: &'a [crate::text_edit::PageTextEdit<'a>],
+    /// Lossless page-box (`/MediaBox` / `/CropBox`) edits by output page position (M5).
+    pub box_edits: &'a [PageBoxChange],
 }
 
 /// Where a save goes.
@@ -120,6 +122,8 @@ fn file_label(path: &Path) -> String {
     {
         return if crate::blank::is_blank_file_name(name) {
             "blank page".to_string()
+        } else if name.starts_with(crate::image_page::IMAGE_PAGE_PREFIX) {
+            "inserted image".to_string()
         } else {
             "copied pages".to_string()
         };
@@ -153,9 +157,13 @@ pub fn open_for_save_with_password(path: &Path, password: Option<&[u8]>) -> Resu
 mod annotate;
 mod backups;
 mod catalog;
+pub mod extract;
 mod in_memory;
+pub mod page_box;
 pub use annotate::{GoneHighlight, HIGHLIGHT_RGB, MAX_EDGE, MAX_GONE, MAX_RECTS, MarksWritten, NewHighlight, RECT_SLACK};
+pub use extract::extract_pages_with_password;
 pub use in_memory::{HIGHLIGHTS_DONT_HOLD, highlights_in_memory, plan_in_memory, plan_in_memory_within, rewrite_in_memory, signatures_and_keep_in_memory};
+pub use page_box::{PageBoxChange, apply_page_box_to_dict};
 mod copying;
 mod sinks;
 mod streams;
@@ -213,6 +221,7 @@ fn changes_pages(request: &SaveRequest<'_>) -> bool {
     !request.highlights.is_empty()
         || !request.highlights_gone.is_empty()
         || !request.text_edits.is_empty()
+        || !request.box_edits.is_empty()
         || request
             .pages
             .iter()
@@ -779,6 +788,8 @@ struct Plan {
     highlights: annotate::Highlights,
     /// Verified text block replacements keyed by output page position (0-based).
     text_edits: HashMap<usize, Vec<crate::text_edit::TextReplacement>>,
+    /// Lossless page-box edits keyed by output page position (0-based).
+    box_edits: HashMap<usize, crate::page_box::PageBoxEdit>,
 }
 
 /// What's copied from one added PDF.
@@ -1166,6 +1177,17 @@ impl Plan {
                 text_edits.entry(pos).or_default().extend(page_edit.replacements.iter().cloned());
             }
         }
+        let mut box_edits: HashMap<usize, crate::page_box::PageBoxEdit> = HashMap::new();
+        for change in request.box_edits {
+            let pos = change.position as usize;
+            if pos >= request.pages.len() {
+                return Err(SaveError::EditsDontMatch {
+                    file_pages: request.file_pages,
+                });
+            }
+            change.edit.validate().map_err(|_| SaveError::Damaged)?;
+            box_edits.insert(pos, change.edit);
+        }
         Ok(Self {
             new_tree: tree,
             pages,
@@ -1176,6 +1198,7 @@ impl Plan {
             fields_left_out,
             highlights: annotate::Highlights::of(request, (reader, map), request.file_pages, &mut work)?,
             text_edits,
+            box_edits,
         })
     }
 
@@ -1210,13 +1233,17 @@ impl Plan {
                 let turned = *degrees != own_rotation(reader, entry);
                 let out_pos = ids.len();
                 let page_text = self.text_edits.get(&out_pos);
+                let page_box = self.box_edits.get(&out_pos).copied();
                 let Some(tree) = self.new_tree else {
-                    if turned || self.highlights.on(out_pos) || page_text.is_some() {
+                    if turned || self.highlights.on(out_pos) || page_text.is_some() || page_box.is_some() {
                         let orig_dict = page_dict(reader, id)?;
                         let mut dict = orig_dict.clone();
                         dict.set("Rotate", Object::Integer(*degrees));
+                        if let Some(edit) = page_box {
+                            page_box::apply_page_box_to_dict(&mut dict, edit);
+                        }
                         if let Some(replacements) = page_text {
-                            let overlay = apply_text_overlay(reader, page.page as usize, replacements, writer)?;
+                            let overlay = apply_text_overlay(reader, page.page as usize, replacements, page_box, writer)?;
                             merge_own_overlay(reader, &orig_dict, &mut dict, overlay)?;
                         }
                         self.highlights
@@ -1228,24 +1255,16 @@ impl Plan {
                 };
                 let orig_dict = page_dict(reader, id)?;
                 let mut dict = orig_dict.clone();
-                let text_overlay = page_text.map(|r| apply_text_overlay(reader, page.page as usize, r, writer)).transpose()?;
+                let text_overlay = page_text
+                    .map(|r| apply_text_overlay(reader, page.page as usize, r, page_box, writer))
+                    .transpose()?;
                 let owns_resources = text_overlay.as_ref().is_some_and(|o| !o.added_fonts.is_empty());
-                let inherited = entry.inherited();
-                for (key, owner) in [
-                    (&b"Resources"[..], inherited.resources()),
-                    (b"MediaBox", inherited.media_box()),
-                    (b"CropBox", inherited.crop_box()),
-                ] {
-                    if !(key == b"Resources" && owns_resources)
-                        && !dict.has(key)
-                        && let Some(owner) = owner.filter(|owner| *owner != id)
-                        && let Some(value) = inherited_value(reader, Some(owner), id, key)
-                    {
-                        dict.set(key, share(writer, &mut shared, (0, owner, key), value)?);
-                    }
-                }
+                copy_own_inherited(reader, writer, &mut shared, entry, id, owns_resources, page_box.is_some(), &mut dict)?;
                 dict.set("Parent", Object::Reference(tree));
                 dict.set("Rotate", Object::Integer(*degrees));
+                if let Some(edit) = page_box {
+                    page_box::apply_page_box_to_dict(&mut dict, edit);
+                }
                 if let Some(overlay) = text_overlay {
                     merge_own_overlay(reader, &orig_dict, &mut dict, overlay)?;
                 }
@@ -1280,8 +1299,9 @@ impl Plan {
                 if let Ok(Object::Array(items)) = dict.get_mut(b"Annots") {
                     items.retain(|item| !matches!(item, Object::Null));
                 }
+                let page_box = self.box_edits.get(&out_pos).copied();
                 let text_overlay = match self.text_edits.get(&out_pos) {
-                    Some(replacements) => Some(apply_text_overlay(source, page.page as usize, replacements, writer)?),
+                    Some(replacements) => Some(apply_text_overlay(source, page.page as usize, replacements, page_box, writer)?),
                     None => None,
                 };
                 let owns_resources = text_overlay.as_ref().is_some_and(|o| !o.added_fonts.is_empty());
@@ -1290,6 +1310,9 @@ impl Plan {
                     dict.set("Parent", Object::Reference(tree));
                 }
                 dict.set("Rotate", Object::Integer(*degrees));
+                if let Some(edit) = page_box {
+                    page_box::apply_page_box_to_dict(&mut dict, edit);
+                }
                 if let Some(overlay) = text_overlay {
                     merge_imported_overlay(source, &src_dict, copy, numbers, &mut dict, overlay)?;
                 }
@@ -1341,6 +1364,35 @@ fn share<'c>(
     let written = Object::Reference(writer.add(value)?);
     shared.insert(key, written.clone());
     Ok(written)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn copy_own_inherited<'c>(
+    reader: &IndexedReader,
+    writer: &mut impl Sink<'c>,
+    shared: &mut HashMap<(usize, ObjectId, &'static [u8]), Object>,
+    entry: &PageMapEntry,
+    id: ObjectId,
+    owns_resources: bool,
+    has_box_edit: bool,
+    dict: &mut Dictionary,
+) -> Result<(), SaveError> {
+    let inherited = entry.inherited();
+    for (key, owner) in [
+        (&b"Resources"[..], inherited.resources()),
+        (b"MediaBox", inherited.media_box()),
+        (b"CropBox", inherited.crop_box()),
+    ] {
+        if !(key == b"Resources" && owns_resources)
+            && !(has_box_edit && (key == b"MediaBox" || key == b"CropBox"))
+            && !dict.has(key)
+            && let Some(owner) = owner.filter(|owner| *owner != id)
+            && let Some(value) = inherited_value(reader, Some(owner), id, key)
+        {
+            dict.set(key, share(writer, shared, (0, owner, key), value)?);
+        }
+    }
+    Ok(())
 }
 
 fn share_inherited_page_values<'c>(

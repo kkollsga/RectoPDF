@@ -652,6 +652,18 @@ pub fn begin<A: crate::SessionAccess>(access: &A, query: &str) -> Result<u64, Ag
 
 /// [`begin`], for the person's own Find, with their passwords: see [`FindPlan::with_keys`].
 pub fn begin_keyed<A: crate::SessionAccess>(access: &A, query: &str, keys: Option<search::KeyLookup>) -> Result<u64, AgentError> {
+    begin_for_tab(access, crate::Actor::Person, None, query, keys)
+}
+
+/// Internal Find start pinning the authorized tab (`bound_tab`) and re-checking protection inside the plan lock
+/// so an intervening active-tab switch can never redirect an agent's Find onto a protected tab (Astra M5 B11 R4).
+pub(crate) fn begin_for_tab<A: crate::SessionAccess>(
+    access: &A,
+    actor: crate::Actor,
+    bound_tab: Option<TabId>,
+    query: &str,
+    keys: Option<search::KeyLookup>,
+) -> Result<u64, AgentError> {
     let needle = needle(query).ok_or_else(|| {
         if too_long_query(query) {
             too_long()
@@ -660,9 +672,12 @@ pub fn begin_keyed<A: crate::SessionAccess>(access: &A, query: &str, keys: Optio
         }
     })?;
     let plan = access.with(|s| {
-        let id = s.tabs().active().ok_or_else(|| {
+        let id = bound_tab.or_else(|| s.tabs().active()).ok_or_else(|| {
             AgentError::new(Code::NO_ACTIVE_TAB, "There's no document being read to find in.", exit::NOT_FOUND).then("`recto open` or `recto tap` one first.")
         })?;
+        if !actor.sees_protected() && s.tabs().withheld_from_agents(id) {
+            return Err(crate::protected_refusal());
+        }
         let plan = plan(s, id)?;
         s.viewing_mut().set_find(true, query, query);
         Ok::<_, AgentError>(match keys {
@@ -678,7 +693,11 @@ pub fn begin_keyed<A: crate::SessionAccess>(access: &A, query: &str, keys: Optio
 
 /// What's in the Find field that its hits aren't of, as after a restart or a move to another document, if anything: a query to find again before a step.
 pub fn stale_query<A: crate::SessionAccess>(access: &A, finding: &dyn Finding) -> Option<String> {
-    let wanted = access.with(|s| (s.viewing().find().query.clone(), s.tabs().active().map(|id| basis(s, id))));
+    stale_query_for_tab(access, finding, None)
+}
+
+pub(crate) fn stale_query_for_tab<A: crate::SessionAccess>(access: &A, finding: &dyn Finding, bound_tab: Option<TabId>) -> Option<String> {
+    let wanted = access.with(|s| (s.viewing().find().query.clone(), bound_tab.or_else(|| s.tabs().active()).map(|id| basis(s, id))));
     let mut have = (String::new(), None);
     finding.with_results(&mut |results| have = (results.query.clone(), results.basis));
     (!wanted.0.is_empty() && have != wanted).then_some(wanted.0)
@@ -694,17 +713,64 @@ pub enum Going {
 
 /// Goes to the next hit or the one before, from the current one or from where the reader is, and notes it in the state record. The tab's page goes there too; the app also selects the hit. `None` if there's nothing to go to.
 pub fn step<A: crate::SessionAccess>(access: &A, finding: &dyn Finding, forward: bool, going: Going) -> Option<(u32, Hit)> {
-    let place = access.with(|s| s.tabs().active().and_then(|id| s.tabs().tab(id)).map_or((0, 0), |tab| (tab.page, 0)));
+    step_for_tab(access, crate::Actor::Person, None, finding, forward, going)
+}
+
+pub(crate) fn step_for_tab<A: crate::SessionAccess>(
+    access: &A,
+    actor: crate::Actor,
+    bound_tab: Option<TabId>,
+    finding: &dyn Finding,
+    forward: bool,
+    going: Going,
+) -> Option<(u32, Hit)> {
+    let mut peek_tab = None;
+    finding.with_results(&mut |results| peek_tab = results.tab);
+    let target_tab = bound_tab.map(|id| id.0).or(peek_tab)?;
+    if peek_tab != Some(target_tab) {
+        return None;
+    }
+    let (place, denied) = access.with(|s| {
+        let place = bound_tab
+            .or_else(|| s.tabs().active())
+            .and_then(|id| s.tabs().tab(id))
+            .and_then(|tab| crate::place::place_for(s, actor, tab))
+            .map_or((0, 0), |p| (p.page().saturating_sub(1), 0));
+        let denied = !actor.sees_protected() && (s.tabs().tab(TabId(target_tab)).is_none() || s.tabs().withheld_from_agents(TabId(target_tab)));
+        (place, denied)
+    });
+    if denied {
+        return None;
+    }
     let mut hit = None;
-    finding.with_results(&mut |results| hit = results.step(forward, place).cloned().zip(results.tab));
+    finding.with_results(&mut |results| {
+        if results.tab != Some(target_tab) {
+            return;
+        }
+        hit = results.step(forward, place).cloned().zip(results.tab);
+    });
     let (hit, tab) = hit?;
-    went_to(access, tab, &hit, going, true);
+    if !went_to_allowed(access, actor, tab, &hit, going, true) {
+        return None;
+    }
     Some((tab, hit))
 }
 
 /// **A step that waits for its hit,** for an agent's `recto find --next` and `--previous`, which answer once: while the query runs, [`Results::step`] says wait when the hit wanted isn't known yet, as the app's kept step does, so it's tried again each time more is known, until there's a hit, the query ends, or `limit` passes. Only then is there nothing to go to. The same rule as the app's: what's waited on is [`step`] saying so, never a second judgement.
 pub fn step_waiting<A: crate::SessionAccess>(access: &A, finding: &dyn Finding, forward: bool, going: Going, limit: Duration) -> Option<(u32, Hit)> {
     waiting_for(finding, limit, || step(access, finding, forward, going))
+}
+
+pub(crate) fn step_waiting_for_tab<A: crate::SessionAccess>(
+    access: &A,
+    actor: crate::Actor,
+    bound_tab: Option<TabId>,
+    finding: &dyn Finding,
+    forward: bool,
+    going: Going,
+    limit: Duration,
+) -> Option<(u32, Hit)> {
+    waiting_for(finding, limit, || step_for_tab(access, actor, bound_tab, finding, forward, going))
 }
 
 /// Tries `went` each time more is known while the query runs, until it goes somewhere, the query ends, or `limit` passes.
@@ -727,16 +793,46 @@ pub(crate) fn waiting_for(finding: &dyn Finding, limit: Duration, mut went: impl
 
 /// Goes to a hit by its number in the list, as a click on its row does: the person's jump.
 pub fn choose<A: crate::SessionAccess>(access: &A, finding: &dyn Finding, index: usize, by: recto_session::Author) -> Option<(u32, Hit)> {
+    choose_for_tab(access, crate::Actor::Person, None, finding, index, by)
+}
+
+pub(crate) fn choose_for_tab<A: crate::SessionAccess>(
+    access: &A,
+    actor: crate::Actor,
+    bound_tab: Option<TabId>,
+    finding: &dyn Finding,
+    index: usize,
+    by: recto_session::Author,
+) -> Option<(u32, Hit)> {
+    let mut peek_tab = None;
+    finding.with_results(&mut |results| peek_tab = results.tab);
+    let target_tab = bound_tab.map(|id| id.0).or(peek_tab)?;
+    if peek_tab != Some(target_tab) {
+        return None;
+    }
+    if !actor.sees_protected() && access.with(|s| s.tabs().tab(TabId(target_tab)).is_none() || s.tabs().withheld_from_agents(TabId(target_tab))) {
+        return None;
+    }
     let mut hit = None;
-    finding.with_results(&mut |results| hit = results.choose(index).cloned().zip(results.tab));
+    finding.with_results(&mut |results| {
+        if results.tab != Some(target_tab) {
+            return;
+        }
+        hit = results.choose(index).cloned().zip(results.tab);
+    });
     let (hit, tab) = hit?;
-    went_to(access, tab, &hit, Going::Jump(by), false);
+    if !went_to_allowed(access, actor, tab, &hit, Going::Jump(by), false) {
+        return None;
+    }
     Some((tab, hit))
 }
 
 /// `stepped`: gone to by a step from the place or the hit gone to last, not chosen by its index.
-fn went_to<A: crate::SessionAccess>(access: &A, tab: u32, hit: &Hit, going: Going, stepped: bool) {
+fn went_to_allowed<A: crate::SessionAccess>(access: &A, actor: crate::Actor, tab: u32, hit: &Hit, going: Going, stepped: bool) -> bool {
     access.with(|s| {
+        if !actor.sees_protected() && (s.tabs().tab(TabId(tab)).is_none() || s.tabs().withheld_from_agents(TabId(tab))) {
+            return false;
+        }
         s.viewing_mut().set_find_current(Some((hit.page, hit.start)), Some(tab));
         if s.tabs().active().map(|id| id.0) == Some(tab) {
             let id = TabId(tab);
@@ -763,7 +859,8 @@ fn went_to<A: crate::SessionAccess>(access: &A, tab: u32, hit: &Hit, going: Goin
                 s.viewing_mut().withhold_find_current();
             }
         }
-    });
+        true
+    })
 }
 
 /// **What watchers hear when a hit is gone to,** whoever went (R2.3, C5g): the page the hit's on, and Find at that page, as the hit gone to changed.

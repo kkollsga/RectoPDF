@@ -9,6 +9,8 @@
 //! - **NEVER writes anything for protected/encrypted tabs** — protected text edits stay strictly in memory.
 //! - Single worker thread at most (zero idle threads at rest; safe spawn-failure recovery).
 
+use recto_core::page_box::PageBoxEdit;
+use recto_core::save::PageBoxChange;
 use recto_core::text_edit::{PageTextEdit, TextReplacement};
 use recto_platform::FileStamp;
 use recto_platform::fresh::FreshDir;
@@ -50,7 +52,9 @@ pub struct PreviewJob {
     pub key: PreviewKey,
     pub source_stamp: FileStamp,
     pub file_pages: u32,
+    pub blank_size: Option<[f32; 2]>,
     pub replacements: Vec<TextReplacement>,
+    pub box_edit: Option<PageBoxEdit>,
     /// Eviction priority (0 = highest priority: active artwork / visible page; larger = evicted first).
     pub priority: u8,
 }
@@ -358,19 +362,27 @@ impl PreviewCache {
     }
 }
 
-/// Computes a deterministic hash of a page's staged text replacements for cache keying.
+/// Computes a deterministic hash of a page's staged text replacements and optional box edit for cache keying.
 #[must_use]
-pub fn hash_replacements(repls: &[TextReplacement]) -> [u8; 32] {
+pub fn hash_page_edits(repls: &[TextReplacement], box_edit: Option<PageBoxEdit>) -> [u8; 32] {
     let mut sorted: Vec<&TextReplacement> = repls.iter().collect();
     sorted.sort_by(|a, b| a.block_id.cmp(&b.block_id));
     let mut h = Sha256::new();
-    h.update(b"recto-m4-preview-v3:");
+    h.update(b"recto-m5-preview-v4:");
     for r in sorted {
         h.update((r.block_id.len() as u64).to_le_bytes());
         h.update(r.block_id.as_bytes());
         h.update(r.original_hash);
         h.update((r.new_text.len() as u64).to_le_bytes());
         h.update(r.new_text.as_bytes());
+        if let Some(rect) = r.added_rect {
+            h.update([1]);
+            for v in rect {
+                h.update(v.to_le_bytes());
+            }
+        } else {
+            h.update([0]);
+        }
         if let Some(ref f) = r.style.font {
             h.update([1]);
             h.update((f.len() as u32).to_le_bytes());
@@ -381,28 +393,67 @@ pub fn hash_replacements(repls: &[TextReplacement]) -> [u8; 32] {
         h.update(r.style.font_size_tenths.unwrap_or(0).to_le_bytes());
         h.update(r.style.color_rgb.unwrap_or(u32::MAX).to_le_bytes());
     }
+    if let Some(be) = box_edit {
+        h.update([1]);
+        for v in be.media_box {
+            h.update(v.to_le_bytes());
+        }
+        if let Some(crop) = be.crop_box {
+            h.update([1]);
+            for v in crop {
+                h.update(v.to_le_bytes());
+            }
+        } else {
+            h.update([0]);
+        }
+    } else {
+        h.update([0]);
+    }
     h.finalize().into()
 }
 
+/// Computes a deterministic hash of a page's staged text replacements for cache keying.
+#[must_use]
+pub fn hash_replacements(repls: &[TextReplacement]) -> [u8; 32] {
+    hash_page_edits(repls, None)
+}
+
 fn materialize_single_page(job: &PreviewJob, out_path: &std::path::Path) -> Result<FileStamp, ()> {
+    let mut temp_blank: Option<PathBuf> = None;
+    let (src_path, src_stamp, src_page, file_pages) = if let Some(size) = job.blank_size {
+        let tmp = out_path.with_extension("blank-src.pdf");
+        let bytes = recto_core::blank::create_blank_pdf(size[0], size[1]).map_err(|_| ())?;
+        std::fs::write(&tmp, bytes).map_err(|_| ())?;
+        let st = recto_platform::file_stamp(&tmp).map_err(|_| ())?;
+        temp_blank = Some(tmp.clone());
+        (tmp, st, 0u32, 1u32)
+    } else {
+        (job.key.source_path.clone(), job.source_stamp, job.key.source_page, job.file_pages)
+    };
     let pages = [recto_core::save::PageRef {
         source: 0,
-        page: job.key.source_page,
+        page: src_page,
         quarter_turns: 0,
     }];
-    let text_edits = [PageTextEdit {
-        position: 0,
-        replacements: &job.replacements,
-    }];
+    let text_edits = if job.replacements.is_empty() {
+        Vec::new()
+    } else {
+        vec![PageTextEdit {
+            position: 0,
+            replacements: &job.replacements,
+        }]
+    };
+    let box_edits: Vec<PageBoxChange> = job.box_edit.map(|edit| PageBoxChange { position: 0, edit }).into_iter().collect();
     let req = recto_core::save::SaveRequest {
-        path: &job.key.source_path,
-        stamp: Some(job.source_stamp),
-        file_pages: job.file_pages,
+        path: &src_path,
+        stamp: Some(src_stamp),
+        file_pages,
         pages: &pages,
         added: &[],
         highlights: &[],
         highlights_gone: &[],
         text_edits: &text_edits,
+        box_edits: &box_edits,
     };
     struct AllowPreview;
     impl recto_core::save::SaveHooks for AllowPreview {
@@ -413,6 +464,10 @@ fn materialize_single_page(job: &PreviewJob, out_path: &std::path::Path) -> Resu
             Some(MAX_PREVIEW_OUTPUT_BYTES)
         }
     }
-    recto_core::save::save(&req, recto_core::save::Target::NewFile(out_path), None, &mut AllowPreview).map_err(|_| ())?;
+    let res = recto_core::save::save(&req, recto_core::save::Target::NewFile(out_path), None, &mut AllowPreview);
+    if let Some(tmp) = temp_blank {
+        let _ = std::fs::remove_file(tmp);
+    }
+    res.map_err(|_| ())?;
     recto_platform::file_stamp(out_path).map_err(|_| ())
 }

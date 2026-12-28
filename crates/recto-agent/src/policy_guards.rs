@@ -491,6 +491,47 @@ pub(crate) fn every_command() -> Vec<Command> {
             page: 1,
             expected_instance: None,
         }),
+        Command::from(crate::commands::text_edit_add::TextEditAdd {
+            tab: tab(),
+            page: 1,
+            rect: "72,620,420,720".into(),
+            text: "Hello".into(),
+            font: None,
+            size: None,
+            color: None,
+            expected_instance: None,
+            block_id_override: None,
+        }),
+        Command::from(crate::commands::page_box::PageBoxInfo { tab: tab(), page: 1 }),
+        Command::from(crate::commands::page_box::PageBox {
+            tab: tab(),
+            pages: "1".into(),
+            fit_content: false,
+            margin: None,
+            swap_orientation: true,
+            reset: false,
+            r#box: None,
+            inset: None,
+            shift: None,
+        }),
+        Command::from(crate::commands::image_page::PageInsertImage {
+            tab: tab(),
+            path: "/d/image.png".into(),
+            at: Some(1),
+            fit: Some("median".into()),
+        }),
+        Command::from(crate::commands::extract::PageExtract {
+            tab: tab(),
+            pages: "1".into(),
+            out: "/d/extract.pdf".into(),
+            replace: false,
+        }),
+        Command::from(crate::commands::transfer::PageTransfer {
+            from: tab(),
+            pages: "1".into(),
+            to: crate::TabRef::from("#2"),
+            at: None,
+        }),
         Command::from(crate::commands::contents::ContentsFold { entry: 0, tab: tab() }),
         Command::from(crate::commands::contents::ContentsShow {
             which: commands::contents::Which::Generated,
@@ -531,6 +572,7 @@ pub(crate) fn every_command() -> Vec<Command> {
             zoom: None,
             layout: None,
             tab: None,
+            grid: None,
         }),
         Command::from(crate::commands::qa::QaRead {
             verb: "state".into(),
@@ -1601,8 +1643,8 @@ fn a_file_that_asks_not_to_be_copied_asks_anyway_of_every_copy() {
     let mut tried = Vec::new();
     for command in every_command().into_iter().filter(|command| command.route() == crate::Runs::Session) {
         let mut fields = fields(&command);
-        // `save` keeps the PDF's own permissions; `export_pdf` only operates on unencrypted DocLang files and refuses every PDF with `not_doclang`.
-        let copies = !matches!(command.tag(), "save" | "export_pdf")
+        // `save` and `page_extract` keep the PDF's own encryption and permissions; `export_pdf` only operates on unencrypted DocLang files and refuses every PDF with `not_doclang`.
+        let copies = !matches!(command.tag(), "save" | "page_extract" | "export_pdf")
             && (WRITES.iter().any(|key| fields.contains_key(*key)) || matches!(command.tag(), "copy" | "select"));
         assert!(
             !copies || fields.contains_key("anyway"),

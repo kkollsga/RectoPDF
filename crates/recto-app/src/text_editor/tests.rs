@@ -888,9 +888,12 @@ fn dirty_draft_survives_page_and_tab_navigation_and_commits_on_return() {
         source_path: None,
         source_stamp: None,
         source_page: 1,
+        blank_size: None,
+        box_edit: None,
         use_own_pw: false,
         protected_tab: false,
         staged: Vec::new(),
+        staged_added: Vec::new(),
     };
     let _ = editor.sync(true, EditTool::Text, false, 0xFF_FF_FF, Some(page2), Some((draft_gen, Some((0, pin0)))));
     assert!(editor.has_dirty_draft(), "dirty draft must survive page navigation");
@@ -908,9 +911,12 @@ fn dirty_draft_survives_page_and_tab_navigation_and_commits_on_return() {
         source_path: None,
         source_stamp: None,
         source_page: 0,
+        blank_size: None,
+        box_edit: None,
         use_own_pw: false,
         protected_tab: false,
         staged: Vec::new(),
+        staged_added: Vec::new(),
     };
     let _ = editor.sync(true, EditTool::Text, false, 0xFF_FF_FF, Some(tab2.clone()), Some((draft_gen, Some((0, pin0)))));
     assert!(editor.has_dirty_draft(), "dirty draft must survive tab switch");
@@ -924,9 +930,12 @@ fn dirty_draft_survives_page_and_tab_navigation_and_commits_on_return() {
         source_path: None,
         source_stamp: None,
         source_page: 0,
+        blank_size: None,
+        box_edit: None,
         use_own_pw: false,
         protected_tab: false,
         staged: Vec::new(),
+        staged_added: Vec::new(),
     };
     let _ = editor.sync(true, EditTool::Text, false, 0xFF_FF_FF, Some(back_moved), Some((draft_gen, Some((2, pin0)))));
     let returned = editor.overlay().draft.expect("draft must follow its page pin to position 2");
@@ -1012,7 +1021,9 @@ fn preview_cache_64mib_budget_stops_eviction_loop_without_requeueing() {
                 mtime_ns: 0,
             },
             file_pages: 4,
+            blank_size: None,
             replacements: Vec::new(),
+            box_edit: None,
             priority: 3,
         },
         || {},

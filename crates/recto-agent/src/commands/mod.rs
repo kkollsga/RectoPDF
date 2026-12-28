@@ -23,12 +23,15 @@ pub mod edit_mode;
 pub mod edit_pages;
 pub mod editing;
 pub mod export;
+pub mod extract;
 pub mod finding;
 pub mod getting;
 pub mod highlight;
+pub mod image_page;
 pub mod linking;
 pub mod locating;
 pub mod measure;
+pub mod page_box;
 pub mod page_link;
 pub mod qa;
 pub mod reading;
@@ -39,6 +42,8 @@ pub mod sync;
 pub mod tabs;
 pub mod text;
 pub mod text_edit;
+pub mod text_edit_add;
+pub mod transfer;
 pub mod updates;
 pub mod view;
 pub mod words;
@@ -430,6 +435,11 @@ family! {
         PageCopy(edit_pages::PageCopy),
         PagePaste(edit_pages::PagePaste),
         PageDuplicate(edit_pages::PageDuplicate),
+        PageInsertImage(image_page::PageInsertImage),
+        PageExtract(extract::PageExtract),
+        PageTransfer(transfer::PageTransfer),
+        PageBoxInfo(page_box::PageBoxInfo),
+        PageBox(page_box::PageBox),
         Edits(editing::Edits),
         Discard(editing::Discard),
         Undo(editing::Undo),
@@ -448,6 +458,7 @@ family! {
         TextEditPreview(text_edit::TextEditPreview),
         TextEditReplace(text_edit::TextEditReplace),
         TextEditDelete(text_edit::TextEditDelete),
+        TextEditAdd(text_edit_add::TextEditAdd),
     }
 }
 
@@ -729,6 +740,151 @@ const fn grouped<const N: usize>(parts: &[&[&[Spec]]]) -> [Spec; N] {
 
 /// Every row, in order.
 pub(crate) static ROWS: [Spec; rows_in(PARTS)] = grouped(PARTS);
+
+fn edit_tab_mut(edit: &mut Edit) -> Option<&mut TabRef> {
+    use Edit::*;
+    Some(match edit {
+        PageRotate(c) => &mut c.tab,
+        PageMove(c) => &mut c.tab,
+        PageDelete(c) => &mut c.tab,
+        PageInsert(c) => &mut c.tab,
+        PageBlank(c) => &mut c.tab,
+        PageCopy(c) => &mut c.tab,
+        PagePaste(c) => &mut c.tab,
+        PageDuplicate(c) => &mut c.tab,
+        PageInsertImage(c) => &mut c.tab,
+        PageExtract(c) => &mut c.tab,
+        PageTransfer(c) => &mut c.to,
+        PageBoxInfo(c) => &mut c.tab,
+        PageBox(c) => &mut c.tab,
+        Edits(c) => &mut c.tab,
+        Discard(c) => &mut c.tab,
+        Undo(c) => &mut c.tab,
+        Redo(c) => &mut c.tab,
+        ClearHistory(c) => &mut c.tab,
+        Save(c) => &mut c.tab,
+        Highlight(c) => &mut c.tab,
+        HighlightRemove(c) => &mut c.tab,
+        TextEditBlocks(c) => &mut c.tab,
+        TextEditPreview(c) => &mut c.tab,
+        TextEditReplace(c) => &mut c.tab,
+        TextEditDelete(c) => &mut c.tab,
+        TextEditAdd(c) => &mut c.tab,
+        EditMode(_) | EditTool(_) => return None,
+    })
+}
+
+fn read_tab_mut(read: &mut Read) -> Option<&mut TabRef> {
+    use Read::*;
+    Some(match read {
+        Where(c) => &mut c.tab,
+        Facts(c) => &mut c.tab,
+        Contents(c) => &mut c.tab,
+        Search(c) => &mut c.tab,
+        Ref(c) => &mut c.tab,
+        Link(c) => &mut c.tab,
+        Get(c) => &mut c.tab,
+        Resolve(c) => &mut c.tab,
+        Index(c) => &mut c.tab,
+        IndexStatus(c) => &mut c.tab,
+        IndexClear(c) => &mut c.tab,
+        Text(c) => &mut c.tab,
+        Select(c) => &mut c.tab,
+        Copy(c) => &mut c.tab,
+        Render(c) => &mut c.tab,
+        ExportSvg(c) => &mut c.tab,
+        ExportPdf(c) => &mut c.tab,
+        Images(c) => &mut c.tab,
+        Image(c) => &mut c.tab,
+        Snapshot(c) => &mut c.tab,
+        Print(c) => &mut c.tab,
+        Signatures(c) => &mut c.tab,
+        Links(c) => &mut c.tab,
+        Highlights(c) => &mut c.tab,
+        Tabs(_) | Sidebar(_) => return None,
+    })
+}
+
+fn move_tab_mut(mv: &mut Move, id: recto_session::TabId) {
+    use Move::*;
+    match mv {
+        Goto(c) => c.tab = TabRef::Id(id),
+        Back(c) => c.tab = TabRef::Id(id),
+        Forward(c) => c.tab = TabRef::Id(id),
+        Follow(c) => c.tab = TabRef::Id(id),
+        Close(c) => c.tab = TabRef::Id(id),
+        Tap(c) => c.tab = TabRef::Id(id),
+        ContentsFold(c) => c.tab = TabRef::Id(id),
+        ContentsShow(c) => c.tab = TabRef::Id(id),
+        ContentsStop(c) => c.tab = TabRef::Id(id),
+        View(c) => {
+            if c.tab.is_some() || c.layout.is_some() {
+                c.tab = Some(TabRef::Id(id));
+            }
+        }
+        Open(_) | Recent(_) | RecentClear(_) | Compare(_) | Palette(_) | Find(_) => {}
+    }
+}
+
+/// Pins EVERY dynamic tab selector (`Active`, `Name`, and `Find`'s implicit reading tab) across all command
+/// families (`Edit`, `Read`, `Move`, `Measure`, `Waits`) to the exact `TabId` authorized and held by
+/// [`crate::execute`] so no intervening tab switch or rename can redirect execution (Astra M5 B11 Round 4).
+pub(crate) fn bind_command_tabs(
+    command: &Command,
+    primary: Option<recto_session::TabId>,
+    extra: Option<recto_session::TabId>,
+    about: Option<recto_session::TabId>,
+) -> std::borrow::Cow<'_, Command> {
+    let needs_bind = command.tab_selector().is_some_and(|t| !matches!(t, TabRef::Id(_)) && primary.is_some())
+        || matches!(command, Command::Edit(Edit::PageTransfer(t)) if !matches!(t.from, TabRef::Id(_)) && extra.is_some())
+        || matches!(command, Command::Move(Move::Find(_)) if about.is_some());
+    if !needs_bind {
+        return std::borrow::Cow::Borrowed(command);
+    }
+    let mut cloned = command.clone();
+    match &mut cloned {
+        Command::Edit(edit) => {
+            if let Some(id) = primary
+                && let Some(slot) = edit_tab_mut(edit)
+            {
+                *slot = TabRef::Id(id);
+            }
+            if let (Edit::PageTransfer(t), Some(fid)) = (edit, extra) {
+                t.from = TabRef::Id(fid);
+            }
+        }
+        Command::Read(read) => {
+            if let Some(id) = primary
+                && let Some(slot) = read_tab_mut(read)
+            {
+                *slot = TabRef::Id(id);
+            }
+        }
+        Command::Move(mv) => {
+            if let Move::Find(f) = mv {
+                f.bound_tab = about;
+            } else if let Some(id) = primary {
+                move_tab_mut(mv, id);
+            }
+        }
+        Command::Measure(m) => {
+            if let Some(id) = primary {
+                match m {
+                    Measure::BudgetRender(c) => c.tab = TabRef::Id(id),
+                    Measure::BudgetViewport(c) => c.tab = TabRef::Id(id),
+                    Measure::Budget(_) => {}
+                }
+            }
+        }
+        Command::Waits(Waits::Wait(c)) => {
+            if let Some(id) = primary {
+                c.tab = TabRef::Id(id);
+            }
+        }
+        _ => return std::borrow::Cow::Borrowed(command),
+    }
+    std::borrow::Cow::Owned(cloned)
+}
 
 #[cfg(test)]
 mod combination_tests {

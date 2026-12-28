@@ -27,6 +27,8 @@ pub struct View {
     /// The tab `layout` is for, and said of: the active tab's if left out. The window names the tab in the pane it was chosen on (R2.3), as the active tab
     /// may have moved on by the time it runs.
     pub tab: Option<TabRef>,
+    /// Optional central overview grid view (`on`, `off`, or `toggle`, Edit Mode M5).
+    pub grid: Option<Shown>,
 }
 
 /// A paper to show pages on, or `auto`, which goes with the window.
@@ -128,6 +130,8 @@ pub mod line {
         pub layout: Option<String>,
         #[serde(default)]
         pub tab: Option<crate::TabRef>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub grid: Option<String>,
     }
 }
 
@@ -155,6 +159,7 @@ impl TryFrom<line::View> for View {
             zoom,
             layout,
             tab,
+            grid,
         } = line;
         let layout = layout
             .map(|name| {
@@ -185,6 +190,7 @@ impl TryFrom<line::View> for View {
             zoom,
             layout,
             tab,
+            grid: shown(grid, "the page grid")?,
         })
     }
 }
@@ -200,6 +206,7 @@ impl From<&View> for line::View {
                 .layout
                 .map(|layout| super::words::word_of(&Spread::ALL, LAYOUT_WORDS, &layout).to_string()),
             tab: asked.tab.clone(),
+            grid: asked.grid.map(|shown| shown.word().to_string()),
         }
     }
 }
@@ -242,6 +249,7 @@ impl Cmd for View {
                 zoom: None,
                 layout: None,
                 tab: _,
+                grid: None,
             } => row_access(Self::TAG),
             _ => Access::At(Level::Control),
         }
@@ -267,6 +275,7 @@ impl Cmd for View {
             zoom,
             layout,
             tab,
+            grid,
         } = self;
         if zoom.is_some() {
             return Err(AgentError::new(
@@ -276,7 +285,7 @@ impl Cmd for View {
             )
             .then("It works when `recto` is talking to the app."));
         }
-        set(cx.access, cx.actor, (*paper, *sidebar, *agent_icon, *layout), tab.as_ref(), cx.events)
+        set(cx.access, cx.actor, (*paper, *sidebar, *agent_icon, *layout, *grid), tab.as_ref(), cx.events)
     }
     fn human(data: &Value) -> String {
         format!(
@@ -379,14 +388,10 @@ impl OnlyAsks for Palette {
 /// Sets what's asked, and says how things are shown now. `[paper, sidebar, agent_icon, layout]`, as `view` has them, and the tab the layout is for, if not the
 /// active one. A change is announced only if something changed.
 /// The answer says the layout of the tab laid out or showing, unless it's withheld from `actor`.
-pub(crate) fn set<A: SessionAccess>(
-    access: &A,
-    actor: Actor,
-    asked: (Option<PaperChoice>, Option<Shown>, Option<Shown>, Option<Spread>),
-    tab: Option<&TabRef>,
-    events: &mut Vec<Event>,
-) -> Result<Value, AgentError> {
-    let (paper, sidebar, agent_icon, layout) = asked;
+type ViewAsked = (Option<PaperChoice>, Option<Shown>, Option<Shown>, Option<Spread>, Option<Shown>);
+
+pub(crate) fn set<A: SessionAccess>(access: &A, actor: Actor, asked: ViewAsked, tab: Option<&TabRef>, events: &mut Vec<Event>) -> Result<Value, AgentError> {
+    let (paper, sidebar, agent_icon, layout, grid) = asked;
     access.with(|s| {
         let was = s.viewing().view();
         let laid_out = match tab {
@@ -412,6 +417,9 @@ pub(crate) fn set<A: SessionAccess>(
         if let Some(agent_icon) = agent_icon {
             view.agent_icon_hidden = agent_icon.hidden_after(view.agent_icon_hidden);
         }
+        if let Some(grid) = grid {
+            view.page_grid = !grid.hidden_after(!view.page_grid);
+        }
         if let Some((id, spread)) = spread
             && s.tabs_mut().set_spread(id, spread)
         {
@@ -421,7 +429,7 @@ pub(crate) fn set<A: SessionAccess>(
         if view != was {
             events.push(view_changed(view));
         }
-        Ok(json!({ "paper": paper_name(view), "papers": Paper::ALL.map(Paper::name), "sidebar": !view.sidebar_hidden, "agent_icon": !view.agent_icon_hidden, "layout": laid_out.filter(|id| actor.sees_protected() || !s.tabs().withheld_from_agents(*id)).and_then(|id| s.tabs().spread_of(id)).map(Spread::name) }))
+        Ok(json!({ "paper": paper_name(view), "papers": Paper::ALL.map(Paper::name), "sidebar": !view.sidebar_hidden, "agent_icon": !view.agent_icon_hidden, "grid": view.page_grid, "layout": laid_out.filter(|id| actor.sees_protected() || !s.tabs().withheld_from_agents(*id)).and_then(|id| s.tabs().spread_of(id)).map(Spread::name) }))
     })
 }
 
@@ -472,6 +480,13 @@ pub(crate) const ROWS_VIEW: &[Spec] = &[Spec {
             kind: Kind::Text,
             required: false,
             help: "`in`, `out`, `fit`, `actual`, a level such as `150%`, where 100% is the page's real size as the top left shows it, or a number, where 1 is the fitted width. Only in the app.",
+        },
+        Arg {
+            key: "grid",
+            flag: Some("--grid"),
+            kind: Kind::Choice(Shown::WORDS),
+            required: false,
+            help: "`on`, `off`, or `toggle` for the central page overview grid.",
         },
     ],
     data: "`{ paper, papers, sidebar, agent_icon, layout }`, and `zoom` with `zoom_level` in the app. `layout` is the tab's that `--tab` names, or the tab showing's.",

@@ -400,6 +400,7 @@ pub fn save<A: SessionAccess>(access: &A, actor: Actor, tab: &TabRef, to: &SaveT
         highlights: &highlights,
         highlights_gone: &snapshot.marks.gone,
         text_edits: &text_edits,
+        box_edits: &snapshot.box_edits,
     };
     if let Err(refused) = refuse_for_whom(access, actor, id, &request) {
         drop(ending);
@@ -783,6 +784,7 @@ mod tests {
                 highlights: &[],
                 highlights_gone: &[],
                 text_edits: &[],
+                box_edits: &[],
             }
         }
         let (whole, turned) = (&whole[..], &turned[..]);

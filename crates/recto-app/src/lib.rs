@@ -11,9 +11,13 @@ pub mod launch;
 pub mod lifecycle;
 pub mod linking;
 pub mod listener;
+#[cfg(test)]
+mod m5_tests;
 pub mod menus;
 pub mod model;
+pub mod page_box_ui;
 pub mod page_editor;
+pub(crate) mod page_editor_ops;
 pub mod palette;
 pub mod panes;
 pub mod passwords;

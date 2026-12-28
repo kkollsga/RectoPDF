@@ -218,8 +218,8 @@ fn verdict(verdicts: &mut Vec<EditMatch>, edit: Edit, held: Option<Held>) -> usi
 /// page ascending; `new_pages` the new version's length; `refound` each of the file's highlights taken out, on a page the document has, with where it is
 /// found again ([`refind`]), or `None`.
 pub fn rebase(edits: &PageEdits, found: &[(u32, Found)], new_pages: u32, refound: &[(FileKey, Option<FileKey>)]) -> Outcome {
-    // Staged in-place text edits anchor against exact content-stream hashes of the prior file; never rebase blindly.
-    if super::text::has_any(edits) {
+    // Staged in-place text edits and page-box edits anchor against exact page geometry/hashes of the prior file; never rebase blindly.
+    if super::text::has_any(edits) || super::page_box::has_any(edits) {
         return Outcome::held(Edit::Move { page: 0 }, Held::Unsound);
     }
     let mut present = vec![false; edits.file_pages];

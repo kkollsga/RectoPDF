@@ -60,7 +60,14 @@ fn every_typed_command() -> Vec<Command> {
     ];
     for ask in asks {
         for limit in [None, std::num::NonZeroU32::new(1), std::num::NonZeroU32::new(200)] {
-            all.push(Find { ask: ask.clone(), limit }.into());
+            all.push(
+                Find {
+                    ask: ask.clone(),
+                    limit,
+                    bound_tab: None,
+                }
+                .into(),
+            );
         }
     }
     let maybe = |words: &[Option<&str>]| words.iter().map(|word| word.map(str::to_string)).collect::<Vec<_>>();
@@ -79,6 +86,7 @@ fn every_typed_command() -> Vec<Command> {
                                     zoom,
                                     layout,
                                     tab: tab.clone(),
+                                    grid: None,
                                 }
                                 .into(),
                             );

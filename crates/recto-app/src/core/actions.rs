@@ -106,6 +106,7 @@ impl Inner {
                 paper: Paper::from_name(&reader.paper),
                 sidebar_hidden: reader.sidebar_hidden,
                 agent_icon_hidden: reader.agent_icon_hidden,
+                page_grid: crate::page_editor::is_page_grid(self.tools.page_editor()),
             },
             record::Spread::from_name(&reader.layout),
             &self.updates.menu_item().title,

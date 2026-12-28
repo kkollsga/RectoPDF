@@ -1,4 +1,5 @@
 import AppKit
+import UniformTypeIdentifiers
 
 /// The main window. Undo and Redo are the tab's edits, and NSWindow would take `undo:` and `redo:` itself, ahead of the app, and grey them out with an undo manager that has nothing in it. So the window answers them, by Rust's word, and a text field that has the keyboard still keeps its own.
 class ReaderWindow: NSWindow {
@@ -246,6 +247,11 @@ final class BookMark: NSView {
     unowned let delegate: AppDelegate
     let window: NSWindow
     let root = RootView()
+    /// Optional central Page Overview Grid (M5; lazily created ONLY when `view --grid` is on, 0 B when off).
+    private var pageGridPane: PageGridPane?
+    private var pageGridActive = false
+    /// Prevents presenting the same M5 open/save panel twice during rapid model refreshes.
+    private var m5DialogInFlight: String?
     /// A page area for each pane, left to right: one, or a comparison's. Owner, 2026-11-08: "Ctrl clicking more then one pdf should enable comparison view".
     private(set) var paneAreas: [PageArea]
     /// The first pane: the only one with one tab showing.
@@ -611,6 +617,8 @@ final class BookMark: NSView {
         window.invalidateCursorRects(for: sidebarGrip)
         let area = NSRect(x: side, y: 0, width: size.width - side, height: size.height)
         layoutPanes(in: area)
+        pageGridPane?.scrollView.frame = area
+        pageGridPane?.refresh()
         home.frame = area
         // The same margin to the right as above, and less above than the 16 it had. Owner, 2026-11-07: "The margin left of the ai icon is too large. It should have the same margin to the right and above. Above should have slightly smaller margin then now (and right gets the same one)."
         agentIcon.frame = NSRect(x: size.width - Self.cornerMargin - 20, y: Self.cornerMargin, width: 20, height: 20)
@@ -1098,15 +1106,19 @@ final class BookMark: NSView {
             self.readingPane.syncTextEditorOverlay()
         }
         for area in paneAreas {
-            area.scrollView.isHidden = reader.home
+            area.scrollView.isHidden = reader.home || pageGridActive
             area.setTint(reader.pageTint)
             area.setHighlightLook(darkColour: reader.highlightDarkColour, lighten: reader.highlightLighten, active: window.isKeyWindow || delegate.isQuiet)
             area.onTextFormatChanged = { [weak self] fmt in
                 self?.sidebar.updateTextFormat(fmt)
             }
+            area.onM5OverlayChanged = { [weak self] grid, dialog in
+                self?.syncM5Overlay(pageGrid: grid, dialog: dialog)
+            }
             area.syncTextEditorOverlay()
         }
-        for edge in paneEdges { edge.isHidden = reader.home }
+        for edge in paneEdges { edge.isHidden = reader.home || pageGridActive }
+        pageGridPane?.refresh()
         fadeNoticeIfItSaysTo()
         agentIcon.isHidden = reader.agentIconHidden
         // Unsaved edits: the red button's dot, as on any Mac app. Rust says.
@@ -1131,6 +1143,7 @@ final class BookMark: NSView {
             area.scrollView.backgroundColor = Theme.margin.ns
             area.syncTextEditorOverlay(forceRedraw: true)
         }
+        pageGridPane?.applyAppearance()
         for edge in paneEdges { edge.layer?.backgroundColor = Theme.hairline.cg }
         home.layer?.backgroundColor = Theme.margin.cg
         sidebarEdge.layer?.backgroundColor = Theme.hairline.cg
@@ -1220,7 +1233,91 @@ final class BookMark: NSView {
         for area in paneAreas { area.layoutChanged() }
     }
 
+    private func syncM5Overlay(pageGrid: Bool, dialog: String?) {
+        let wantGrid = pageGrid && !reader.home
+        if wantGrid != pageGridActive {
+            pageGridActive = wantGrid
+            sidebar.thumbnails.pausedForGrid = wantGrid
+            if wantGrid {
+                if pageGridPane == nil {
+                    let grid = PageGridPane(core: delegate.core, imageCache: sidebar.thumbnails.imageCache)
+                    grid.onCloseGrid = { [weak self] in self?.delegate.perform("view.page_grid") }
+                    root.addSubview(grid.scrollView, positioned: .below, relativeTo: placeLabel)
+                    pageGridPane = grid
+                }
+                for area in paneAreas { area.scrollView.isHidden = true }
+                for edge in paneEdges { edge.isHidden = true }
+                layout()
+            } else {
+                pageGridPane?.tearDown()
+                pageGridPane = nil
+                for area in paneAreas { area.scrollView.isHidden = reader.home }
+                for edge in paneEdges { edge.isHidden = reader.home }
+                sidebar.thumbnails.refreshVisibleCells()
+            }
+        }
+        guard let dialog, dialog != m5DialogInFlight, !delegate.sheets.isUp(over: window) else { return }
+        m5DialogInFlight = dialog
+        _ = delegate.core.act(action: .textEdit(op: "ack_dialog", text: dialog, x: 0, y: 0, flags: 0))
+        switch dialog {
+        case "insert_image": showInsertImagePanel()
+        case "extract": showExtractPanel()
+        default: m5DialogInFlight = nil
+        }
+    }
+
+    private func showInsertImagePanel() {
+        let panel = NSOpenPanel()
+        panel.allowedContentTypes = [.png, .jpeg]
+        panel.allowsMultipleSelection = false
+        panel.prompt = "Insert"
+        panel.title = "Insert Image as Page"
+        let core = delegate.core
+        core.sheetChanged(open: true)
+        delegate.sheetShowing = ["kind": "insert_image_panel"]
+        delegate.sheets.present(panel, over: window) { [weak self] response in
+            core.sheetChanged(open: false)
+            self?.delegate.sheetShowing = nil
+            self?.m5DialogInFlight = nil
+            guard response == .OK, let url = panel.url else {
+                _ = core.act(action: .textEdit(op: "cancel_dialog", text: "insert_image", x: 0, y: 0, flags: 0))
+                return
+            }
+            _ = core.act(action: .textEdit(op: "insert_image", text: url.path, x: 0, y: 0, flags: 0))
+        }
+    }
+
+    private func showExtractPanel() {
+        let panel = NSSavePanel()
+        panel.allowedContentTypes = [.pdf]
+        let baseName = (reader.documentName as NSString).deletingPathExtension
+        panel.nameFieldStringValue = baseName.isEmpty ? "Extracted Pages.pdf" : "\(baseName) - Extracted.pdf"
+        panel.prompt = "Extract"
+        panel.title = "Extract Pages to PDF"
+        if !reader.documentFolder.isEmpty {
+            panel.directoryURL = URL(fileURLWithPath: reader.documentFolder, isDirectory: true)
+        }
+        let core = delegate.core
+        core.sheetChanged(open: true)
+        delegate.sheetShowing = ["kind": "extract_panel"]
+        delegate.sheets.present(panel, over: window) { [weak self] response in
+            core.sheetChanged(open: false)
+            self?.delegate.sheetShowing = nil
+            self?.m5DialogInFlight = nil
+            guard response == .OK, let url = panel.url else {
+                _ = core.act(action: .textEdit(op: "cancel_dialog", text: "extract", x: 0, y: 0, flags: 0))
+                return
+            }
+            // B9: Never call synchronous FileManager.fileExists on the UI thread! AppKit's NSSavePanel only returns
+            // `.OK` for an existing file after explicit user Replace confirmation, and Rust still forbids overwriting
+            // the original or any input PDF by `(device, inode)` identity.
+            _ = core.act(action: .textEdit(op: "extract_pages", text: url.path, x: 0, y: 0, flags: 1))
+        }
+    }
+
     func windowWillClose(_ notification: Notification) {
+        pageGridPane?.tearDown()
+        pageGridPane = nil
         // Closed, or going for one made from a state read late: what's over it ends without being an answer.
         delegate.sheets.letGo(over: window)
         firstResponderWatch = nil

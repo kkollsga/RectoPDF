@@ -257,11 +257,6 @@ mod tests {
         ),
         ("linking.rs", "link_json", "where a link goes, and what that page is called: the document's"),
         ("linking.rs", "links", "what the file calls the page an agent named"),
-        (
-            "find.rs",
-            "step",
-            "where a step of Find starts: an agent's is refused while the place is withheld (`Cmd::starts_from`); the person's is theirs",
-        ),
         ("find.rs", "heard_going_to", "events, judged where events leave"),
         (
             "find/command.rs",
@@ -306,6 +301,11 @@ mod tests {
             "core/editing.rs",
             "blank_after_now",
             "the page Insert Blank inserts after: an agent's is refused first by the gate's rule (`place::refuses`, D-6)",
+        ),
+        (
+            "core/editing.rs",
+            "crop_pages_now",
+            "the page Crop acts on: an agent's is refused first by the gate's rule (`place::refuses`, D-6)",
         ),
         ("core/highlight.rs", "pick_of", "the pages of the person's selection, not where the tab is"),
         ("core/copy_link.rs", "row", "the page of the person's selection, not where the tab is"),

@@ -423,6 +423,8 @@ pub struct ViewSettings {
     pub sidebar_hidden: bool,
     /// Owner, 2026-11-07: "Add an option in the macos top bar to turn off agent bar (hides the icon)".
     pub agent_icon_hidden: bool,
+    /// Optional central overview grid view (Edit Mode M5). Off by default (0 B cost when off).
+    pub page_grid: bool,
 }
 
 /// A tab's name from its path. It comes from outside: a downloaded file can carry anything in its name, and this reaches the sidebar and agents.
@@ -615,6 +617,8 @@ pub struct SaveSnapshot {
     pub marks: edit::marks::SaveMarks,
     /// Staged logical text-block replacements grouped by output page position (0-based).
     pub text_edits: Vec<(u32, Vec<recto_core::text_edit::TextReplacement>)>,
+    /// Staged lossless page-box edits grouped by output page position (0-based).
+    pub box_edits: Vec<recto_core::save::PageBoxChange>,
 }
 
 /// Files read ahead of waking their tabs, held at once. More than wakes can be under way together.

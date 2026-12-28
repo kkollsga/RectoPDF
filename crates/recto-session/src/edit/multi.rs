@@ -839,6 +839,12 @@ fn step_label(step: &Step, edits: &PageEdits, is_undo: bool) -> &'static str {
             }
         },
         Step::Text(step) => super::text::action_label(step, is_undo),
+        Step::PageBox(step) => match (step.items.len(), is_undo) {
+            (1, true) => "Undo Crop Page",
+            (1, false) => "Redo Crop Page",
+            (_, true) => "Undo Crop Pages",
+            (_, false) => "Redo Crop Pages",
+        },
     }
 }
 

@@ -93,6 +93,7 @@ fn main() {
             highlights: &[],
             highlights_gone: &[],
             text_edits: &[],
+            box_edits: &[],
         };
         recto_core::save::save(&request, Target::Same, None, &mut recto_core::save::NoHooks).expect("the page is added");
         pages = 2;
@@ -115,6 +116,7 @@ fn main() {
         highlights: &[],
         highlights_gone: &[],
         text_edits: &[],
+        box_edits: &[],
     };
     let (written_before, footprint_before, peak_before) = counters();
     let started = Instant::now();

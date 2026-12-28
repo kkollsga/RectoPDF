@@ -36,7 +36,9 @@ impl Stake {
             Self::Discard(id) => lists.summary(id).is_some_and(|summary| summary.holds_owner_edits),
             Self::Restore => lists.holds_owner_edits(),
             Self::SaveDropsSteps(id) => lists.get(id).is_some_and(recto_session::edit::marks::drops_owner_steps),
-            Self::SaveDropsTextSteps(id) => lists.get(id).is_some_and(recto_session::edit::text::drops_owner_steps),
+            Self::SaveDropsTextSteps(id) => lists
+                .get(id)
+                .is_some_and(|e| recto_session::edit::text::drops_owner_steps(e) || recto_session::edit::page_box::drops_owner_steps(e)),
         }
     }
 

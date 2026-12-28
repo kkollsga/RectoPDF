@@ -4,22 +4,24 @@ use crate::record::{self, FindRecord, ViewRecord};
 use crate::{Paper, ViewSettings};
 use serde::{Deserialize, Serialize};
 
-/// Active tool inside Edit Mode (`recto edit tool pages|text`).
+/// Active tool inside Edit Mode (`recto edit tool pages|text|crop`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum EditTool {
     #[default]
     Pages,
     Text,
+    Crop,
 }
 
 impl EditTool {
-    pub const WORDS: &'static [&'static str] = &["pages", "text"];
+    pub const WORDS: &'static [&'static str] = &["pages", "text", "crop"];
 
     pub fn name(self) -> &'static str {
         match self {
             Self::Pages => "pages",
             Self::Text => "text",
+            Self::Crop => "crop",
         }
     }
 
@@ -27,6 +29,7 @@ impl EditTool {
         match word {
             "pages" => Some(Self::Pages),
             "text" => Some(Self::Text),
+            "crop" => Some(Self::Crop),
             _ => None,
         }
     }
@@ -94,6 +97,7 @@ impl Viewing {
             paper,
             sidebar_hidden,
             agent_icon_hidden,
+            page_grid,
         } = *view;
         (
             ViewRecord {
@@ -101,6 +105,7 @@ impl Viewing {
                 focus: false,
                 sidebar_hidden,
                 agent_icon_hidden,
+                page_grid,
             },
             find.clone(),
             *edit_mode,
@@ -119,11 +124,13 @@ impl Viewing {
             focus: _,
             sidebar_hidden: _,
             agent_icon_hidden,
+            page_grid,
         } = *view;
         self.view = ViewSettings {
             paper: paper.map(Paper::from_record),
             sidebar_hidden,
             agent_icon_hidden,
+            page_grid,
         };
     }
 }

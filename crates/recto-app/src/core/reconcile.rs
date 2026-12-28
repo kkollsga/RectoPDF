@@ -177,6 +177,7 @@ fn show_in_panes(inner: &Inner, synced: &mut Synced, panes: &mut [PaneSnapshot],
         sent.extend(show_in_pane(inner, &engine, &mut synced.panes[pane], snapshot).map(|(id, stop, stamp)| (id, stop, stamp, view)));
         if let Some(overrides) = overrides_by_pane.get(pane) {
             recto_reader::engine::set_page_overrides(&engine, snapshot.id.0, overrides.clone());
+            changed |= crate::page_editor::set_page_overrides(inner.tools.page_editor(), snapshot.id, overrides.clone());
         }
         #[cfg(any(test, feature = "testkit"))]
         inner.serving.place_seams.pane_shown(pane);
@@ -433,8 +434,18 @@ fn sync_page_editor(
         &host.session,
         events,
     );
-    let text_changed = crate::text_editor::sync_from_reconcile(tools.text_editor(), &host.session, keys, core, facts, paper.rgb(), tools.tool().is_on());
-    page_changed || text_changed
+    let text_changed = crate::text_editor::sync_from_reconcile(
+        tools.text_editor(),
+        tools.page_editor(),
+        &host.session,
+        keys,
+        core,
+        facts,
+        paper.rgb(),
+        tools.tool().is_on(),
+    );
+    let box_changed = tools.text_editor().page_box.sync_from_reconcile(&host.session, keys, core, facts);
+    page_changed || text_changed || box_changed
 }
 
 /// **What the window's Save is for the tab being read, decided by Rust.** A signed file's (SPEC decision 27): an edit a Save over it would break the signature

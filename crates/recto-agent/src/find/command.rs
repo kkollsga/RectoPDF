@@ -46,6 +46,7 @@ impl Finding for Here {
 struct Run<'a, A> {
     access: &'a A,
     actor: Actor,
+    bound_tab: Option<TabId>,
     finding: &'a dyn Finding,
     here: &'a Here,
     deadline: Instant,
@@ -58,6 +59,7 @@ pub(crate) fn command<A: crate::SessionAccess>(
     actor: Actor,
     asked: &FindAsk,
     limit: Option<NonZeroU32>,
+    bound_tab: Option<TabId>,
     events: &mut Vec<Event>,
 ) -> Result<Value, AgentError> {
     let listed = crate::positive_limit(limit.map(NonZeroU32::get), DEFAULT_LISTED, MAX_LISTED)?;
@@ -65,6 +67,7 @@ pub(crate) fn command<A: crate::SessionAccess>(
     let run = Run {
         access,
         actor,
+        bound_tab,
         finding: access.finding().unwrap_or(&here),
         here: &here,
         deadline: Instant::now() + COMMAND_WAIT,
@@ -130,17 +133,23 @@ impl<A: crate::SessionAccess> Run<'_, A> {
             }
             let typed = &query[..end];
             events.push(Event::FindOpened { tab: None, page: None });
-            return begin_keyed(access, typed, access.persons_keys(self.actor).map(|keys| keys.for_find()))
-                .map(drop)
-                .inspect_err(|_| {
-                    self.finding.clear();
-                    // Refused as the tab's edits don't fit its file: kept as the query, so the window keeps the refusal against what it was refused on, the line
-                    // under the field says why, and it's found once they fit again. Any other refusal (too long, nothing to find) leaves only the draft.
-                    let unfit = access.with(|s| s.tabs().active().is_some_and(|id| !basis(s, id).fit.fits()));
-                    access.with(|s| s.viewing_mut().set_find(true, if unfit { typed } else { "" }, typed));
-                });
+            return begin_for_tab(
+                access,
+                self.actor,
+                self.bound_tab,
+                typed,
+                access.persons_keys(self.actor).map(|keys| keys.for_find()),
+            )
+            .map(drop)
+            .inspect_err(|_| {
+                self.finding.clear();
+                // Refused as the tab's edits don't fit its file: kept as the query, so the window keeps the refusal against what it was refused on, the line
+                // under the field says why, and it's found once they fit again. Any other refusal (too long, nothing to find) leaves only the draft.
+                let unfit = access.with(|s| self.bound_tab.or_else(|| s.tabs().active()).is_some_and(|id| !basis(s, id).fit.fits()));
+                access.with(|s| s.viewing_mut().set_find(true, if unfit { typed } else { "" }, typed));
+            });
         }
-        let generation = begin(access, query)?;
+        let generation = begin_for_tab(access, self.actor, self.bound_tab, query, None)?;
         if access.finding().is_some() {
             self.finding.wait(generation, self.deadline.saturating_duration_since(Instant::now()));
         } else {
@@ -153,10 +162,13 @@ impl<A: crate::SessionAccess> Run<'_, A> {
     /// Finds `query` here, to the end, for a session that can't find in the background.
     fn here_to_the_end(&self, query: &str) -> Result<(), AgentError> {
         let (plan, needle) = self.access.with(|s| {
-            let id = s
-                .tabs()
-                .active()
+            let id = self
+                .bound_tab
+                .or_else(|| s.tabs().active())
                 .ok_or_else(|| AgentError::new(Code::NO_ACTIVE_TAB, "There's no document being read to find in.", exit::NOT_FOUND))?;
+            if !self.actor.sees_protected() && s.tabs().withheld_from_agents(id) {
+                return Err(crate::protected_refusal());
+            }
             Ok::<_, AgentError>((plan(s, id)?, needle(query).unwrap_or_default()))
         })?;
         let mut results = Results::default();
@@ -208,13 +220,19 @@ impl<A: crate::SessionAccess> Run<'_, A> {
         if self.at_the_window() && self.access.with(|s| !s.viewing().find().open || s.viewing().find().query.is_empty()) {
             self.open(events)?;
         }
-        let Some(query) = stale_query(self.access, self.finding) else {
+        let Some(query) = stale_query_for_tab(self.access, self.finding, self.bound_tab) else {
             return Ok(());
         };
         if self.at_the_window() {
-            begin_keyed(self.access, &query, self.access.persons_keys(self.actor).map(|keys| keys.for_find()))?;
+            begin_for_tab(
+                self.access,
+                self.actor,
+                self.bound_tab,
+                &query,
+                self.access.persons_keys(self.actor).map(|keys| keys.for_find()),
+            )?;
         } else {
-            let generation = begin(self.access, &query)?;
+            let generation = begin_for_tab(self.access, self.actor, self.bound_tab, &query, None)?;
             self.finding.wait(generation, self.deadline.saturating_duration_since(Instant::now()));
         }
         Ok(())
@@ -232,14 +250,22 @@ impl<A: crate::SessionAccess> Run<'_, A> {
             // Whether the query runs is read before the step: one that ends after this look queues its news behind this command, which tries the kept step,
             // and one that ended before it is stepped in its final hits. (A restart cleared the results where it began, so a step never sees the old ones.)
             let was_running = running(finding);
-            let went = step(access, finding, forward, going);
+            let went = step_for_tab(access, self.actor, self.bound_tab, finding, forward, going);
             if went.is_none() && was_running {
                 access.effect(Effect::FindStepPending { forward, going });
                 return Ok(None);
             }
             went
         } else {
-            step_waiting(access, finding, forward, going, self.deadline.saturating_duration_since(Instant::now()))
+            step_waiting_for_tab(
+                access,
+                self.actor,
+                self.bound_tab,
+                finding,
+                forward,
+                going,
+                self.deadline.saturating_duration_since(Instant::now()),
+            )
         };
         Ok(Some(self.went(went.ok_or_else(nothing_found)?, events)))
     }
@@ -249,11 +275,11 @@ impl<A: crate::SessionAccess> Run<'_, A> {
         let (access, finding, by) = (self.access, self.finding, self.actor.author());
         access.take_places();
         let went = if self.at_the_window() {
-            choose(access, finding, index, by)
+            choose_for_tab(access, self.actor, self.bound_tab, finding, index, by)
         } else {
             self.hits_for_a_step(events)?;
             waiting_for(finding, self.deadline.saturating_duration_since(Instant::now()), || {
-                choose(access, finding, index, by)
+                choose_for_tab(access, self.actor, self.bound_tab, finding, index, by)
             })
         };
         let went = went.ok_or_else(|| {
@@ -279,19 +305,16 @@ impl<A: crate::SessionAccess> Run<'_, A> {
 }
 
 /// Where Find stands, for an answer.
+/// Captures `results` in ONE atomic snapshot BEFORE checking protection/withholding on that exact snapshot's
+/// `results.tab`, so concurrent Find runs can never swap protected hits into a previously cleared check (B11 R4).
 fn answer<A: crate::SessionAccess>(access: &A, actor: Actor, finding: &dyn Finding, listed: usize, went: Option<(u32, Hit)>) -> Value {
     let record = access.with(|s| s.viewing().find().clone());
-    // Hits from a document the person opened with a password are text read with it: none of them goes to an agent, whichever tab is being read now.
-    let mut about = None;
-    finding.with_results(&mut |results| about = results.tab);
-    let withheld = about.is_some_and(|tab| access.with(|s| s.tabs().withheld_from_agents(TabId(tab))));
-    // The hit gone to last, and where a step went, say where its tab is: not to an agent while that's withheld (S2's round), though the hits are its own.
-    let place_withheld = about.is_some_and(|tab| access.with(|s| s.tabs().tab(TabId(tab)).is_some_and(|tab| crate::place::place_for(s, actor, tab).is_none())));
-    // A hit stepped to from a withheld place is the next past it, so it's withheld too.
-    let current_withheld = access.with(|s| s.viewing().find_current_withheld());
+    let mut snap_tab: Option<u32> = None;
+    let mut snap_state: &'static str = "idle";
     let mut value = json!(null);
     finding.with_results(&mut |results| {
-        let state = match &results.end {
+        snap_tab = results.tab;
+        snap_state = match &results.end {
             _ if results.tab.is_none() => "idle",
             None => "running",
             Some(End::Finished) => "done",
@@ -305,7 +328,7 @@ fn answer<A: crate::SessionAccess>(access: &A, actor: Actor, finding: &dyn Findi
             "open": record.open,
             "query": record.query,
             "tab": results.tab,
-            "state": state,
+            "state": snap_state,
             "status": results.status(),
             "hits_total": p.total,
             "hits_listed": results.hits.len(),
@@ -318,14 +341,32 @@ fn answer<A: crate::SessionAccess>(access: &A, actor: Actor, finding: &dyn Findi
         if let (Some(value), Some(counts)) = (value.as_object_mut(), coverage_counts(&p).as_object()) {
             value.extend(counts.iter().map(|(key, count)| (key.clone(), count.clone())));
         }
-        if withheld {
-            value = json!({ "open": record.open, "tab": results.tab, "state": state, "protected": true, "protected_note": crate::PROTECTED_NOTE, "hits": [] });
-        } else if place_withheld || current_withheld {
-            value["current"] = Value::Null;
-        }
     });
+    // Verify the snapshotted `results.tab` in ONE session lock before disclosing any hit or current position.
+    // Fail closed if the tab closed between snapshot and authorization: `withheld_from_agents` returns false
+    // for missing tabs, so an agent must require a live, authorized tab before seeing any snapshotted hits (B11 R5).
+    let (withheld, place_withheld, current_withheld) = access.with(|s| {
+        let withheld = !actor.sees_protected()
+            && snap_tab.is_some_and(|tab| {
+                let id = TabId(tab);
+                s.tabs().tab(id).is_none() || s.tabs().withheld_from_agents(id)
+            });
+        let place_withheld = snap_tab.is_some_and(|tab| s.tabs().tab(TabId(tab)).is_some_and(|t| crate::place::place_for(s, actor, t).is_none()));
+        let current_withheld = s.viewing().find_current_withheld();
+        (withheld, place_withheld, current_withheld)
+    });
+    if withheld {
+        value = json!({ "open": record.open, "tab": snap_tab, "state": snap_state, "protected": true, "protected_note": crate::PROTECTED_NOTE, "hits": [] });
+    } else if place_withheld || current_withheld {
+        value["current"] = Value::Null;
+    }
     if let Some((tab, hit)) = went {
-        value["went_to"] = if place_withheld {
+        let went_withheld = !actor.sees_protected()
+            && access.with(|s| {
+                let id = TabId(tab);
+                s.tabs().tab(id).is_none() || s.tabs().withheld_from_agents(id)
+            });
+        value["went_to"] = if withheld || went_withheld || place_withheld {
             Value::Null
         } else {
             json!({ "tab": tab, "page": hit.page + 1, "start": hit.start, "end": hit.end })
@@ -452,7 +493,7 @@ mod tests {
             };
             let mut events = Vec::new();
             let asked = FindAsk::Step { forward: true, jump: false };
-            let answer = command(&window, Actor::Person, &asked, None, &mut events);
+            let answer = command(&window, Actor::Person, &asked, None, None, &mut events);
             let kept = window
                 .effects
                 .lock()
@@ -477,5 +518,65 @@ mod tests {
         });
         assert_eq!(counts["busy_pages"], 2, "{counts}");
         assert_eq!(counts["failed_pages"], 1, "{counts}");
+    }
+
+    /// Failure (Astra M5 Round 5 B11): a protected tab closes between `answer()` snapshotting `results` and
+    /// checking authorization; `withheld_from_agents()` returns false for missing tabs, disclosing decrypted hits.
+    #[test]
+    fn answer_fails_closed_when_protected_tab_closes_between_snapshot_and_auth() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let mut session = Session::new(TenPages);
+        let prot_tab = session.open(std::path::Path::new("/d/secret.pdf")).unwrap();
+        session.tabs_mut().note_password_used(prot_tab);
+
+        let mut results = Results::default();
+        results.begin(prot_tab.0, "secret", 10);
+        let generation = results.generation;
+        let progress = Progress {
+            pages_done: 10,
+            pages: 10,
+            pages_with_hits: 1,
+            total: 1,
+            ..Progress::default()
+        };
+        let secret_hit = Hit {
+            page: 0,
+            start: 0,
+            end: 6,
+            before: "top ".into(),
+            matched: "secret".into(),
+            after: " payload".into(),
+            hidden: false,
+        };
+        results.add(generation, vec![secret_hit.clone()], &progress);
+        results.finish(generation, End::Finished, progress);
+
+        struct CloseBeforeAuth {
+            session: Mutex<Session<TenPages>>,
+            prot_tab: TabId,
+            locks: AtomicUsize,
+        }
+        impl crate::SessionAccess for CloseBeforeAuth {
+            type Loader = TenPages;
+            fn with<R>(&self, step: impl FnOnce(&mut Session<TenPages>) -> R) -> R {
+                let n = self.locks.fetch_add(1, Ordering::SeqCst);
+                let mut s = self.session.lock().unwrap();
+                // Lock 0 = `record` read before snapshot; Lock 1 = authorization check right after snapshot!
+                if n == 1 {
+                    let _ = s.close(self.prot_tab);
+                }
+                step(&mut s)
+            }
+        }
+        let here = Here(Mutex::new(results));
+        let access = CloseBeforeAuth {
+            session: Mutex::new(session),
+            prot_tab,
+            locks: AtomicUsize::new(0),
+        };
+        let out = answer(&access, Actor::Agent(crate::Level::Control), &here, 20, Some((prot_tab.0, secret_hit)));
+        assert_eq!(out["protected"], true, "closed tab must fail closed for agents: {out}");
+        assert_eq!(out["hits"].as_array().map(Vec::len), Some(0), "must disclose zero hits: {out}");
+        assert!(out["went_to"].is_null(), "must disclose no went_to: {out}");
     }
 }

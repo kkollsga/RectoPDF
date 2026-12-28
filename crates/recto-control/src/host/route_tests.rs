@@ -94,8 +94,9 @@ fn whether_a_session_is_confined_costs_a_command_no_lock() {
             session.open(&run.join("a.pdf")).map(|_| ())
         })
         .unwrap();
-    // What `goto` took on main before quiet runs were confined (2026-11-13): its protected look, its hold, its move and its let-go.
-    const AS_BEFORE: u32 = 4;
+    // Atomic authorize+hold in `execute` (M5 B11) merged the protected look and hold into one lock, so `goto`
+    // takes 3 locks (authorize+hold, move, let-go) for both free and confined sessions (confinement adds 0 locks).
+    const AS_BEFORE: u32 = 3;
     assert_eq!(locks_for(&free), AS_BEFORE, "a free session's goto");
     assert_eq!(locks_for(&confined), AS_BEFORE, "a confined session's goto");
     // And what's read with no lock is the session's own: confined after the host was made, it says so.

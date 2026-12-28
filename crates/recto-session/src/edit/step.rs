@@ -4,6 +4,7 @@ use super::PageSlot;
 use super::instances::{self, PageInstanceId, RestoredSlots};
 use super::marks::{MarkStep, Marks};
 use super::multi;
+use super::page_box;
 use super::text;
 use crate::record::{SlotRun, StepRecord};
 
@@ -34,6 +35,8 @@ pub(super) enum Step {
     Multi(Box<multi::MultiStep>),
     /// Logical in-place text replacement/deletion step (see [`super::text`]).
     Text(Box<text::TextStep>),
+    /// Atomic lossless page-box (`/MediaBox` / `/CropBox`) step (see [`super::page_box`]).
+    PageBox(Box<page_box::PageBoxStep>),
 }
 
 impl Step {
@@ -58,6 +61,7 @@ impl Step {
             Self::Mark(step) => StepRecord::Mark(step.to_record()),
             Self::Multi(step) => StepRecord::Multi(step.to_record()),
             Self::Text(step) => StepRecord::Text(step.to_record()),
+            Self::PageBox(step) => StepRecord::PageBox(step.to_record()),
         }
     }
 
@@ -85,6 +89,7 @@ impl Step {
             StepRecord::Mark(step) => Self::Mark(Box::new(MarkStep::from_record(step))),
             StepRecord::Multi(step) => Self::Multi(Box::new(multi::MultiStep::from_record(step))),
             StepRecord::Text(step) => Self::Text(Box::new(text::TextStep::from_record(step))),
+            StepRecord::PageBox(step) => Self::PageBox(Box::new(page_box::PageBoxStep::from_record(step))),
         }
     }
 
@@ -96,6 +101,7 @@ impl Step {
             Self::Mark(step) => source != 0 && step.adds().iter().any(|mark| mark.source == source),
             Self::Multi(step) => step.uses_source(source),
             Self::Text(step) => step.uses_source(source),
+            Self::PageBox(step) => step.uses_source(source),
             _ => false,
         }
     }
@@ -110,6 +116,7 @@ impl Step {
             Self::Mark(step) => step.inverse_held_bytes(marks),
             Self::Multi(step) => step.inverse_held_bytes(has_instances),
             Self::Text(step) => step.held_bytes(),
+            Self::PageBox(step) => step.held_bytes(),
             _ => 0,
         }
     }
@@ -121,7 +128,16 @@ impl Step {
             Self::Mark(step) => step.held_bytes(),
             Self::Multi(step) => step.held_bytes(),
             Self::Text(step) => step.held_bytes(),
+            Self::PageBox(step) => step.held_bytes(),
             _ => 0,
+        }
+    }
+
+    pub(super) fn can_apply(&self, edits: &super::PageEdits) -> bool {
+        match self {
+            Self::Text(step) => super::text::can_apply(edits, step),
+            Self::PageBox(step) => super::page_box::can_apply(edits, step),
+            _ => true,
         }
     }
 
@@ -130,6 +146,40 @@ impl Step {
             Self::Restore { restored, .. } if restored.instances.is_none() => restored.slots.len(),
             Self::Multi(step) => step.legacy_restore_slots(),
             _ => 0,
+        }
+    }
+
+    pub(super) fn visit_sources(&self, mut f: impl FnMut(u16)) {
+        match self {
+            Self::Restore { restored, .. } => restored.slots.iter().for_each(|slot| f(slot.source)),
+            Self::Multi(multi) => {
+                if let multi::MultiStep::RestoreRuns { runs } = &**multi {
+                    for (_, restored) in runs {
+                        restored.slots.iter().for_each(|slot| f(slot.source));
+                    }
+                }
+            }
+            Self::Mark(step) => step.adds().iter().for_each(|mark| f(mark.source)),
+            Self::Text(step) => f(step.source),
+            Self::PageBox(step) => step.items.iter().for_each(|it| f(it.source)),
+            _ => {}
+        }
+    }
+
+    pub(super) fn remap_sources(&mut self, mut f: impl FnMut(&mut u16)) {
+        match self {
+            Self::Restore { restored, .. } => restored.slots.iter_mut().for_each(|slot| f(&mut slot.source)),
+            Self::Multi(multi) => {
+                if let multi::MultiStep::RestoreRuns { runs } = &mut **multi {
+                    for (_, restored) in runs {
+                        restored.slots.iter_mut().for_each(|slot| f(&mut slot.source));
+                    }
+                }
+            }
+            Self::Mark(step) => step.adds_mut().iter_mut().for_each(|mark| f(&mut mark.source)),
+            Self::Text(step) => f(&mut step.source),
+            Self::PageBox(step) => step.items.iter_mut().for_each(|it| f(&mut it.source)),
+            _ => {}
         }
     }
 }

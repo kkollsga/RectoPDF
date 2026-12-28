@@ -724,6 +724,7 @@ PageMap.pub turns: Option<Arc<[u8]>>
 PageOverride (pub struct, derives Clone, Debug, PartialEq, Eq)
 PageOverride.pub expected: Option<FileStamp>
 PageOverride.pub path: PathBuf
+PageOverride.pub size_changed: bool
 PageOverride.pub source_page: u32
 Pending (private struct, derives Default)
 Picture (private enum)
