@@ -35,7 +35,7 @@ pub fn stamp_key(s: FileStamp) -> StampKey {
     (s.device, s.inode, s.size, s.mtime_ns)
 }
 
-/// Cache key identifying one exact source page + its exact staged/artwork-only replacements.
+/// Cache key identifying one exact source page + its exact staged/artwork-only/reveal replacements.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct PreviewKey {
     pub tab: TabId,
@@ -44,6 +44,8 @@ pub struct PreviewKey {
     pub source_stamp_key: StampKey,
     pub source_page: u32,
     pub edits_hash: [u8; 32],
+    /// True for ephemeral Crop live-reveal expanded backdrops (never returned as main-canvas fallback overrides).
+    pub is_reveal: bool,
 }
 
 /// One pending materialization request snapshotted under the session lock and executed off-thread.
@@ -124,6 +126,7 @@ impl PreviewCache {
                     && k.source_page == target.source_page
                     && k.source_stamp_key == target.source_stamp_key
                     && k.source_path == target.source_path
+                    && k.is_reveal == target.is_reveal
                     && k.edits_hash != target.edits_hash
             })
             .max_by_key(|(_, v)| v.touched)

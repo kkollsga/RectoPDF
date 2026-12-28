@@ -9,8 +9,8 @@ use super::{MAX_BOX_COORD, MIN_BOX_COORD, PageBoxEdit, PageBoxError, PageBoxInfo
 use crate::blank::{DEFAULT_PAGE_SIZE, MAX_PAGE_PT, MIN_PAGE_PT};
 use std::collections::BTreeMap;
 
-/// Target orientation preset derived from the document's modal (standard) page dimensions.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Target orientation preset derived from the document's modal (standard) page dimensions or an ISO size.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum StandardOrientation {
     Portrait,
     Landscape,
@@ -29,12 +29,231 @@ impl StandardOrientation {
     }
 
     #[must_use]
-    pub fn name(self) -> &'static str {
+    pub const fn name(self) -> &'static str {
         match self {
             Self::Portrait => "portrait",
             Self::Landscape => "landscape",
         }
     }
+}
+
+/// Predefined ISO 216 standard paper sizes in PDF points (`[short_pt, long_pt]`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum IsoPaperSize {
+    A5,
+    A4,
+    A3,
+}
+
+impl IsoPaperSize {
+    pub const ALL: &'static [Self] = &[Self::A5, Self::A4, Self::A3];
+
+    /// Physical `[short_pt, long_pt]` dimensions in PDF points (1 pt = 1/72 in, rounded to 0.01 pt).
+    #[must_use]
+    pub const fn size_pt(self) -> [f32; 2] {
+        match self {
+            Self::A5 => [419.53, 595.28],
+            Self::A4 => [595.28, 841.89],
+            Self::A3 => [841.89, 1190.55],
+        }
+    }
+
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::A5 => "a5",
+            Self::A4 => "a4",
+            Self::A3 => "a3",
+        }
+    }
+
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::A5 => "A5",
+            Self::A4 => "A4",
+            Self::A3 => "A3",
+        }
+    }
+
+    /// Matches physical displayed page dimensions `(w_pt, h_pt)` (orientation-agnostic) against A5/A4/A3 within 1.5 pt.
+    #[must_use]
+    pub fn match_size_pt(w_pt: f32, h_pt: f32) -> Option<Self> {
+        if !w_pt.is_finite() || !h_pt.is_finite() || w_pt <= 0.0 || h_pt <= 0.0 {
+            return None;
+        }
+        let short = w_pt.min(h_pt);
+        let long = w_pt.max(h_pt);
+        Self::ALL.iter().copied().find(|size| {
+            let [s, l] = size.size_pt();
+            (short - s).abs() <= 1.5 && (long - l).abs() <= 1.5
+        })
+    }
+}
+
+/// Target crop preset: either the document's modal standard size (`paper: None`) or an explicit
+/// ISO paper size (`A5`, `A4`, `A3`), paired with an orientation (defaulting to [`StandardOrientation::Portrait`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct StandardPreset {
+    pub paper: Option<IsoPaperSize>,
+    pub orientation: StandardOrientation,
+}
+
+impl StandardPreset {
+    pub const WORDS: &'static [&'static str] = &[
+        "portrait",
+        "landscape",
+        "a5",
+        "a4",
+        "a3",
+        "a5-portrait",
+        "a5-landscape",
+        "a4-portrait",
+        "a4-landscape",
+        "a3-portrait",
+        "a3-landscape",
+    ];
+
+    #[must_use]
+    pub fn from_name(word: &str) -> Option<Self> {
+        match word.trim().to_ascii_lowercase().as_str() {
+            "portrait" => Some(Self {
+                paper: None,
+                orientation: StandardOrientation::Portrait,
+            }),
+            "landscape" => Some(Self {
+                paper: None,
+                orientation: StandardOrientation::Landscape,
+            }),
+            "a5" | "a5-portrait" => Some(Self {
+                paper: Some(IsoPaperSize::A5),
+                orientation: StandardOrientation::Portrait,
+            }),
+            "a5-landscape" => Some(Self {
+                paper: Some(IsoPaperSize::A5),
+                orientation: StandardOrientation::Landscape,
+            }),
+            "a4" | "a4-portrait" => Some(Self {
+                paper: Some(IsoPaperSize::A4),
+                orientation: StandardOrientation::Portrait,
+            }),
+            "a4-landscape" => Some(Self {
+                paper: Some(IsoPaperSize::A4),
+                orientation: StandardOrientation::Landscape,
+            }),
+            "a3" | "a3-portrait" => Some(Self {
+                paper: Some(IsoPaperSize::A3),
+                orientation: StandardOrientation::Portrait,
+            }),
+            "a3-landscape" => Some(Self {
+                paper: Some(IsoPaperSize::A3),
+                orientation: StandardOrientation::Landscape,
+            }),
+            _ => None,
+        }
+    }
+
+    #[must_use]
+    pub const fn canonical_name(self) -> &'static str {
+        match (self.paper, self.orientation) {
+            (None, StandardOrientation::Portrait) => "portrait",
+            (None, StandardOrientation::Landscape) => "landscape",
+            (Some(IsoPaperSize::A5), StandardOrientation::Portrait) => "a5-portrait",
+            (Some(IsoPaperSize::A5), StandardOrientation::Landscape) => "a5-landscape",
+            (Some(IsoPaperSize::A4), StandardOrientation::Portrait) => "a4-portrait",
+            (Some(IsoPaperSize::A4), StandardOrientation::Landscape) => "a4-landscape",
+            (Some(IsoPaperSize::A3), StandardOrientation::Portrait) => "a3-portrait",
+            (Some(IsoPaperSize::A3), StandardOrientation::Landscape) => "a3-landscape",
+        }
+    }
+}
+
+/// Physical displayed `[width_pt, height_pt]` accounting for `/UserUnit`, native `/Rotate`, and staged `extra_turns`.
+#[must_use]
+pub fn displayed_size_pt(info: &PageBoxInfo, extra_turns: u8) -> [f32; 2] {
+    let unit = if info.user_unit.is_finite() && info.user_unit > 0.0 {
+        info.user_unit
+    } else {
+        1.0
+    };
+    let raw_w = (info.visible_box[2] - info.visible_box[0]).abs() * unit;
+    let raw_h = (info.visible_box[3] - info.visible_box[1]).abs() * unit;
+    let total_turns = (((info.rotate_deg % 360) / 90) as u8).wrapping_add(extra_turns) & 3;
+    if total_turns & 1 == 1 { [raw_h, raw_w] } else { [raw_w, raw_h] }
+}
+
+/// Displayed orientation of a page (strictly `Landscape` only when width exceeds height by `> 0.5 pt`; `Portrait` default).
+#[must_use]
+pub fn displayed_orientation(info: &PageBoxInfo, extra_turns: u8) -> StandardOrientation {
+    let [w, h] = displayed_size_pt(info, extra_turns);
+    if w > h + 0.5 {
+        StandardOrientation::Landscape
+    } else {
+        StandardOrientation::Portrait
+    }
+}
+
+/// Computes an expanded user-space box for live reveal during interactive crop-handle expansion / content shifting
+/// when hidden content exists outside `info.visible_box` (either inside `info.media_box` or in `info.content_bounds`).
+/// Bounded to at most `4×` the visible span and valid PDF coordinates so hostile off-page paths cannot inflate memory.
+#[must_use]
+pub fn compute_reveal_box(info: &PageBoxInfo) -> Option<[f32; 4]> {
+    let vis = info.visible_box;
+    let vw = (vis[2] - vis[0]).abs();
+    let vh = (vis[3] - vis[1]).abs();
+    if !(vw.is_finite() && vh.is_finite() && vw >= MIN_PAGE_PT && vh >= MIN_PAGE_PT) {
+        return None;
+    }
+    // Check genuine expansion BEFORE adding visual padding so full-bleed completely visible pages do not trigger
+    // unnecessary reveal preview builds or rendering (Astra Round 1 M1).
+    let media_expands =
+        info.media_box[0] < vis[0] - 1.0 || info.media_box[1] < vis[1] - 1.0 || info.media_box[2] > vis[2] + 1.0 || info.media_box[3] > vis[3] + 1.0;
+    let content_expands = info
+        .content_bounds
+        .is_some_and(|cb| cb[0] < vis[0] - 1.0 || cb[1] < vis[1] - 1.0 || cb[2] > vis[2] + 1.0 || cb[3] > vis[3] + 1.0);
+    if !media_expands && !content_expands {
+        return None;
+    }
+    let mut rx0 = vis[0].min(info.media_box[0]);
+    let mut ry0 = vis[1].min(info.media_box[1]);
+    let mut rx1 = vis[2].max(info.media_box[2]);
+    let mut ry1 = vis[3].max(info.media_box[3]);
+    if let Some(cb) = info.content_bounds
+        && content_expands
+    {
+        let pad = 16.0;
+        if cb[0] < vis[0] - 1.0 {
+            rx0 = rx0.min(cb[0] - pad);
+        }
+        if cb[1] < vis[1] - 1.0 {
+            ry0 = ry0.min(cb[1] - pad);
+        }
+        if cb[2] > vis[2] + 1.0 {
+            rx1 = rx1.max(cb[2] + pad);
+        }
+        if cb[3] > vis[3] + 1.0 {
+            ry1 = ry1.max(cb[3] + pad);
+        }
+    }
+    // Bound expansion around `vis` to at most 1.5× `vis` beyond each side (4× total span) and within PDF limits.
+    let max_extra_x = (vw * 1.5).min(MAX_PAGE_PT * 0.5);
+    let max_extra_y = (vh * 1.5).min(MAX_PAGE_PT * 0.5);
+    rx0 = rx0.max(vis[0] - max_extra_x).clamp(MIN_BOX_COORD, MAX_BOX_COORD);
+    ry0 = ry0.max(vis[1] - max_extra_y).clamp(MIN_BOX_COORD, MAX_BOX_COORD);
+    rx1 = rx1.min(vis[2] + max_extra_x).clamp(MIN_BOX_COORD, MAX_BOX_COORD);
+    ry1 = ry1.min(vis[3] + max_extra_y).clamp(MIN_BOX_COORD, MAX_BOX_COORD);
+    if (rx1 - rx0) > MAX_PAGE_PT {
+        let cx = (vis[0] + vis[2]) * 0.5;
+        rx0 = (cx - MAX_PAGE_PT * 0.5).clamp(MIN_BOX_COORD, MAX_BOX_COORD - MAX_PAGE_PT);
+        rx1 = rx0 + MAX_PAGE_PT;
+    }
+    if (ry1 - ry0) > MAX_PAGE_PT {
+        let cy = (vis[1] + vis[3]) * 0.5;
+        ry0 = (cy - MAX_PAGE_PT * 0.5).clamp(MIN_BOX_COORD, MAX_BOX_COORD - MAX_PAGE_PT);
+        ry1 = ry0 + MAX_PAGE_PT;
+    }
+    let edit = PageBoxEdit::from_points([rx0, ry0, rx1, ry1], None).ok()?;
+    Some(edit.media_box_pt())
 }
 
 /// Upper sanity bound on physical page dimensions (PDF 1.6 allows `/UserUnit` up to 75,000 × 14,400 pt).
@@ -362,5 +581,77 @@ mod tests {
         .expect("sub-point MediaBox expansion");
         assert_eq!(sub_pt_edit.media_box_pt(), [0.0, 0.0, 595.0, 842.0]);
         assert_eq!(sub_pt_edit.crop_box_pt(), None);
+    }
+
+    /// Failure: ISO paper presets (`A5`, `A4`, `A3`) parse wrong names, fail orientation matching, or `compute_reveal_box`
+    /// fails to include cropped-out MediaBox / clipped content bounds or allows unbounded hostile coordinates.
+    #[test]
+    fn iso_paper_presets_orientation_and_reveal_box() {
+        assert_eq!(
+            StandardPreset::from_name("a4"),
+            Some(StandardPreset {
+                paper: Some(IsoPaperSize::A4),
+                orientation: StandardOrientation::Portrait,
+            })
+        );
+        assert_eq!(
+            StandardPreset::from_name("a4-landscape"),
+            Some(StandardPreset {
+                paper: Some(IsoPaperSize::A4),
+                orientation: StandardOrientation::Landscape,
+            })
+        );
+        assert_eq!(
+            StandardPreset::from_name("A5"),
+            Some(StandardPreset {
+                paper: Some(IsoPaperSize::A5),
+                orientation: StandardOrientation::Portrait,
+            })
+        );
+        assert_eq!(
+            StandardPreset::from_name("a3-landscape"),
+            Some(StandardPreset {
+                paper: Some(IsoPaperSize::A3),
+                orientation: StandardOrientation::Landscape,
+            })
+        );
+        assert_eq!(StandardPreset::from_name("bogus"), None);
+
+        assert_eq!(IsoPaperSize::match_size_pt(595.0, 842.0), Some(IsoPaperSize::A4));
+        assert_eq!(IsoPaperSize::match_size_pt(842.0, 595.0), Some(IsoPaperSize::A4));
+        assert_eq!(IsoPaperSize::match_size_pt(420.0, 595.0), Some(IsoPaperSize::A5));
+        assert_eq!(IsoPaperSize::match_size_pt(1191.0, 842.0), Some(IsoPaperSize::A3));
+        assert_eq!(IsoPaperSize::match_size_pt(612.0, 792.0), None);
+
+        // Portrait is default for square pages; Rotate 90 / extra_turns flip displayed orientation.
+        let square = PageBoxInfo {
+            media_box: [0.0, 0.0, 500.0, 500.0],
+            crop_box: None,
+            visible_box: [0.0, 0.0, 500.0, 500.0],
+            content_bounds: None,
+            has_clipped_content: false,
+            has_crop: false,
+            rotate_deg: 0,
+            user_unit: 1.0,
+            complete: true,
+        };
+        assert_eq!(displayed_orientation(&square, 0), StandardOrientation::Portrait);
+        assert_eq!(compute_reveal_box(&square), None);
+
+        // Cropped page reveals full MediaBox; clipped landscape reveals padded portrait content; hostile huge content stays bounded.
+        let cropped = PageBoxInfo {
+            media_box: [0.0, 0.0, 600.0, 800.0],
+            crop_box: Some([100.0, 100.0, 500.0, 700.0]),
+            visible_box: [100.0, 100.0, 500.0, 700.0],
+            content_bounds: Some([-50_000.0, -50_000.0, 50_000.0, 50_000.0]),
+            has_clipped_content: true,
+            has_crop: true,
+            rotate_deg: 0,
+            user_unit: 1.0,
+            complete: true,
+        };
+        let rev = compute_reveal_box(&cropped).expect("cropped reveal box");
+        assert!(rev[0] <= 0.0 && rev[1] <= 0.0 && rev[2] >= 600.0 && rev[3] >= 800.0);
+        assert!((rev[2] - rev[0]) <= 4.0 * 400.0 + 0.1 && (rev[3] - rev[1]) <= 4.0 * 600.0 + 0.1);
     }
 }

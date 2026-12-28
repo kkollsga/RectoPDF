@@ -9,6 +9,7 @@ import QuartzCore
         case closeIcon
         case segment
         case actionCell
+        case sizePill
         case utilityIcon
     }
 
@@ -18,6 +19,10 @@ import QuartzCore
     private var hovered = false
     private var pressed = false
     private var tracking: NSTrackingArea?
+    /// Dedicated fixed-size icon box + caption subviews for `.actionCell` so every icon is centered
+    /// horizontally & vertically in an identical bounding field with a consistent small margin above its text.
+    private let cellIconView: NSImageView?
+    private let cellCaptionView: TextLine?
 
     private var shownTitle: String {
         (compact && !item.compactTitle.isEmpty) ? item.compactTitle : item.title
@@ -32,6 +37,16 @@ import QuartzCore
     init(item: PanelItem, look: Look, target: AnyObject, action: Selector) {
         self.item = item
         self.look = look
+        if case .actionCell = look {
+            let iv = NSImageView()
+            iv.imageAlignment = .alignCenter
+            iv.imageScaling = .scaleProportionallyDown
+            self.cellIconView = iv
+            self.cellCaptionView = TextLine()
+        } else {
+            self.cellIconView = nil
+            self.cellCaptionView = nil
+        }
         super.init(frame: .zero)
         self.target = target
         self.action = action
@@ -42,13 +57,37 @@ import QuartzCore
         self.isEnabled = item.enabled
         self.toolTip = item.help.isEmpty ? item.title : item.help
         self.setAccessibilityLabel(item.help.isEmpty ? item.title : item.help)
+        if let iv = cellIconView, let lbl = cellCaptionView {
+            addSubview(iv)
+            addSubview(lbl)
+        }
         if case .segment = look {
             self.setAccessibilityRole(.radioButton)
             self.setAccessibilityValue(item.selected ? 1 : 0)
         } else if case .utilityIcon = look {
             self.setAccessibilityValue(item.selected ? 1 : 0)
+        } else if case .sizePill = look {
+            self.setAccessibilityValue(item.selected ? 1 : 0)
+        } else if case .actionCell = look {
+            self.setAccessibilityValue(item.selected ? 1 : 0)
         }
         applyLook()
+    }
+
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        super.hitTest(point) != nil ? self : nil
+    }
+
+    override func layout() {
+        super.layout()
+        if case .actionCell = look, let iv = cellIconView, let lbl = cellCaptionView {
+            let iconBoxW: CGFloat = 24
+            let iconBoxH: CGFloat = 20
+            let iconY: CGFloat = 5
+            let captionMargin: CGFloat = 3
+            iv.frame = NSRect(x: floor((bounds.width - iconBoxW) / 2), y: iconY, width: iconBoxW, height: iconBoxH)
+            lbl.frame = NSRect(x: 2, y: iconY + iconBoxH + captionMargin, width: max(bounds.width - 4, 16), height: 11)
+        }
     }
 
     @available(*, unavailable) required init?(coder: NSCoder) { fatalError() }
@@ -192,24 +231,56 @@ import QuartzCore
             let labelFg = destructiveActive
                 ? Theme.destructive.ns
                 : (item.selected && item.enabled ? Theme.accent.ns : (hovered && item.enabled ? Theme.textBody.ns : quietColor))
-            if let img = symbolImage(pointSize: 15.5, weight: item.selected ? .medium : .regular) {
+            image = nil
+            imagePosition = .noImage
+            title = ""
+            if let iv = cellIconView, let lbl = cellCaptionView {
+                iv.image = symbolImage(pointSize: 15.0, weight: item.selected ? .medium : .regular)
+                iv.contentTintColor = iconFg
+                lbl.set(
+                    shownTitle,
+                    font: .systemFont(ofSize: 9.0, weight: item.selected ? .semibold : .medium),
+                    color: labelFg,
+                    alignment: .center
+                )
+            }
+
+        case .sizePill:
+            layer?.cornerRadius = 6
+            if pressed {
+                layer?.backgroundColor = Theme.rowActive.ns.cgColor
+                layer?.borderWidth = 0.5
+                layer?.borderColor = Theme.panelBorder.ns.withAlphaComponent(0.65).cgColor
+            } else if item.selected && item.enabled {
+                layer?.backgroundColor = Theme.accent.ns.withAlphaComponent(Theme.dark ? 0.26 : 0.15).cgColor
+                layer?.borderWidth = 0.5
+                layer?.borderColor = Theme.accent.ns.withAlphaComponent(Theme.dark ? 0.55 : 0.40).cgColor
+            } else if hovered && item.enabled {
+                layer?.backgroundColor = Theme.rowActive.ns.withAlphaComponent(0.75).cgColor
+                layer?.borderWidth = 0.5
+                layer?.borderColor = Theme.panelBorder.ns.withAlphaComponent(0.55).cgColor
+            } else {
+                layer?.backgroundColor = Theme.segmentTrack.ns.withAlphaComponent(Theme.dark ? 0.55 : 0.70).cgColor
+                layer?.borderWidth = 0.5
+                layer?.borderColor = Theme.panelBorder.ns.withAlphaComponent(Theme.dark ? 0.40 : 0.55).cgColor
+            }
+            let fg = (item.selected && item.enabled) ? Theme.accent.ns : (hovered && item.enabled ? Theme.textStrong.ns : bodyColor)
+            if let img = symbolImage(pointSize: 11.0, weight: item.selected ? .semibold : .regular) {
                 image = img
-                imagePosition = .imageAbove
-                contentTintColor = iconFg
+                imagePosition = .imageLeading
+                contentTintColor = fg
+                attributedTitle = NSAttributedString(string: " " + shownTitle, attributes: [
+                    .font: NSFont.systemFont(ofSize: 10.5, weight: item.selected ? .semibold : .medium),
+                    .foregroundColor: fg,
+                ])
             } else {
                 image = nil
                 imagePosition = .noImage
+                attributedTitle = NSAttributedString(string: shownTitle, attributes: [
+                    .font: NSFont.systemFont(ofSize: 11.0, weight: item.selected ? .semibold : .medium),
+                    .foregroundColor: fg,
+                ])
             }
-            let para = NSMutableParagraphStyle()
-            para.alignment = .center
-            para.lineBreakMode = .byTruncatingTail
-            para.maximumLineHeight = 11
-            attributedTitle = NSAttributedString(string: shownTitle, attributes: [
-                .font: NSFont.systemFont(ofSize: 9.0, weight: item.selected ? .semibold : .medium),
-                .foregroundColor: labelFg,
-                .kern: 0.15,
-                .paragraphStyle: para,
-            ])
 
         case .utilityIcon:
             layer?.cornerRadius = 6
@@ -573,7 +644,7 @@ import QuartzCore
                 }
             case "secondary_strip":
                 for item in section.items {
-                    let btn = SidebarPanelButton(item: item, look: .readingAction(accentIcon: false), target: target, action: action)
+                    let btn = SidebarPanelButton(item: item, look: .sizePill, target: target, action: action)
                     secondaryBtns.append(btn)
                     buttons[item.id] = btn
                     card.addSubview(btn)

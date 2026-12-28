@@ -15,7 +15,9 @@ use lopdf::{Dictionary, IndexedReader, Object, ObjectId, PageMapEntry, content::
 use std::collections::HashSet;
 
 mod preset;
-pub use preset::{StandardOrientation, modal_standard_page_size};
+mod snap;
+pub use preset::{IsoPaperSize, StandardOrientation, StandardPreset, compute_reveal_box, displayed_orientation, displayed_size_pt, modal_standard_page_size};
+pub use snap::{CropSnapResult, snap_crop_resize, snap_crop_shift};
 
 /// Minimum allowed box coordinate in PDF user-space points.
 pub const MIN_BOX_COORD: f32 = -14_400.0;

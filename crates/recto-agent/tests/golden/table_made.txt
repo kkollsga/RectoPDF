@@ -230,8 +230,8 @@ row 57 page box-info: 944b3e685266f581 787 bytes
 help page box-info: 3605da8fdea3a90f 508 bytes
 usage page box-info: 4a275d263f1f0101 47 bytes
 by tag page_box_info: 16ace4f2510f83e6 13 bytes
-row 58 page box: 2e6d4f453d2a27e7 2218 bytes
-help page box: ef6a9474f24fdece 1488 bytes
+row 58 page box: af7a3facd2b86886 2406 bytes
+help page box: 14353bd3531e20ae 1565 bytes
 usage page box: 554960a704f0953a 173 bytes
 by tag page_box: 8d42edfcedf9e0ff 8 bytes
 row 59 edits: b00ba7b55248a85a 603 bytes
@@ -892,6 +892,6 @@ family settings: cbf29ce484222325 0 bytes
 family skill: 263c8540bc3d3bc9 284 bytes
 family budget: aec822ae884cf326 558 bytes
 family qa: e0649f6e0ddfb01d 14988 bytes
-help --json: b711c81d49e7cdca 180179 bytes
+help --json: 1597943e49f2deba 180256 bytes
 SKILL.md: ef313c4ac1632959 34147 bytes
-REFERENCE.md: e0781cb267c10793 117900 bytes
+REFERENCE.md: 36e0f20f429f191c 117977 bytes

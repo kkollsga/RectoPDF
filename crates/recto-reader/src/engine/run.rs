@@ -571,11 +571,19 @@ fn render_thumbnail_at_rest(
     }
     let hidden = super::selection::hidden_for(shared, want.tab, &want.key.path);
     open.doc.hidden.draw_for(want.tab, hidden);
+    let is_reveal = want.key.max_edge > crate::thumbnails::MAX_THUMBNAIL_EDGE;
     let pixels = crate::thumbnails::render_from_doc(&mut open.doc, &mut open.looks, &want.key, generation);
     drop(_thumb_guard);
     // Check replacement BEFORE inserting rendered pixels (Astra M2 Round 2 SF4).
     let file_changed = seen_replaced(open) | std::mem::take(&mut open.replaced);
-    if file_changed {
+    if is_reveal {
+        // Ephemeral Crop live-reveal PDFs are rendered once and immediately closed (0 idle handles/workers;
+        // never emit `file_replaced` for an ephemeral temp PDF).
+        renderers.remove(&want.key.path);
+        if file_changed {
+            return true;
+        }
+    } else if file_changed {
         open.looks.clear();
         open.length_told = false;
         thumbs.clear();

@@ -1684,9 +1684,14 @@ fn crop_fallback_retention_failed_inspect_no_loop_and_place_box_clears_on_tab_sw
     };
     let panes = app.core().host.session.with_session(|s| crate::read(s, &held).panes);
     let q = std::sync::Arc::clone(&app.core().core);
-    let immediate = crate::text_editor::collect_page_overrides(app.core().tools.text_editor(), &app.core().host.session, &panes, move || {
-        q.push(crate::queue::CoreCall::Reconcile)
-    });
+    let (immediate, _) = crate::text_editor::collect_page_overrides(
+        app.core().tools.text_editor(),
+        &app.core().host.session,
+        &panes,
+        recto_reader::paper::PaperKind::White,
+        0,
+        move || q.push(crate::queue::CoreCall::Reconcile),
+    );
     assert!(
         immediate.first().and_then(|m| m.get(&0)).is_some(),
         "S1: previous ready preview must remain installed as fallback while replacement builds"
@@ -1758,4 +1763,394 @@ fn crop_fallback_retention_failed_inspect_no_loop_and_place_box_clears_on_tab_sw
         !app.core().tools.text_editor().overlay().m5.place_box_mode,
         "S9: exiting Text after failed inspection must clear place_box_mode"
     );
+}
+
+/// Failure: predefined ISO paper sizes (`A5`/`A4`/`A3`), active Portrait/Landscape selected state in the Crop
+/// sidebar menu, magnetic `snap_sizes` in `CropOverlay`, or the live-reveal backdrop (and protected isolation) break.
+#[test]
+fn crop_iso_sizes_active_orientation_snap_sizes_and_live_reveal() {
+    let disk = Disk::new();
+    let pdf = disk.files().join("iso-reveal.pdf");
+    std::fs::write(&pdf, make_clipped_portrait_pdf()).expect("write clipped pdf");
+    let locked = disk.files().join("iso-locked.pdf");
+    std::fs::write(&locked, make_locked_pdf("Secret")).expect("write locked pdf");
+    let app = disk.start();
+    app.open(&pdf);
+    app.act(UiAction::Menu { id: "edit_mode.enter".into() });
+    app.act(UiAction::Menu { id: "edit_tool.crop".into() });
+    app.settle();
+
+    // 1. Landscape A4 highlights `crop.landscape` + `crop.size_a4` in sidebar panel and emits A5/A4/A3 snap sizes.
+    let panel = crate::core::editing::panel_model(&app.core().window, &app.core().published, &app.core().tools);
+    let find_item = |p: &crate::menus::PanelModel, id: &str| p.sections.iter().flat_map(|s| &s.items).find(|i| i.id == id).cloned();
+    assert!(
+        find_item(&panel, "crop.landscape").unwrap().selected,
+        "Landscape must be selected on landscape page"
+    );
+    assert!(
+        !find_item(&panel, "crop.portrait").unwrap().selected,
+        "Portrait must be unselected on landscape page"
+    );
+    assert!(find_item(&panel, "crop.size_a4").unwrap().selected, "A4 must be selected on A4 page");
+    assert!(!find_item(&panel, "crop.size_a5").unwrap().selected);
+    assert!(!find_item(&panel, "crop.size_a3").unwrap().selected);
+
+    let crop = app.core().tools.text_editor().overlay().m5.crop.expect("crop overlay");
+    assert!(crop.preview.is_landscape);
+    assert_eq!(crop.preview.active_paper, Some("a4"));
+    let snap_labels: Vec<&str> = crop.preview.snap_sizes.iter().map(|s| s.label).collect();
+    assert_eq!(snap_labels, vec!["A5", "A4", "A3"]);
+    assert!(crop.preview.reveal_rect.is_some(), "clipped content must expose reveal_rect");
+    // Wait briefly for the sandboxed reveal thumbnail to land in `Thumbnails` and verify `crop_reveal:<id>` bytes decode cleanly.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let mut reveal_id = 0u64;
+    while std::time::Instant::now() < deadline {
+        if let Some(c) = app.core().tools.text_editor().overlay().m5.crop
+            && c.preview.reveal_image_id != 0
+        {
+            reveal_id = c.preview.reveal_image_id;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20)); // ratchet: poll
+    }
+    assert_ne!(reveal_id, 0, "unprotected clipped page must render a sandboxed reveal image");
+    let raw = app
+        .core()
+        .tools
+        .text_editor()
+        .font_bytes(&format!("crop_reveal:{reveal_id}"))
+        .expect("crop_reveal bytes");
+    assert!(raw.len() > 8);
+    let rw = u32::from_le_bytes(raw[0..4].try_into().unwrap());
+    let rh = u32::from_le_bytes(raw[4..8].try_into().unwrap());
+    assert!(rw > 0 && rh > 0 && rw <= 768 && rh <= 768 && raw.len() == 8 + (rw as usize) * (rh as usize) * 4);
+    // Reject wrong image_id (cannot probe arbitrary thumbnails).
+    assert!(app.core().tools.text_editor().font_bytes(&format!("crop_reveal:{}", reveal_id + 999)).is_none());
+
+    // 2. Toggle to Portrait: keeps A4 size (`595.28 × 841.89`) and flips selected state to Portrait + A4!
+    app.act(UiAction::Menu { id: "crop.portrait".into() });
+    app.settle();
+    let panel = crate::core::editing::panel_model(&app.core().window, &app.core().published, &app.core().tools);
+    assert!(find_item(&panel, "crop.portrait").unwrap().selected);
+    assert!(!find_item(&panel, "crop.landscape").unwrap().selected);
+    assert!(find_item(&panel, "crop.size_a4").unwrap().selected);
+
+    // 3. Click A5 while Portrait is active -> `419.53 × 595.28` Portrait, A5 + Portrait selected; then Landscape -> A5 Landscape!
+    app.act(UiAction::Menu { id: "crop.size_a5".into() });
+    app.settle();
+    let c_a5 = app.core().tools.text_editor().overlay().m5.crop.expect("crop a5");
+    assert!(!c_a5.preview.is_landscape && c_a5.preview.active_paper == Some("a5"));
+    assert!(((c_a5.pdf_visible_box[2] - c_a5.pdf_visible_box[0]) - 419.53).abs() < 0.1);
+    assert!(((c_a5.pdf_visible_box[3] - c_a5.pdf_visible_box[1]) - 595.28).abs() < 0.1);
+
+    app.act(UiAction::Menu { id: "crop.landscape".into() });
+    app.settle();
+    let c_a5l = app.core().tools.text_editor().overlay().m5.crop.expect("crop a5 landscape");
+    assert!(c_a5l.preview.is_landscape && c_a5l.preview.active_paper == Some("a5"));
+    assert!(((c_a5l.pdf_visible_box[2] - c_a5l.pdf_visible_box[0]) - 595.28).abs() < 0.1);
+    assert!(((c_a5l.pdf_visible_box[3] - c_a5l.pdf_visible_box[1]) - 419.53).abs() < 0.1);
+
+    // 4. Click A3 while Landscape is active -> A3 Landscape (`1190.55 × 841.89`).
+    app.act(UiAction::Menu { id: "crop.size_a3".into() });
+    app.settle();
+    let c_a3l = app.core().tools.text_editor().overlay().m5.crop.expect("crop a3 landscape");
+    assert!(c_a3l.preview.is_landscape && c_a3l.preview.active_paper == Some("a3"));
+
+    // 4b. Reset back to clipped landscape A4 and verify Rust-owned `crop_snap:*` queries (B3 + S5 + S6).
+    app.act(UiAction::Menu { id: "crop.reset".into() });
+    app.settle();
+    let snap_raw = app
+        .core()
+        .tools
+        .text_editor()
+        .font_bytes("crop_snap:resize:4:0,0,612,792:-15,51:8")
+        .expect("crop_snap resize");
+    let snap_json: serde_json::Value = serde_json::from_slice(&snap_raw).expect("snap json");
+    assert_eq!(snap_json["badge"].as_str(), Some("Snap: A4 · 595 × 842 pt"));
+
+    // 4c. S2: Both staged rotation AND `tab.view_rotation` must update displayed orientation, snap labels,
+    // and invalidate/rebuild the reveal bitmap with the matching orientation.
+    let wait_reveal = |old_id: u64| -> u64 {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while std::time::Instant::now() < deadline {
+            if let Some(c) = app.core().tools.text_editor().overlay().m5.crop
+                && c.preview.reveal_image_id != 0
+                && c.preview.reveal_image_id != old_id
+            {
+                return c.preview.reveal_image_id;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20)); // ratchet: poll
+        }
+        0
+    };
+    let rev_before_rot = wait_reveal(0);
+    assert_ne!(rev_before_rot, 0, "reveal ready before rotation");
+    app.act(UiAction::Menu { id: "rotate.right".into() });
+    app.settle();
+    let rev_after_rot = wait_reveal(rev_before_rot);
+    assert_ne!(rev_after_rot, 0, "S2: staged rotated page must produce a fresh reveal image id");
+    assert_ne!(rev_after_rot, rev_before_rot);
+    app.act(UiAction::Menu { id: "edit.undo".into() });
+    app.settle();
+    let rev_after_undo = wait_reveal(rev_after_rot);
+    assert_ne!(rev_after_undo, 0);
+
+    // Exercise `tab.view_rotation = 1` (view-only quarter turn on landscape A4 -> displays Portrait!):
+    let active_tab = app.core().host.session.with_session(|s| s.tabs().active()).expect("active tab");
+    app.core().host.session.with_session(|s| {
+        s.tabs_mut().set_view_rotation(active_tab, 1);
+    });
+    app.core().core.push(crate::queue::CoreCall::Reconcile);
+    app.settle();
+    let c_vrot = app.core().tools.text_editor().overlay().m5.crop.expect("crop view_rotation");
+    assert!(
+        !c_vrot.preview.is_landscape,
+        "S2: view_rotation=1 must flip landscape A4 into displayed Portrait"
+    );
+    let vrot_shift_raw = app
+        .core()
+        .tools
+        .text_editor()
+        .font_bytes("crop_snap:shift:0,0,841.89,595.28:-48,0:8")
+        .expect("vrot shift snap");
+    let vrot_shift: serde_json::Value = serde_json::from_slice(&vrot_shift_raw).expect("vrot shift json");
+    assert!(
+        vrot_shift["badge"].as_str().is_some_and(|b| b.starts_with("Snap: Top edge")),
+        "S2: view_rotation=1 local minX snap must report Top edge, got {vrot_shift}"
+    );
+    let rev_after_vrot = wait_reveal(rev_after_undo);
+    assert_ne!(rev_after_vrot, 0, "S2: view_rotation must rebuild reveal bitmap with rotated pixels");
+    // Round 3 S2: Clicking Landscape while `view_rotation = 1` (currently displayed Portrait) must honor
+    // `view_rotation` in `PageBox` execution so the resulting displayed page becomes Landscape!
+    app.act(UiAction::Menu { id: "crop.landscape".into() });
+    app.settle();
+    let c_vrot_land = app.core().tools.text_editor().overlay().m5.crop.expect("crop vrot landscape");
+    assert!(
+        c_vrot_land.preview.is_landscape,
+        "Round 3 S2: clicking Landscape under view_rotation=1 must produce displayed Landscape"
+    );
+    app.act(UiAction::Menu { id: "edit.undo".into() });
+    app.settle();
+    app.core().host.session.with_session(|s| {
+        s.tabs_mut().set_view_rotation(active_tab, 0);
+    });
+    app.core().core.push(crate::queue::CoreCall::Reconcile);
+    app.settle();
+    let rev_after_vrot_reset = wait_reveal(0);
+    assert_ne!(rev_after_vrot_reset, 0);
+
+    // 4c2. S4: Switching paper (`paper.dark`) while Crop reveal is active must NOT discard the newly queued Dark reveal.
+    app.act(UiAction::Menu { id: "paper.dark".into() });
+    app.settle();
+    let rev_dark = wait_reveal(rev_after_vrot_reset);
+    assert_ne!(rev_dark, 0, "S4: paper change must preserve and complete the newly queued Dark reveal");
+    app.act(UiAction::Menu { id: "paper.white".into() });
+    app.settle();
+    let rev_ready = wait_reveal(rev_dark);
+    assert_ne!(rev_ready, 0);
+
+    // 4c3. S1: Visible sidebar thumbnails adapt their edge to the remaining cache budget under an active 768px reveal
+    // so 6 visible rows at 320px all schedule and stay resident simultaneously without starving or evicting the reveal.
+    let s1_cache = recto_reader::thumbnails::Thumbnails::new();
+    let s1_pe = crate::page_editor::PageEditor::new(std::sync::Arc::clone(&s1_cache));
+    let s1_stamp = recto_platform::FileStamp {
+        device: 9,
+        inode: 99,
+        size: 4096,
+        mtime_ns: 99,
+    };
+    let rev_key = recto_reader::thumbnails::ThumbKey {
+        tab: 55,
+        own_file: false,
+        path: PathBuf::from("/s1-reveal.pdf"),
+        stamp_key: recto_reader::thumbnails::ThumbKey::stamp_key(Some(s1_stamp)),
+        source_page: 0,
+        extra_turns: 0,
+        max_edge: 768,
+        paper: recto_reader::PaperKind::White,
+        hidden_version: 0,
+    };
+    s1_pe.sync(crate::page_editor::SyncInput {
+        tab: Some(recto_session::TabId(55)),
+        page_count: 6,
+        current_page: 0,
+        edit_mode: true,
+        can_edit: true,
+        has_outline: false,
+        toc_open: true,
+        sidebar_hidden: false,
+        page_grid: false,
+        withheld: false,
+        hidden_version: 0,
+        paper: recto_reader::PaperKind::White,
+        map: recto_reader::tiles::PageMap {
+            files: vec![PathBuf::from("/s1-doc.pdf")],
+            own: Some(s1_stamp),
+            ..recto_reader::tiles::PageMap::default()
+        },
+        undo_redo_titles: ("Undo", "Redo"),
+        page_labels: None,
+    });
+    let rev_gen = s1_cache.stats().generation;
+    assert!(s1_cache.set_reveal(Some(recto_reader::thumbnails::ThumbWant {
+        tab: 55,
+        own_file: false,
+        expected_stamp: Some(s1_stamp),
+        key: rev_key.clone(),
+        expected_generation: rev_gen,
+    })));
+    assert!(s1_cache.insert(
+        rev_key.clone(),
+        recto_reader::thumbnails::ThumbPixels {
+            image_id: 0,
+            width: 768,
+            height: 768,
+            bgra: std::sync::Arc::from(vec![0u8; 768 * 768 * 4]),
+        },
+        rev_gen,
+    ));
+    let (s1_rows, s1_wake) = s1_pe.thumbs(0, 6, 320, |_| Some((595.0, 842.0)));
+    assert_eq!(s1_rows.len(), 6);
+    assert!(s1_wake);
+    let s1_stats = s1_cache.stats();
+    assert!(
+        s1_stats.pending >= 6,
+        "S1: all 6 visible rows must be scheduled at adapted edge alongside 768px reveal (pending={})",
+        s1_stats.pending
+    );
+    let avail = s1_stats.max_bytes.saturating_sub(s1_cache.reveal_reserved_bytes());
+    let expected_edge = (((avail / 7) / 8) as f64).sqrt().floor() as u16;
+    assert!(
+        expected_edge < 320,
+        "S1: edge ({expected_edge}) must adapt down below 320px to fit 6 rows beside 768px reveal"
+    );
+    let s1_stamp_key = recto_reader::thumbnails::ThumbKey::stamp_key(Some(s1_stamp));
+    for page_idx in 0..6u32 {
+        let k = recto_reader::thumbnails::ThumbKey {
+            tab: 55,
+            own_file: true,
+            path: PathBuf::from("/s1-doc.pdf"),
+            stamp_key: s1_stamp_key,
+            source_page: page_idx,
+            extra_turns: 0,
+            max_edge: expected_edge,
+            paper: recto_reader::PaperKind::White,
+            hidden_version: 0,
+        };
+        let e = u32::from(expected_edge);
+        assert!(s1_cache.insert(
+            k,
+            recto_reader::thumbnails::ThumbPixels {
+                image_id: 0,
+                width: e,
+                height: e,
+                bgra: std::sync::Arc::from(vec![0u8; (e * e * 4) as usize]),
+            },
+            s1_stats.generation,
+        ));
+    }
+    let (s1_rows_after, s1_wake_after) = s1_pe.thumbs(0, 6, 320, |_| Some((595.0, 842.0)));
+    assert!(!s1_wake_after, "S1: all 6 adapted visible rows must remain cached with zero churn");
+    assert!(s1_rows_after.iter().all(|r| r.image_id != 0), "S1: every visible row must have an image_id");
+    assert!(s1_cache.get(&rev_key).is_some(), "S1: active 768px reveal must remain resident");
+    assert!(s1_cache.stats().used_bytes <= s1_cache.stats().max_bytes);
+
+    // 4d. S4: Memory pressure must immediately clear the reveal backdrop AND suppress reconstruction across reconcile.
+    app.core().core.push(crate::queue::CoreCall::MemoryPressure(true));
+    app.settle();
+    app.core().core.push(crate::queue::CoreCall::Reconcile);
+    app.settle();
+    let after_mp = app.core().tools.text_editor().overlay().m5.crop.expect("crop after pressure");
+    assert_eq!(after_mp.preview.reveal_image_id, 0, "S4: memory pressure must keep reveal suppressed");
+    assert_eq!(app.core().tools.text_editor().previews().stats().0, 0, "S4: reveal preview PDF retired");
+
+    // Re-entering Crop lifts pressure suppression; leaving Crop directly from a ready unprotected reveal
+    // must immediately retire BOTH the reveal preview PDF AND thumbnail bytes on that exact reconcile (S1 + M2).
+    app.act(UiAction::Menu { id: "edit_tool.pages".into() });
+    app.settle();
+    app.act(UiAction::Menu { id: "edit_tool.crop".into() });
+    app.settle();
+    let rev_again = wait_reveal(0);
+    assert_ne!(rev_again, 0, "re-entering Crop restores reveal after memory pressure");
+    assert!(app.core().tools.text_editor().previews().stats().0 >= 1);
+    app.act(UiAction::Menu { id: "edit_tool.pages".into() });
+    app.settle();
+    assert_eq!(
+        app.core().tools.text_editor().previews().stats().0,
+        0,
+        "S1: exiting Crop must retire expanded reveal preview PDF immediately"
+    );
+    assert_eq!(
+        app.core().tools.page_editor().thumb_stats().used_bytes,
+        0,
+        "M2: exiting Crop must free reveal bytes immediately"
+    );
+    assert!(
+        app.core().tools.text_editor().font_bytes(&format!("crop_reveal:{rev_again}")).is_none(),
+        "M2: stale reveal id rejected after Crop exit"
+    );
+
+    // 4e. S8: `preset_for_action` rejects a mismatched originating tab so Apply All cannot leak Tab A's preset to Tab B.
+    app.act(UiAction::Menu { id: "edit_tool.crop".into() });
+    app.settle();
+    assert!(
+        app.core()
+            .tools
+            .text_editor()
+            .page_box
+            .preset_for_action(Some(recto_session::TabId(99_999)), crate::menus::CropAction::Portrait)
+            .is_none(),
+        "S8: mismatched tab must refuse stale preset resolution"
+    );
+
+    // 5. Protected tab: person sees true Landscape + A4 in `panel_model`, while agent-facing QA redaction strips
+    // all document-derived Crop state (B1) and reveal stays completely disabled (Rule 5).
+    app.open(&locked);
+    app.settle();
+    let prompt_id = app.reader().password_prompt.expect("password prompt").id;
+    app.core()
+        .tools
+        .prompts()
+        .password_answered(prompt_id, Some("Secret".into()), &app.core().core, &app.core().window);
+    app.settle();
+    let c_prot = app.core().tools.text_editor().overlay().m5.crop.expect("crop protected");
+    assert!(c_prot.protected_tab);
+    assert!(c_prot.preview.reveal_rect.is_none());
+    assert_eq!(c_prot.preview.reveal_image_id, 0);
+    assert!(app.core().tools.text_editor().font_bytes(&format!("crop_reveal:{reveal_id}")).is_none());
+
+    let prot_panel = crate::core::editing::panel_model(&app.core().window, &app.core().published, &app.core().tools);
+    assert!(find_item(&prot_panel, "crop.landscape").unwrap().selected, "person still sees Landscape");
+    assert!(find_item(&prot_panel, "crop.size_a4").unwrap().selected, "person still sees A4");
+    let mut qa_json = json!({
+        "panel": {
+            "open": prot_panel.open,
+            "items": prot_panel.sections.iter().flat_map(|s| &s.items).map(|i| json!({
+                "id": i.id,
+                "title": i.title,
+                "selected": i.selected,
+                "enabled": i.enabled,
+            })).collect::<Vec<_>>(),
+        }
+    });
+    crate::core::qa::redact_protected_qa_panel(&mut qa_json);
+    let qa_items = qa_json["panel"]["items"].as_array().expect("qa items");
+    for id in [
+        "crop.fit_content",
+        "crop.portrait",
+        "crop.landscape",
+        "crop.size_a5",
+        "crop.size_a4",
+        "crop.size_a3",
+    ] {
+        let item = qa_items.iter().find(|v| v["id"] == id).expect(id);
+        assert_eq!(item["selected"], json!(false), "B1: protected QA panel must redact {id}");
+    }
+    let fit_item = qa_items.iter().find(|v| v["id"] == "crop.fit_content").unwrap();
+    assert_eq!(fit_item["title"], json!("Fit"), "B1: protected QA panel must redact Uncrop title");
+
+    // 6. Exiting Edit Mode cleanly closes Crop.
+    app.act(UiAction::Menu { id: "edit_mode.done".into() });
+    app.settle();
+    assert!(app.core().tools.text_editor().overlay().m5.crop.is_none());
 }

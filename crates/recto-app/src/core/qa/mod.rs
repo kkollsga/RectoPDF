@@ -117,6 +117,37 @@ fn updates_takes_input(inner: &Inner) -> bool {
     inner.life.window_interactive()
 }
 
+/// Redacts document-derived Crop sidebar panel state (`selected` orientation/ISO size and `"Uncrop"` title)
+/// from agent-facing QA JSON responses while leaving the person's on-screen UI unchanged (Astra Round 1 B1).
+pub(crate) fn redact_protected_qa_panel(value: &mut Value) {
+    let redact_panel = |panel: &mut Value| {
+        let Some(items) = panel.get_mut("items").and_then(Value::as_array_mut) else {
+            return;
+        };
+        for item in items {
+            let Some(id) = item.get("id").and_then(Value::as_str).map(str::to_owned) else {
+                continue;
+            };
+            match id.as_str() {
+                "crop.fit_content" => {
+                    item["selected"] = Value::Bool(false);
+                    item["title"] = Value::String("Fit".to_string());
+                }
+                "crop.portrait" | "crop.landscape" | "crop.size_a5" | "crop.size_a4" | "crop.size_a3" => {
+                    item["selected"] = Value::Bool(false);
+                }
+                _ => {}
+            }
+        }
+    };
+    if let Some(panel) = value.get_mut("panel") {
+        redact_panel(panel);
+    }
+    if let Some(panel) = value.get_mut("sidebar").and_then(|s| s.get_mut("panel")) {
+        redact_panel(panel);
+    }
+}
+
 /// How long the UI thread may take with a QA request before the answer is that it's stuck.
 const UI_ANSWER_WAIT: Duration = Duration::from_secs(30);
 /// How long a shot waits for the page view to settle before it's taken anyway, saying so.
@@ -271,6 +302,20 @@ impl QaBridge {
         self.inner.get().and_then(Weak::upgrade)
     }
 
+    /// Snapshot of whether the active tab or most recently published panel model is protected, plus the monotonic
+    /// protected-panel counter (catches protected snapshots across any intervening tab switch — Astra Round 2 B1).
+    fn panel_protection_snapshot(&self) -> (bool, u64) {
+        let Some(inner) = self.inner() else { return (false, 0) };
+        let (last_panel_prot, seq) = inner.tools.text_editor().page_box.panel_protection_stamp();
+        let active_prot = inner.tools.text_editor().page_box.is_protected_tab()
+            || inner.host.session.with_session(|s| {
+                s.tabs()
+                    .active()
+                    .is_some_and(|id| s.tabs().withheld_from_agents(id) || s.tabs().needs_password(id))
+            });
+        (last_panel_prot || active_prot, seq)
+    }
+
     /// Every page view: one, or a comparison's panes.
     fn engines(&self) -> Vec<Engine> {
         self.inner()
@@ -345,6 +390,9 @@ impl QaBridge {
                 std::thread::sleep(ANIMATION_POLL);
             }
         }
+        // Capture panel protection state BEFORE asking Swift so a tab switch from protected -> unprotected
+        // between capture and decode can never slip a protected Crop panel snapshot past redaction (Astra Round 2 B1).
+        let (prot_before, seq_before) = self.panel_protection_snapshot();
         let pending = PendingVerb::admit(self, verb);
         let id = pending.id();
         self.listener.qa_request(id, verb.to_string(), value.to_string());
@@ -359,7 +407,12 @@ impl QaBridge {
                         Ok(text) => {
                             #[cfg(test)]
                             answer_lock_tests::before_decode();
-                            Ok(serde_json::from_str(&text).unwrap_or(Value::Null))
+                            let mut val = serde_json::from_str(&text).unwrap_or(Value::Null);
+                            let (prot_after, seq_after) = self.panel_protection_snapshot();
+                            if prot_before || prot_after || seq_after != seq_before {
+                                redact_protected_qa_panel(&mut val);
+                            }
+                            Ok(val)
                         }
                         Err(words) => Err(AgentError::new(Code::QA_FAILED, words, exit::FAILED)),
                     };

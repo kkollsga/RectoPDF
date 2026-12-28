@@ -66,42 +66,6 @@ struct TextFormatModel: Decodable, Equatable {
     }
 }
 
-/// Rust-decided Crop / Uncrop overlay geometry in shown page-layer coordinates (Edit Mode M5).
-struct CropOverlayModel: Decodable {
-    let active: Bool
-    let tabId: UInt32
-    let page: UInt32
-    let protectedTab: Bool
-    let loading: Bool
-    let previewReady: Bool
-    let overrideGen: UInt64
-    let tilesCovered: Bool
-    let applyAll: Bool
-    let hasBoxEdit: Bool
-    let hasClippedContent: Bool
-    let visibleRect: [Float]
-    let contentRect: [Float]?
-    let pdfVisibleBox: [Float]
-    let summary: String
-    let fitLabel: String
-
-    enum CodingKeys: String, CodingKey {
-        case active, page, loading, summary
-        case tabId = "tab_id"
-        case protectedTab = "protected_tab"
-        case previewReady = "preview_ready"
-        case overrideGen = "override_gen"
-        case tilesCovered = "tiles_covered"
-        case applyAll = "apply_all"
-        case hasBoxEdit = "has_box_edit"
-        case hasClippedContent = "has_clipped_content"
-        case visibleRect = "visible_rect"
-        case contentRect = "content_rect"
-        case pdfVisibleBox = "pdf_visible_box"
-        case fitLabel = "fit_label"
-    }
-}
-
 /// Decoded Rust overlay payload from `textEditorOverlayJson(core:)` — zero policy or wording lives in Swift (AGENTS.md Rule 2).
 struct TextEditorOverlayModel: Decodable {
     let version: UInt64
@@ -749,14 +713,41 @@ final class TextEditorCanvasLayer: CALayer {
     /// Holds the final live crop/shift visual state across mouse-up until replacement tiles for the matching
     /// preview generation arrive, with a scheduled expiry timer (Astra S1/S2).
     private var nextHoldId: UInt64 = 0
-    private var pendingCropHold: (id: UInt64, tabId: UInt32, page: UInt32, prevPdfBox: [Float], prevOverrideGen: UInt64, prevBounds: CGRect, startMag: CGFloat, liveRect: CGRect, shiftDelta: CGPoint?, sawDetach: Bool, tileArrived: Bool, expiresAt: CFTimeInterval)?
+    private var pendingCropHold: (
+        id: UInt64,
+        tabId: UInt32,
+        page: UInt32,
+        prevPdfBox: [Float],
+        prevOverrideGen: UInt64,
+        prevBounds: CGRect,
+        startMag: CGFloat,
+        liveRect: CGRect,
+        shiftDelta: CGPoint?,
+        origContentRect: [Float]?,
+        origRevealRect: [Float]?,
+        origRevealImageId: UInt64,
+        sawDetach: Bool,
+        tileArrived: Bool,
+        expiresAt: CFTimeInterval
+    )?
     private var cropHoldTimer: Timer?
+    private var cropSnapFeedback: CropSnapFeedback?
+    /// Reveal image ID owned by THIS pane so non-reading comparison panes never clear the reading pane's reveal (Astra Round 2 S6).
+    private var ownedRevealImageId: UInt64?
     private var placeDrag: (tabId: UInt32, page: UInt32, startPt: CGPoint, startDoc: NSPoint, currentRect: CGRect)?
 
     init(core: AppCore) {
         self.core = core
         self.inputView = TextEditorInputView(core: core)
         self.inputView.currentDraft = { [weak self] in self?.model?.draft }
+        SharedThumbImageCache.shared.registerEvictionObserver(owner: self) { [weak self] evictedId in
+            guard let self else { return }
+            let wasOwned = self.ownedRevealImageId == evictedId
+            if wasOwned { self.ownedRevealImageId = nil }
+            if wasOwned || self.pendingCropHold?.origRevealImageId == evictedId {
+                self.cropLayer?.clearRevealContents()
+            }
+        }
     }
 
     var isActive: Bool { model?.active == true }
@@ -796,27 +787,16 @@ final class TextEditorCanvasLayer: CALayer {
             let pt = docLayer.convert(point, to: pageLayer)
             let base = TextEditorCanvasLayer.cgRect(crop.visibleRect)
             guard base.width > 1, base.height > 1 else { return false }
-            let hitR: CGFloat = 14.0
-            let handles: [CGPoint] = [
-                CGPoint(x: base.minX, y: base.minY),
-                CGPoint(x: base.midX, y: base.minY),
-                CGPoint(x: base.maxX, y: base.minY),
-                CGPoint(x: base.maxX, y: base.midY),
-                CGPoint(x: base.maxX, y: base.maxY),
-                CGPoint(x: base.midX, y: base.maxY),
-                CGPoint(x: base.minX, y: base.maxY),
-                CGPoint(x: base.minX, y: base.midY),
-            ]
-            for (idx, hp) in handles.enumerated() {
-                if hypot(pt.x - hp.x, pt.y - hp.y) <= hitR {
-                    releaseCropHold(pageLayers: pageLayers, docLayer: docLayer)
-                    cropDrag = (crop.tabId, crop.page, .handle(idx), pt, base, base)
-                    refreshLiveCropLayer(page: crop.page, pageLayers: pageLayers, docLayer: docLayer)
-                    return true
-                }
+            if let idx = CropInteractions.hitTestHandle(point: pt, base: base, hitRadius: 14.0) {
+                releaseCropHold(pageLayers: pageLayers, docLayer: docLayer)
+                cropSnapFeedback = nil
+                cropDrag = (crop.tabId, crop.page, .handle(idx), pt, base, base)
+                refreshLiveCropLayer(page: crop.page, pageLayers: pageLayers, docLayer: docLayer)
+                return true
             }
             if base.contains(pt) {
                 releaseCropHold(pageLayers: pageLayers, docLayer: docLayer)
+                cropSnapFeedback = nil
                 cropDrag = (crop.tabId, crop.page, .shift, pt, base, base)
                 refreshLiveCropLayer(page: crop.page, pageLayers: pageLayers, docLayer: docLayer)
                 return true
@@ -899,6 +879,36 @@ final class TextEditorCanvasLayer: CALayer {
         return "crosshair"
     }
 
+    private func releaseOwnedReveal() {
+        if let id = ownedRevealImageId {
+            ownedRevealImageId = nil
+            SharedThumbImageCache.shared.clearReveal(ifMatches: id)
+        }
+    }
+
+    private func revealImage(for crop: CropOverlayModel) -> CGImage? {
+        guard !crop.protectedTab, crop.revealImageId != 0 else {
+            releaseOwnedReveal()
+            return nil
+        }
+        if let cached = SharedThumbImageCache.shared.cachedRevealImage(id: crop.revealImageId) {
+            ownedRevealImageId = crop.revealImageId
+            return cached
+        }
+        guard let raw = textEditorFontBytes(core: core, fontKey: "crop_reveal:\(crop.revealImageId)"),
+              let (img, bytes) = CropInteractions.decodeRevealImage(raw: raw) else {
+            releaseOwnedReveal()
+            return nil
+        }
+        ownedRevealImageId = crop.revealImageId
+        return SharedThumbImageCache.shared.storeReveal(imageId: crop.revealImageId, image: img, bytes: bytes)
+    }
+
+    private func queryRustCropSnap(_ key: String) -> CropSnapResponse? {
+        guard let raw = textEditorFontBytes(core: core, fontKey: key) else { return nil }
+        return try? JSONDecoder().decode(CropSnapResponse.self, from: raw)
+    }
+
     private func refreshLiveCropLayer(page: UInt32, pageLayers: [UInt32: CALayer], docLayer: CALayer) {
         guard let crop = model?.crop, crop.active, crop.page == page, let pageLayer = pageLayers[page] else { return }
         lastDocLayer = docLayer
@@ -920,6 +930,9 @@ final class TextEditorCanvasLayer: CALayer {
         let isHolding = !isDragging && pendingCropHold?.page == page
         var liveRect: CGRect?
         var shiftDelta: CGPoint?
+        var pinnedContentRect: [Float]?
+        var pinnedRevealRect: [Float]?
+        var shownRevImg: CGImage?
         if let cd = cropDrag, cd.page == page {
             switch cd.mode {
             case .shift:
@@ -928,9 +941,19 @@ final class TextEditorCanvasLayer: CALayer {
             case .handle:
                 liveRect = cd.currentRect
             }
+            shownRevImg = revealImage(for: crop)
         } else if let hold = pendingCropHold, hold.page == page {
             liveRect = hold.liveRect
             shiftDelta = hold.shiftDelta
+            pinnedContentRect = hold.origContentRect
+            pinnedRevealRect = hold.origRevealRect
+            // Never load a replacement reveal while the previous image remains pinned (enforces strict single
+            // reveal <= 4 MiB host budget, and immediately returns nil on memory pressure — Astra Round 2 B2).
+            shownRevImg = SharedThumbImageCache.shared.cachedRevealImage(id: hold.origRevealImageId)
+        } else {
+            // Pre-warm the single reveal image at rest so frame 0 of dragging has zero allocation.
+            _ = revealImage(for: crop)
+            shownRevImg = nil
         }
         onLiveTileShift?(page, shiftDelta)
         overlay.update(
@@ -941,6 +964,10 @@ final class TextEditorCanvasLayer: CALayer {
             crop: crop,
             liveRect: liveRect,
             shiftDelta: shiftDelta,
+            snapFeedback: isDragging ? cropSnapFeedback : nil,
+            revealImage: shownRevImg,
+            pinnedContentRect: pinnedContentRect,
+            pinnedRevealRect: pinnedRevealRect,
             isDragging: isDragging,
             isHolding: isHolding,
             mag: lastMag,
@@ -980,17 +1007,55 @@ final class TextEditorCanvasLayer: CALayer {
             let pt = docLayer.convert(point, to: pageLayer)
             let dx = pt.x - cd.startPt.x
             let dy = pt.y - cd.startPt.y
+            // Convert 8 screen points through the complete page-to-view transform (pageLayer fit + rotation + scrollView magnification; Astra S5).
+            let snapEnabled = !NSEvent.modifierFlags.contains(.option)
+            let snapTol: CGFloat
+            if snapEnabled {
+                let p0Doc = pageLayer.convert(CGPoint.zero, to: docLayer)
+                let p1Doc = pageLayer.convert(CGPoint(x: 1, y: 0), to: docLayer)
+                let pageToDoc = max(hypot(p1Doc.x - p0Doc.x, p1Doc.y - p0Doc.y), 0.001)
+                let pageToView = max(pageToDoc * lastMag, 0.01)
+                snapTol = 8.0 / pageToView
+            } else {
+                snapTol = 0.0
+            }
             var r = cd.startRect
             switch cd.mode {
             case .shift:
-                r = cd.startRect.offsetBy(dx: dx, dy: dy)
+                let q = String(
+                    format: "crop_snap:shift:%.4f,%.4f,%.4f,%.4f:%.4f,%.4f:%.4f",
+                    cd.startRect.minX, cd.startRect.minY, cd.startRect.width, cd.startRect.height,
+                    dx, dy, snapTol
+                )
+                if let resp = queryRustCropSnap(q), resp.delta.count == 2 {
+                    r = cd.startRect.offsetBy(dx: CGFloat(resp.delta[0]), dy: CGFloat(resp.delta[1]))
+                    cropSnapFeedback = CropSnapFeedback(
+                        guideXInPage: resp.guideX.map { CGFloat($0) },
+                        guideYInPage: resp.guideY.map { CGFloat($0) },
+                        badge: resp.badge
+                    )
+                } else {
+                    r = cd.startRect.offsetBy(dx: dx, dy: dy)
+                    cropSnapFeedback = nil
+                }
             case let .handle(idx):
-                var minX = r.minX, minY = r.minY, maxX = r.maxX, maxY = r.maxY
-                if idx == 0 || idx == 6 || idx == 7 { minX = min(minX + dx, maxX - 24) }
-                if idx == 2 || idx == 3 || idx == 4 { maxX = max(maxX + dx, minX + 24) }
-                if idx == 0 || idx == 1 || idx == 2 { minY = min(minY + dy, maxY - 24) }
-                if idx == 4 || idx == 5 || idx == 6 { maxY = max(maxY + dy, minY + 24) }
-                r = CGRect(x: minX, y: minY, width: maxX - minX, height: maxY - minY)
+                // Delegate edge selection, minimum-span clamping, and snapping completely to Rust (Astra Round 2 S5).
+                let q = String(
+                    format: "crop_snap:resize:%d:%.4f,%.4f,%.4f,%.4f:%.4f,%.4f:%.4f",
+                    idx, cd.startRect.minX, cd.startRect.minY, cd.startRect.width, cd.startRect.height,
+                    dx, dy, snapTol
+                )
+                if let resp = queryRustCropSnap(q), resp.rect.count == 4 {
+                    r = CGRect(x: CGFloat(resp.rect[0]), y: CGFloat(resp.rect[1]), width: CGFloat(resp.rect[2]), height: CGFloat(resp.rect[3]))
+                    cropSnapFeedback = CropSnapFeedback(
+                        guideXInPage: resp.guideX.map { CGFloat($0) },
+                        guideYInPage: resp.guideY.map { CGFloat($0) },
+                        badge: resp.badge
+                    )
+                } else {
+                    r = cd.startRect
+                    cropSnapFeedback = nil
+                }
             }
             cd.currentRect = r
             cropDrag = cd
@@ -1019,6 +1084,7 @@ final class TextEditorCanvasLayer: CALayer {
         }
         if let cd = cropDrag {
             cropDrag = nil
+            cropSnapFeedback = nil
             guard let crop = model?.crop, crop.active, crop.tabId == cd.tabId, crop.page == cd.page else {
                 releaseCropHold(pageLayers: pageLayers, docLayer: docLayer)
                 onLiveTileShift?(cd.page, nil)
@@ -1027,6 +1093,7 @@ final class TextEditorCanvasLayer: CALayer {
             let curBounds = pageLayers[cd.page]?.bounds ?? .zero
             // Protected tabs intentionally skip disk previews (Rule 5), so never hold a shift/veil after release (Astra S2).
             let allowHold = !crop.protectedTab
+            let pinnedRevId: UInt64 = (allowHold && revealImage(for: crop) != nil) ? crop.revealImageId : 0
             switch cd.mode {
             case .shift:
                 let dx = cd.currentRect.minX - cd.startRect.minX
@@ -1035,7 +1102,11 @@ final class TextEditorCanvasLayer: CALayer {
                     if allowHold {
                         nextHoldId &+= 1
                         let hid = nextHoldId
-                        pendingCropHold = (hid, cd.tabId, cd.page, crop.pdfVisibleBox, crop.overrideGen, curBounds, lastMag, cd.startRect, CGPoint(x: dx, y: dy), false, false, CACurrentMediaTime() + 1.5)
+                        pendingCropHold = (
+                            hid, cd.tabId, cd.page, crop.pdfVisibleBox, crop.overrideGen, curBounds, lastMag,
+                            cd.startRect, CGPoint(x: dx, y: dy), crop.contentRect, crop.revealRect, pinnedRevId,
+                            false, false, CACurrentMediaTime() + 1.5
+                        )
                         scheduleCropHoldExpiry(holdId: hid, page: cd.page)
                     } else {
                         releaseCropHold()
@@ -1054,7 +1125,11 @@ final class TextEditorCanvasLayer: CALayer {
                     if allowHold {
                         nextHoldId &+= 1
                         let hid = nextHoldId
-                        pendingCropHold = (hid, cd.tabId, cd.page, crop.pdfVisibleBox, crop.overrideGen, curBounds, lastMag, r, nil, false, false, CACurrentMediaTime() + 1.5)
+                        pendingCropHold = (
+                            hid, cd.tabId, cd.page, crop.pdfVisibleBox, crop.overrideGen, curBounds, lastMag,
+                            r, nil, crop.contentRect, crop.revealRect, pinnedRevId,
+                            false, false, CACurrentMediaTime() + 1.5
+                        )
                         scheduleCropHoldExpiry(holdId: hid, page: cd.page)
                     } else {
                         releaseCropHold()
@@ -1112,6 +1187,7 @@ final class TextEditorCanvasLayer: CALayer {
         // B1: Cancel any in-flight crop or text-box drag immediately if mode/tool/tab/page changes.
         if let cd = cropDrag, next.crop?.active != true || next.crop?.tabId != cd.tabId || next.crop?.page != cd.page {
             cropDrag = nil
+            cropSnapFeedback = nil
             onLiveTileShift?(cd.page, nil)
         }
         let curMag = max(scrollView.magnification, 0.01)
@@ -1143,6 +1219,11 @@ final class TextEditorCanvasLayer: CALayer {
             {
                 releaseCropHold()
             }
+        }
+        // Keep the held original reveal resident while a valid crop hold awaits replacement coverage even when
+        // Rust temporarily clears `revealImageId` to 0 for the new geometry (Astra Round 3 B2).
+        if next.crop?.active != true || next.crop?.protectedTab == true || (pendingCropHold == nil && next.crop?.revealImageId == 0) {
+            releaseOwnedReveal()
         }
         if let pd = placeDrag, !next.placeBoxMode || next.tabId != pd.tabId || next.page != pd.page {
             placeDrag = nil
@@ -1356,6 +1437,8 @@ final class TextEditorCanvasLayer: CALayer {
         cropLayerPage = nil
         pendingCropHold = nil
         cropDrag = nil
+        cropSnapFeedback = nil
+        releaseOwnedReveal()
         placeDrag = nil
         lastFrames.removeAll()
         lastVersion = 0
@@ -1371,6 +1454,8 @@ final class TextEditorCanvasLayer: CALayer {
             cropLayer?.removeFromSuperlayer()
             cropLayer = nil
             cropLayerPage = nil
+            cropSnapFeedback = nil
+            releaseOwnedReveal()
         }
         if pendingCropHold?.page == page {
             cancelCropHoldTimer()

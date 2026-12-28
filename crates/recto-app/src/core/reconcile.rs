@@ -153,8 +153,11 @@ fn send_jump(engine: &Engine, shown: &PaneSnapshot) -> Option<(TabId, Stop, u64)
 /// tab than it did.
 fn show_in_panes(inner: &Inner, synced: &mut Synced, panes: &mut [PaneSnapshot], paper: PaperKind) -> bool {
     let queue = Arc::clone(&inner.core);
-    let overrides_by_pane =
-        crate::text_editor::collect_page_overrides(inner.tools.text_editor(), &inner.host.session, panes, move || queue.push(CoreCall::Reconcile));
+    let hidden_version = inner.panes.reading_engine(&inner.engine).selection().hidden_version();
+    let (overrides_by_pane, wake_reveal_tab) =
+        crate::text_editor::collect_page_overrides(inner.tools.text_editor(), &inner.host.session, panes, paper, hidden_version, move || {
+            queue.push(CoreCall::Reconcile)
+        });
     let count = panes.len().max(1);
     if synced.count != count {
         let window_open = !inner.window.is_closed();
@@ -178,6 +181,9 @@ fn show_in_panes(inner: &Inner, synced: &mut Synced, panes: &mut [PaneSnapshot],
         if let Some(overrides) = overrides_by_pane.get(pane) {
             recto_reader::engine::set_page_overrides(&engine, snapshot.id.0, overrides.clone());
             changed |= crate::page_editor::set_page_overrides(inner.tools.page_editor(), snapshot.id, overrides.clone());
+        }
+        if wake_reveal_tab == Some(snapshot.id) {
+            recto_reader::thumbnails::wake_engine(&engine);
         }
         #[cfg(any(test, feature = "testkit"))]
         inner.serving.place_seams.pane_shown(pane);

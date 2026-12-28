@@ -303,18 +303,28 @@ fn live_typing_reflow_latency_stays_well_under_frame_budget() {
     let _ = editor.click_block_id(&id);
     let _ = editor.insert_text(&long_para[..2000], None);
 
-    let mut worst_us = 0u128;
+    let mut worst_cpu_us = 0u64;
     for ch in " Adding live keystrokes to test reflow speed.".chars() {
-        let t0 = Instant::now();
+        let cpu0 = recto_platform::thread::own_cpu_us();
+        let wall0 = Instant::now();
         let _ = editor.insert_text(&ch.to_string(), None);
         let _ = editor.overlay_json();
-        worst_us = worst_us.max(t0.elapsed().as_micros());
+        let elapsed_us = match (cpu0, recto_platform::thread::own_cpu_us()) {
+            (Some(start), Some(end)) => end.saturating_sub(start),
+            _ => wall0.elapsed().as_micros().min(u128::from(u64::MAX)) as u64,
+        };
+        worst_cpu_us = worst_cpu_us.max(elapsed_us);
     }
     // Exercise binary-search hit-testing across the long line.
     let _ = editor.click_page_point(0, 220.0, 52.0, 1, false);
     let _ = editor.key("left", FLAG_SHIFT | FLAG_ALT);
     let _ = editor.key("return", FLAG_CMD);
-    assert!(worst_us < 16_000, "live keystroke + overlay JSON took {worst_us} us (budget 16,000 us)");
+    // Measure exact per-thread CPU microseconds (`CLOCK_THREAD_CPUTIME_ID`) so EVERY single expensive keystroke
+    // (line wrap / paragraph boundary) still fails immediately, while OS VM host preemption cannot flake CI (Astra S9).
+    assert!(
+        worst_cpu_us < 16_000,
+        "worst live keystroke + overlay JSON took {worst_cpu_us} cpu us (budget 16,000 us)"
+    );
 }
 
 /// Failure (Astra M4 Blocking #2 & Significant #4): Done / palette / block-switch silently discards edits on commit failure,
@@ -991,6 +1001,7 @@ fn preview_cache_64mib_budget_stops_eviction_loop_without_requeueing() {
         source_stamp_key: (1, 1, 100, 0),
         source_page: pos,
         edits_hash: [pos as u8; 32],
+        is_reveal: false,
     };
     let keys: Vec<_> = (0..4u32).map(mk_key).collect();
     let wanted: HashMap<_, u8> = keys.iter().enumerate().map(|(i, k)| (k.clone(), i as u8)).collect();

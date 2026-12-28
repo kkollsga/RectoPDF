@@ -12,7 +12,7 @@ use crate::page_clipboard::PinnedTarget;
 use crate::table::{Access, Arg, BASE, GROUP_EDIT, Kind, PAGE, Spec, TAB};
 use crate::{AgentError, Level, Runs, SessionAccess, TabRef, edit_state_json, edits_changed, exit, one_based, parse_page_runs, select};
 use recto_core::page_box::{
-    PageBoxAction, PageBoxEdit, PageBoxInfo as CoreBoxInfo, StandardOrientation, compute_box_edit, inspect_page_box, modal_standard_page_size,
+    IsoPaperSize, PageBoxAction, PageBoxEdit, PageBoxInfo as CoreBoxInfo, StandardPreset, compute_box_edit, inspect_page_box, modal_standard_page_size,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -213,7 +213,7 @@ type BoxComputation = (Vec<(u32, Option<PageBoxEdit>)>, Option<[f32; 4]>);
 
 enum ResolvedBoxAction {
     Direct(PageBoxAction),
-    Preset(StandardOrientation),
+    Preset(StandardPreset),
 }
 
 fn slot_source_and_staged<L: recto_session::DocLoader>(
@@ -223,6 +223,7 @@ fn slot_source_and_staged<L: recto_session::DocLoader>(
     own_path: &std::path::Path,
     own_stamp: Option<recto_platform::FileStamp>,
 ) -> (BoxSource, Option<PageBoxEdit>, u8) {
+    let view_turns = s.tabs().tab(id).map_or(0, |r| r.view_rotation % 4);
     match s.lists().get(id) {
         None => (
             BoxSource::File {
@@ -231,7 +232,7 @@ fn slot_source_and_staged<L: recto_session::DocLoader>(
                 file_page: pos,
             },
             None,
-            0,
+            view_turns & 3,
         ),
         Some(edits) => {
             let slot = edits.slots()[pos as usize];
@@ -254,7 +255,7 @@ fn slot_source_and_staged<L: recto_session::DocLoader>(
                     }
                 }
             };
-            (src, staged, slot.quarter_turns & 3)
+            (src, staged, slot.quarter_turns.wrapping_add(view_turns) & 3)
         }
     }
 }
@@ -374,7 +375,7 @@ fn compute_box_edits_off_lock(
 ) -> Result<BoxComputation, AgentError> {
     use recto_core::page_box::{inspect_page_entry_box, inspect_page_entry_geometry};
     let standard_size = match (&action, modal_snap) {
-        (ResolvedBoxAction::Preset(_), Some(snap)) => Some(compute_modal_standard_size(snap, persons_keys)?),
+        (ResolvedBoxAction::Preset(preset), Some(snap)) if preset.paper.is_none() => Some(compute_modal_standard_size(snap, persons_keys)?),
         _ => None,
     };
     let total = sources.len();
@@ -385,9 +386,13 @@ fn compute_box_edits_off_lock(
     );
     let action_for = |extra_turns: u8| match action {
         ResolvedBoxAction::Direct(a) => a,
-        ResolvedBoxAction::Preset(orientation) => PageBoxAction::StandardOrientation {
-            orientation,
-            standard_size_pt: standard_size.unwrap_or(recto_core::blank::DEFAULT_PAGE_SIZE),
+        ResolvedBoxAction::Preset(preset) => PageBoxAction::StandardOrientation {
+            orientation: preset.orientation,
+            standard_size_pt: preset
+                .paper
+                .map(IsoPaperSize::size_pt)
+                .or(standard_size)
+                .unwrap_or(recto_core::blank::DEFAULT_PAGE_SIZE),
             extra_turns,
         },
     };
@@ -630,9 +635,14 @@ impl PageBox {
             }
             Ok(ResolvedBoxAction::Direct(PageBoxAction::FitContent { margin_pt }))
         } else if let Some(ref raw) = self.preset {
-            let orientation = StandardOrientation::from_name(raw)
-                .ok_or_else(|| AgentError::new(Code::USAGE, "`--preset` must be `portrait` or `landscape`.", exit::USAGE))?;
-            Ok(ResolvedBoxAction::Preset(orientation))
+            let preset = StandardPreset::from_name(raw).ok_or_else(|| {
+                AgentError::new(
+                    Code::USAGE,
+                    "`--preset` must be `portrait`, `landscape`, `a5`, `a4`, `a3`, or `<a5|a4|a3>-<portrait|landscape>`.",
+                    exit::USAGE,
+                )
+            })?;
+            Ok(ResolvedBoxAction::Preset(preset))
         } else if self.swap_orientation {
             Ok(ResolvedBoxAction::Direct(PageBoxAction::SwapOrientation))
         } else if self.reset {
@@ -674,7 +684,7 @@ impl Cmd for PageBox {
         let preset_log = self
             .preset
             .as_deref()
-            .map(|raw| StandardOrientation::from_name(raw).map_or("<invalid>", StandardOrientation::name));
+            .map(|raw| StandardPreset::from_name(raw).map_or("<invalid>", StandardPreset::canonical_name));
         json!({
             "tab": super::log_tab(&self.tab),
             "pages": crate::clean_range(&self.pages),
@@ -686,8 +696,8 @@ impl Cmd for PageBox {
     }
     fn run<A: SessionAccess>(&self, cx: &mut Cx<'_, A>) -> Result<Value, AgentError> {
         let action = self.resolve_action()?;
-        let wants_modal = matches!(action, ResolvedBoxAction::Preset(_));
-        let (pinned, positions, sources, modal_pages) = cx.access.with(|s| {
+        let wants_modal = matches!(action, ResolvedBoxAction::Preset(p) if p.paper.is_none());
+        let (pinned, view_turns_before, positions, sources, modal_pages) = cx.access.with(|s| {
             let id = select(s, &self.tab)?;
             if !cx.actor.sees_protected() && s.tabs().withheld_from_agents(id) {
                 return Err(crate::protected_refusal());
@@ -739,6 +749,7 @@ impl Cmd for PageBox {
                 .ok_or_else(|| AgentError::new(Code::OUTSIDE_QUIET_RUN, recto_session::confined::OUTSIDE_WORDS, exit::FAILED))?;
             let own_stamp = s.tabs().own_stamp(id);
             let pinned = PinnedTarget::capture(s, id);
+            let view_turns_before = rec.view_rotation % 4;
             // Capture compact descriptors under lock (ZERO filesystem I/O inside session lock — Astra M5 S10).
             let mut targets = Vec::with_capacity(positions.len());
             for &pos in &positions {
@@ -761,7 +772,7 @@ impl Cmd for PageBox {
                 targets.push((pos, src, staged, extra_rects, turns));
             }
             let modal_snap = wants_modal.then(|| collect_modal_snapshot(s, id, count, &own_path, own_stamp));
-            Ok::<_, AgentError>((pinned, positions, targets, modal_snap))
+            Ok::<_, AgentError>((pinned, view_turns_before, positions, targets, modal_snap))
         })?;
 
         // Inspect pages outside the session lock, bounding retained IndexedReaders to at most 4 (S6 + S10).
@@ -769,7 +780,8 @@ impl Cmd for PageBox {
         let (computed, first_box) = compute_box_edits_off_lock(sources, action, modal_pages, persons_keys.as_ref())?;
 
         let (changed, state) = cx.access.with(|s| {
-            if !pinned.matches(s) {
+            let view_turns_now = s.tabs().tab(pinned.tab).map_or(0, |r| r.view_rotation % 4);
+            if !pinned.matches(s) || view_turns_now != view_turns_before {
                 return Err(AgentError::new(
                     Code::BUSY,
                     "The document changed while measuring page boxes, so no pages were altered.",
@@ -842,9 +854,9 @@ pub(crate) const ROWS_PAGE_BOX: &[Spec] = &[Spec {
         Arg {
             key: "preset",
             flag: Some("--preset"),
-            kind: Kind::Choice(StandardOrientation::WORDS),
+            kind: Kind::Choice(StandardPreset::WORDS),
             required: false,
-            help: "Crop or expand directly to `portrait` or `landscape` of the document's standard (modal) page size.",
+            help: "Crop or expand directly to `portrait` / `landscape` of the document's standard (modal) page size, or predefined ISO `a5`, `a4`, `a3` (portrait default, or `<size>-landscape`).",
         },
         Arg {
             key: "swap_orientation",

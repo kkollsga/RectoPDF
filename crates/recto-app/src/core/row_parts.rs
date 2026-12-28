@@ -115,6 +115,11 @@ impl<'a> RowParts<'a> {
         self.tools.page_editor()
     }
 
+    /// Resolves the canonical `--preset` name for a sidebar Crop button against the originating tab's orientation & ISO size.
+    pub fn crop_preset(&self, expected_tab: Option<TabId>, action: crate::menus::CropAction) -> Option<&'static str> {
+        self.tools.text_editor().page_box.preset_for_action(expected_tab, action)
+    }
+
     /// Whether Save can be chosen now, as the menu says ([`super::saving::can_save`]).
     pub fn can_save(&self) -> bool {
         super::saving::can_save(self.published, self.life, self.core.lane(), self.tools.text_editor().dirty_draft_tab())

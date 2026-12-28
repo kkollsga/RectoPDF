@@ -26,10 +26,14 @@ pub fn pane_context_menu(published: &std::sync::Mutex<Published>, pane: u32) -> 
 pub fn panel_model(window: &Window, published: &std::sync::Mutex<Published>, tools: &Tools) -> crate::menus::PanelModel {
     let r = lock(published).reader.clone();
     let pe = tools.page_editor().view();
+    let page_box = &tools.text_editor().page_box;
+    let (has_clipped_content, active_orientation, crop_active_paper) = page_box.panel_crop_snapshot();
     let extras = crate::menus::PanelExtras {
         page_grid: crate::page_editor::is_page_grid(tools.page_editor()),
-        has_clipped_content: tools.text_editor().page_box.has_clipped_content(),
+        has_clipped_content,
         crop_apply_all: crate::page_editor::crop_apply_all(tools.page_editor()),
+        crop_is_landscape: active_orientation == recto_core::page_box::StandardOrientation::Landscape,
+        crop_active_paper,
         can_paste: pe.caps.can_paste,
     };
     crate::menus::window_panel_with_extras(
@@ -448,14 +452,15 @@ pub fn answered(parts: &super::answer_parts::AnswerParts<'_>, ran: &person::Ran<
 
 fn crop_row<'a>(parts: &super::row_parts::RowParts<'a>, kind: menus::CropAction) -> super::menu_rows::Row<'a> {
     let editor = parts.page_editor();
+    // Always pin the originating shown tab — including for Apply All — so a concurrent tab switch
+    // cannot apply Tab A's resolved ISO size or orientation onto every page of Tab B (Astra Round 1 S8).
+    let origin_tab = parts.published(|p| Some(TabId(p.reader.shown_tab))).filter(|id| id.0 != 0);
     let (tab, pages) = if crate::page_editor::crop_apply_all(editor) {
-        (recto_agent::TabRef::Active, "all".into())
+        (origin_tab.map_or(recto_agent::TabRef::Active, recto_agent::TabRef::Id), "all".into())
     } else {
-        parts
-            .published(|p| Some(TabId(p.reader.shown_tab)))
-            .filter(|id| id.0 != 0)
+        origin_tab
             .and_then(|id| editor.selected_pages_spec(id).map(|spec| (recto_agent::TabRef::Id(id), spec)))
-            .unwrap_or_else(|| (recto_agent::TabRef::Active, String::new()))
+            .unwrap_or_else(|| (origin_tab.map_or(recto_agent::TabRef::Active, recto_agent::TabRef::Id), String::new()))
     };
     let mut cmd = recto_agent::commands::page_box::PageBox {
         tab,
@@ -474,8 +479,12 @@ fn crop_row<'a>(parts: &super::row_parts::RowParts<'a>, kind: menus::CropAction)
             cmd.fit_content = true;
             cmd.margin = Some(crate::page_box_ui::DEFAULT_FIT_MARGIN_PT.to_string());
         }
-        menus::CropAction::Portrait => cmd.preset = Some("portrait".into()),
-        menus::CropAction::Landscape => cmd.preset = Some("landscape".into()),
+        menus::CropAction::Portrait | menus::CropAction::Landscape | menus::CropAction::SizeA5 | menus::CropAction::SizeA4 | menus::CropAction::SizeA3 => {
+            let Some(preset) = parts.crop_preset(origin_tab, kind) else {
+                return super::menu_rows::Row::Nothing;
+            };
+            cmd.preset = Some(preset.into());
+        }
         menus::CropAction::SwapOrientation => cmd.swap_orientation = true,
         menus::CropAction::Reset => cmd.reset = true,
     }

@@ -56,6 +56,9 @@ pub enum CropAction {
     FitContent,
     Portrait,
     Landscape,
+    SizeA5,
+    SizeA4,
+    SizeA3,
     SwapOrientation,
     Reset,
 }
@@ -318,6 +321,9 @@ pub fn enable_rule(id: &str) -> Option<Enable> {
         | "crop.fit_content"
         | "crop.portrait"
         | "crop.landscape"
+        | "crop.size_a5"
+        | "crop.size_a4"
+        | "crop.size_a3"
         | "crop.swap_orientation"
         | "crop.reset"
         | "crop.apply_all" => Enable::EditModePages,
@@ -602,6 +608,8 @@ pub struct PanelExtras {
     pub page_grid: bool,
     pub has_clipped_content: bool,
     pub crop_apply_all: bool,
+    pub crop_is_landscape: bool,
+    pub crop_active_paper: Option<recto_core::page_box::IsoPaperSize>,
     pub can_paste: bool,
 }
 
@@ -664,6 +672,7 @@ fn panel_item(id: &str, title: &str, compact_title: &str, symbol: &str, help: &s
 }
 
 fn crop_tool_sections(can_rotate: bool, extras: PanelExtras) -> [PanelSection; 2] {
+    use recto_core::page_box::IsoPaperSize;
     let (fit_title, fit_compact) = if extras.has_clipped_content { ("Uncrop", "Uncrop") } else { ("Fit", "Fit") };
     [
         PanelSection {
@@ -685,8 +694,8 @@ fn crop_tool_sections(can_rotate: bool, extras: PanelExtras) -> [PanelSection; 2
                     "Portrait",
                     "Port.",
                     "rectangle.portrait",
-                    "Crop or expand directly to Portrait of the document's standard PDF size",
-                    false,
+                    "Crop or expand to Portrait (default orientation)",
+                    !extras.crop_is_landscape,
                     can_rotate,
                     false,
                 ),
@@ -695,8 +704,8 @@ fn crop_tool_sections(can_rotate: bool, extras: PanelExtras) -> [PanelSection; 2
                     "Landscape",
                     "Land.",
                     "rectangle",
-                    "Crop or expand directly to Landscape of the document's standard PDF size",
-                    false,
+                    "Crop or expand to Landscape orientation",
+                    extras.crop_is_landscape,
                     can_rotate,
                     false,
                 ),
@@ -714,22 +723,50 @@ fn crop_tool_sections(can_rotate: bool, extras: PanelExtras) -> [PanelSection; 2
             style: panel_style::ACTION_STRIP.into(),
         },
         PanelSection {
-            title: "Scope".into(),
-            compact_title: "Scope".into(),
-            items: vec![panel_item(
-                "crop.apply_all",
-                if extras.crop_apply_all {
-                    "Applying to all pages"
-                } else {
-                    "Apply to all pages"
-                },
-                "All pages",
-                if extras.crop_apply_all { "checkmark.square.fill" } else { "square" },
-                "Apply crop, uncrop, or orientation preset to every page in the document",
-                extras.crop_apply_all,
-                can_rotate,
-                false,
-            )],
+            title: "Sizes".into(),
+            compact_title: "Sizes".into(),
+            items: vec![
+                panel_item(
+                    "crop.size_a5",
+                    "A5",
+                    "A5",
+                    "",
+                    "Crop or expand to ISO A5 (148 × 210 mm)",
+                    extras.crop_active_paper == Some(IsoPaperSize::A5),
+                    can_rotate,
+                    false,
+                ),
+                panel_item(
+                    "crop.size_a4",
+                    "A4",
+                    "A4",
+                    "",
+                    "Crop or expand to ISO A4 (210 × 297 mm)",
+                    extras.crop_active_paper == Some(IsoPaperSize::A4),
+                    can_rotate,
+                    false,
+                ),
+                panel_item(
+                    "crop.size_a3",
+                    "A3",
+                    "A3",
+                    "",
+                    "Crop or expand to ISO A3 (297 × 420 mm)",
+                    extras.crop_active_paper == Some(IsoPaperSize::A3),
+                    can_rotate,
+                    false,
+                ),
+                panel_item(
+                    "crop.apply_all",
+                    "All",
+                    "All",
+                    if extras.crop_apply_all { "checkmark.square.fill" } else { "square" },
+                    "Apply crop, paper size, or orientation preset to every page in the document",
+                    extras.crop_apply_all,
+                    can_rotate,
+                    false,
+                ),
+            ],
             style: panel_style::SECONDARY_STRIP.into(),
         },
     ]
@@ -1057,6 +1094,9 @@ pub fn action(id: &str) -> Option<Action> {
         "crop.fit_content" => Action::Crop(CropAction::FitContent),
         "crop.portrait" => Action::Crop(CropAction::Portrait),
         "crop.landscape" => Action::Crop(CropAction::Landscape),
+        "crop.size_a5" => Action::Crop(CropAction::SizeA5),
+        "crop.size_a4" => Action::Crop(CropAction::SizeA4),
+        "crop.size_a3" => Action::Crop(CropAction::SizeA3),
         "crop.swap_orientation" => Action::Crop(CropAction::SwapOrientation),
         "crop.reset" => Action::Crop(CropAction::Reset),
         "crop.apply_all" => Action::CropApplyAll,

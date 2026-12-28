@@ -24,8 +24,10 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 /// App-wide memory cap for cached sidebar thumbnails (Rust buffers + equal host `CGImage` backing allowance).
 pub const MAX_THUMBNAIL_CACHE_BYTES: usize = 8 * 1024 * 1024;
-/// Maximum pixel edge (width or height) for any single rendered thumbnail (2x Retina cap).
+/// Maximum pixel edge (width or height) for any single rendered sidebar thumbnail (2x Retina cap).
 pub const MAX_THUMBNAIL_EDGE: u16 = 320;
+/// Maximum pixel edge (width or height) for the single active Crop live-reveal backdrop (bounded inside the 8 MiB LRU).
+pub const MAX_REVEAL_EDGE: u16 = 768;
 /// Minimum pixel edge for any single rendered thumbnail.
 pub const MIN_THUMBNAIL_EDGE: u16 = 16;
 /// Maximum desired thumbnails queued at once (visible thumbnails + 1 viewport prefetch).
@@ -97,11 +99,20 @@ struct State {
     used_bytes: usize,
     tick: u64,
     generation: u64,
+    /// Independent generation for sidebar thumbnails so `clear_sidebar()` rejects late in-flight sidebar renders
+    /// without invalidating or clearing the active Crop live-reveal backdrop (Astra Round 1 S3).
+    sidebar_generation: u64,
     next_image_id: u64,
     in_flight_tab: Option<u32>,
     waiters: Vec<std::thread::Thread>,
     entries: HashMap<ThumbKey, CacheEntry>,
     wanted: VecDeque<ThumbWant>,
+    /// Single active Crop live-reveal backdrop request & cache key (never stomped by sidebar `set_wanted`).
+    reveal_key: Option<ThumbKey>,
+    reveal_wanted: Option<ThumbWant>,
+    /// Key of the currently in-flight reveal render so `reveal_reserved_bytes()` stays reserved between
+    /// `pop_next_for` and `insert` (Astra Round 3 S1).
+    in_flight_reveal_key: Option<ThumbKey>,
 }
 
 /// RAII guard enforcing at most one in-flight thumbnail draw across all engines in the app,
@@ -115,7 +126,8 @@ impl Drop for InFlightGuard {
         let wake = {
             let mut guard = self.store.state.lock().unwrap_or_else(PoisonError::into_inner);
             guard.in_flight_tab = None;
-            if guard.wanted.is_empty() {
+            guard.in_flight_reveal_key = None;
+            if guard.wanted.is_empty() && guard.reveal_wanted.is_none() {
                 guard.waiters.clear();
                 Vec::new()
             } else {
@@ -167,11 +179,15 @@ impl Thumbnails {
                 used_bytes: 0,
                 tick: 0,
                 generation: 1,
+                sidebar_generation: 1,
                 next_image_id: 1,
                 in_flight_tab: None,
                 waiters: Vec::new(),
                 entries: HashMap::new(),
                 wanted: VecDeque::new(),
+                reveal_key: None,
+                reveal_wanted: None,
+                in_flight_reveal_key: None,
             }),
         }
     }
@@ -188,14 +204,14 @@ impl Thumbnails {
     }
 
     /// Replaces the pending desired queue (capped at [`MAX_DESIRED_THUMBS`]), stamping each request with the
-    /// current cache generation and skipping already-cached keys. Returns `true` if any work is pending.
+    /// current sidebar cache generation and skipping already-cached keys. Returns `true` if any work is pending.
     pub fn set_wanted(&self, items: Vec<ThumbWant>) -> bool {
         let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        let generation = guard.generation;
+        let sidebar_gen = guard.sidebar_generation;
         guard.wanted.clear();
         for mut item in items.into_iter().take(MAX_DESIRED_THUMBS) {
             item.key.max_edge = item.key.max_edge.clamp(MIN_THUMBNAIL_EDGE, MAX_THUMBNAIL_EDGE);
-            item.expected_generation = generation;
+            item.expected_generation = sidebar_gen;
             if !guard.entries.contains_key(&item.key) && !guard.wanted.iter().any(|existing| existing.key == item.key) {
                 guard.wanted.push_back(item);
             }
@@ -203,27 +219,144 @@ impl Thumbnails {
         !guard.wanted.is_empty()
     }
 
-    /// Clears pending requests without evicting already-cached thumbnails.
+    /// Sets or clears the single active Crop live-reveal backdrop render request (up to [`MAX_REVEAL_EDGE`],
+    /// strictly inside the shared 8 MiB LRU). Evicts any previous reveal image immediately when cleared or replaced.
+    /// Returns `true` if a render is now queued and the owning engine should be woken.
+    pub fn set_reveal(&self, item: Option<ThumbWant>) -> bool {
+        let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(mut item) = item else {
+            guard.reveal_wanted = None;
+            if let Some(old_key) = guard.reveal_key.take()
+                && let Some(evicted) = guard.entries.remove(&old_key)
+            {
+                guard.used_bytes = guard.used_bytes.saturating_sub(evicted.accounted_bytes);
+            }
+            return false;
+        };
+        item.key.max_edge = item.key.max_edge.clamp(MIN_THUMBNAIL_EDGE, MAX_REVEAL_EDGE);
+        if guard.reveal_key.as_ref() != Some(&item.key)
+            && let Some(old_key) = guard.reveal_key.replace(item.key.clone())
+            && let Some(evicted) = guard.entries.remove(&old_key)
+        {
+            guard.used_bytes = guard.used_bytes.saturating_sub(evicted.accounted_bytes);
+        }
+        if guard.entries.contains_key(&item.key) {
+            guard.reveal_wanted = None;
+            return false;
+        }
+        item.expected_generation = guard.generation;
+        guard.reveal_wanted = Some(item);
+        true
+    }
+
+    /// Clears pending sidebar thumbnail requests without evicting already-cached thumbnails or the active reveal request.
     pub fn cancel_pending(&self) {
         let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         guard.wanted.clear();
     }
 
-    /// Immediately drops all cached thumbnail buffers and pending requests, resetting memory to 0 bytes
-    /// and advancing `generation` so in-flight renders are discarded and the host releases `CGImage` surfaces.
+    /// Drops cached entries and pending requests whose paper differs from `keep_paper`, preserving any newly
+    /// queued reveal/sidebar entry already matching `keep_paper` so a paper switch in `reconcile` cannot wipe
+    /// the new paper's reveal request queued earlier in the same pass (Astra Round 2 S4).
+    pub fn clear_for_paper(&self, keep_paper: PaperKind) {
+        let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut dropped_sidebar = false;
+        let mut dropped_reveal = false;
+        let reveal_k = guard.reveal_key.clone();
+        let before_entries = guard.entries.len();
+        guard.entries.retain(|k, _| {
+            if k.paper == keep_paper {
+                true
+            } else {
+                if reveal_k.as_ref() == Some(k) {
+                    dropped_reveal = true;
+                } else {
+                    dropped_sidebar = true;
+                }
+                false
+            }
+        });
+        if guard.entries.len() != before_entries {
+            guard.used_bytes = guard.entries.values().map(|e| e.accounted_bytes).sum();
+        }
+        let before_wanted = guard.wanted.len();
+        guard.wanted.retain(|w| w.key.paper == keep_paper);
+        if guard.wanted.len() != before_wanted {
+            dropped_sidebar = true;
+        }
+        if guard.reveal_key.as_ref().is_some_and(|k| k.paper != keep_paper) {
+            guard.reveal_key = None;
+            dropped_reveal = true;
+        }
+        if guard.reveal_wanted.as_ref().is_some_and(|w| w.key.paper != keep_paper) {
+            guard.reveal_wanted = None;
+            dropped_reveal = true;
+        }
+        // Always bump `sidebar_generation` on paper switch so any in-flight old-paper sidebar render is rejected,
+        // and restamp surviving new-paper wants to the fresh generation.
+        guard.sidebar_generation = guard.sidebar_generation.saturating_add(1);
+        let next_side = guard.sidebar_generation;
+        for w in &mut guard.wanted {
+            w.expected_generation = next_side;
+        }
+        if dropped_reveal {
+            guard.generation = guard.generation.saturating_add(1);
+            let next_gen = guard.generation;
+            if let Some(w) = guard.reveal_wanted.as_mut() {
+                w.expected_generation = next_gen;
+            }
+        }
+        let _ = dropped_sidebar;
+    }
+
+    /// Drops sidebar thumbnails and pending sidebar requests while preserving an active Crop live-reveal backdrop.
+    /// Bumps `sidebar_generation` so any already-claimed in-flight sidebar render is rejected on completion (Astra S3).
+    pub fn clear_sidebar(&self) {
+        let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        guard.wanted.clear();
+        let keep = guard.reveal_key.clone();
+        guard.entries.retain(|k, _| keep.as_ref() == Some(k));
+        guard.used_bytes = guard.entries.values().map(|e| e.accounted_bytes).sum();
+        guard.sidebar_generation = guard.sidebar_generation.saturating_add(1);
+    }
+
+    /// Accounted bytes reserved in the 8 MiB LRU for the active Crop live-reveal backdrop (actual cached bytes, or
+    /// worst-case reservation while an active reveal render is pending so sidebar demand cannot starve it — Astra B2).
+    #[must_use]
+    pub fn reveal_reserved_bytes(&self) -> usize {
+        let guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(ref rk) = guard.reveal_key else {
+            return 0;
+        };
+        if let Some(entry) = guard.entries.get(rk) {
+            entry.accounted_bytes
+        } else if guard.reveal_wanted.is_some() || guard.in_flight_reveal_key.as_ref() == Some(rk) {
+            let edge = usize::from(rk.max_edge.clamp(MIN_THUMBNAIL_EDGE, MAX_REVEAL_EDGE));
+            edge.saturating_mul(edge).saturating_mul(4).saturating_mul(2).min(guard.max_bytes)
+        } else {
+            0
+        }
+    }
+
+    /// Immediately drops all cached thumbnail buffers (including any active reveal backdrop) and pending requests,
+    /// resetting memory to 0 bytes and advancing both generations so in-flight renders are discarded.
     pub fn clear(&self) {
         let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         guard.entries.clear();
         guard.wanted.clear();
+        guard.reveal_key = None;
+        guard.reveal_wanted = None;
+        guard.in_flight_reveal_key = None;
         guard.used_bytes = 0;
         guard.generation = guard.generation.saturating_add(1);
+        guard.sidebar_generation = guard.sidebar_generation.saturating_add(1);
     }
 
     /// Whether any cached entry, pending want, or in-flight thumbnail draw currently exists.
     #[must_use]
     pub fn has_activity(&self) -> bool {
         let guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        !guard.entries.is_empty() || !guard.wanted.is_empty() || guard.in_flight_tab.is_some()
+        !guard.entries.is_empty() || !guard.wanted.is_empty() || guard.reveal_wanted.is_some() || guard.in_flight_tab.is_some()
     }
 
     /// Evicts cached entries and pending requests for tabs not in `keep`, and bumps `generation` if any
@@ -242,13 +375,26 @@ impl Thumbnails {
         if guard.wanted.len() != before_wanted {
             removed = true;
         }
+        if guard.reveal_key.as_ref().is_some_and(|k| !keep.contains(&k.tab)) {
+            guard.reveal_key = None;
+            removed = true;
+        }
+        if guard.reveal_wanted.as_ref().is_some_and(|w| !keep.contains(&w.tab)) {
+            guard.reveal_wanted = None;
+            removed = true;
+        }
         if guard.in_flight_tab.is_some_and(|tab| !keep.contains(&tab)) {
             removed = true;
         }
         if removed {
             guard.generation = guard.generation.saturating_add(1);
+            guard.sidebar_generation = guard.sidebar_generation.saturating_add(1);
             let next_gen = guard.generation;
+            let next_sidebar_gen = guard.sidebar_generation;
             for want in &mut guard.wanted {
+                want.expected_generation = next_sidebar_gen;
+            }
+            if let Some(want) = guard.reveal_wanted.as_mut() {
                 want.expected_generation = next_gen;
             }
         }
@@ -262,26 +408,43 @@ impl Thumbnails {
             entries: guard.entries.len(),
             used_bytes: guard.used_bytes,
             max_bytes: guard.max_bytes,
-            pending: guard.wanted.len(),
-            generation: guard.generation,
+            pending: guard.wanted.len() + usize::from(guard.reveal_wanted.is_some()),
+            generation: guard.sidebar_generation,
         }
     }
 
     /// Inserts rendered pixels into the byte-accounted LRU iff `expected_generation` still matches the live
-    /// cache generation (so a `clear()` during rendering never repopulates stale or withheld pixels).
-    /// Evicts oldest entries BEFORE inserting so `used_bytes <= max_bytes` holds at every instant.
+    /// cache generation (so a `clear()` / `clear_sidebar()` during rendering never repopulates stale pixels).
+    /// Evicts oldest entries BEFORE inserting so `used_bytes <= max_bytes` holds at every instant, while
+    /// protecting the active Crop reveal entry from eviction by ordinary sidebar thumbnails (Astra B2).
     pub fn insert(&self, key: ThumbKey, mut pixels: ThumbPixels, expected_generation: u64) -> bool {
         let accounted = pixels.bgra.len().saturating_mul(2);
+        let is_reveal = key.max_edge > MAX_THUMBNAIL_EDGE;
         let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        if guard.generation != expected_generation || accounted == 0 || accounted > guard.max_bytes {
+        if accounted == 0 || accounted > guard.max_bytes {
+            return false;
+        }
+        if is_reveal {
+            if guard.generation != expected_generation || guard.reveal_key.as_ref() != Some(&key) {
+                return false;
+            }
+        } else if guard.sidebar_generation != expected_generation {
             return false;
         }
         if let Some(prev) = guard.entries.remove(&key) {
             guard.used_bytes = guard.used_bytes.saturating_sub(prev.accounted_bytes);
         }
         while guard.used_bytes.saturating_add(accounted) > guard.max_bytes {
-            let Some(oldest_key) = guard.entries.iter().min_by_key(|(_, entry)| entry.tick).map(|(k, _)| k.clone()) else {
-                break;
+            let protected_reveal = (!is_reveal).then(|| guard.reveal_key.as_ref()).flatten();
+            let Some(oldest_key) = guard
+                .entries
+                .iter()
+                .filter(|(k, _)| protected_reveal != Some(*k))
+                .min_by_key(|(_, entry)| entry.tick)
+                .map(|(k, _)| k.clone())
+            else {
+                // Only the protected active reveal entry remains and this sidebar thumbnail doesn't fit beside it.
+                return false;
             };
             if let Some(evicted) = guard.entries.remove(&oldest_key) {
                 guard.used_bytes = guard.used_bytes.saturating_sub(evicted.accounted_bytes);
@@ -310,7 +473,8 @@ impl Thumbnails {
     pub(crate) fn pop_next_for(self: &Arc<Self>, tab: u32) -> Option<(ThumbWant, InFlightGuard)> {
         let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         if guard.in_flight_tab.is_some() {
-            if guard.wanted.iter().any(|w| w.tab == tab) {
+            let has_for_tab = guard.reveal_wanted.as_ref().is_some_and(|w| w.tab == tab) || guard.wanted.iter().any(|w| w.tab == tab);
+            if has_for_tab {
                 let current = std::thread::current();
                 if guard.waiters.len() < 8 && !guard.waiters.iter().any(|t| t.id() == current.id()) {
                     guard.waiters.push(current);
@@ -319,9 +483,20 @@ impl Thumbnails {
             return None;
         }
         let generation = guard.generation;
+        let sidebar_gen = guard.sidebar_generation;
+        // Prioritize the single active Crop live-reveal backdrop ahead of sidebar thumbnails.
+        if guard.reveal_wanted.as_ref().is_some_and(|w| w.tab == tab)
+            && let Some(want) = guard.reveal_wanted.take()
+            && want.expected_generation == generation
+            && !guard.entries.contains_key(&want.key)
+        {
+            guard.in_flight_tab = Some(want.tab);
+            guard.in_flight_reveal_key = Some(want.key.clone());
+            return Some((want, InFlightGuard { store: Arc::clone(self) }));
+        }
         while let Some(pos) = guard.wanted.iter().position(|w| w.tab == tab) {
             let want = guard.wanted.remove(pos)?;
-            if want.expected_generation != generation {
+            if want.expected_generation != sidebar_gen {
                 continue;
             }
             if !guard.entries.contains_key(&want.key) {
@@ -351,7 +526,7 @@ fn render_from_doc_inner(doc: &mut DocRenderer, looks: &mut crate::engine::look:
     if !(pt_w.is_finite() && pt_h.is_finite()) || pt_w <= 0.0 || pt_h <= 0.0 {
         return None;
     }
-    let max_edge_u32 = u32::from(key.max_edge.clamp(MIN_THUMBNAIL_EDGE, MAX_THUMBNAIL_EDGE));
+    let max_edge_u32 = u32::from(key.max_edge.clamp(MIN_THUMBNAIL_EDGE, MAX_REVEAL_EDGE));
     let max_edge = max_edge_u32 as f32;
     // Never dip below the render protocol's `MIN_SCALE` (`1/64`). For huge poster/CAD pages (> 14,080 pt)
     // where `MIN_SCALE` exceeds `max_edge`, render the full page (up to 1024px) and downsample cleanly so the
@@ -723,5 +898,61 @@ mod tests {
             t_engine.points().withhold_own_pages(1, i % 2 == 0);
         }
         worker.join().expect("lock-order stress thread finished without deadlock");
+    }
+
+    /// Failure (Astra Round 1 B2 + S3): `clear_sidebar()` allows a late in-flight sidebar render to repopulate
+    /// hidden thumbnails, OR ordinary sidebar inserts evict the active Crop live-reveal backdrop.
+    #[test]
+    fn clear_sidebar_rejects_late_sidebar_render_and_protects_active_reveal_from_eviction() {
+        let store = Arc::new(Thumbnails::with_budget(400));
+        let mut reveal_k = key(1, 0);
+        reveal_k.max_edge = MAX_REVEAL_EDGE;
+        assert!(store.set_reveal(Some(ThumbWant {
+            tab: 1,
+            key: reveal_k.clone(),
+            expected_stamp: None,
+            own_file: false,
+            expected_generation: 0,
+        })));
+        let (rev_want, rev_guard) = store.pop_next_for(1).expect("claim reveal");
+        assert!(
+            store.reveal_reserved_bytes() > 0,
+            "Round 3 S1: reveal bytes must stay reserved while in-flight between pop_next_for and insert"
+        );
+        drop(rev_guard);
+        assert!(store.insert(reveal_k.clone(), pixels(120), rev_want.expected_generation)); // 240 accounted bytes
+        assert_eq!(store.reveal_reserved_bytes(), 240);
+
+        // Claim an ordinary sidebar thumbnail, then hide sidebar (`clear_sidebar()`): late completion MUST be rejected,
+        // while the active reveal entry stays intact!
+        let side0 = key(1, 0);
+        assert!(store.set_wanted(vec![ThumbWant {
+            tab: 1,
+            key: side0.clone(),
+            expected_stamp: None,
+            own_file: true,
+            expected_generation: 0,
+        }]));
+        let (side_want, side_guard) = store.pop_next_for(1).expect("claim sidebar");
+        drop(side_guard);
+        store.clear_sidebar();
+        assert!(
+            !store.insert(side0.clone(), pixels(60), side_want.expected_generation),
+            "S3: late sidebar completion after clear_sidebar must be rejected"
+        );
+        assert!(store.get(&reveal_k).is_some(), "S3: clear_sidebar must preserve active reveal");
+
+        // Ordinary sidebar insert that fits alongside reveal succeeds (240 + 120 = 360 <= 400),
+        // while one that would overflow 400 evicts older sidebar entries first and NEVER evicts active reveal (B2)!
+        let cur_side_gen = store.stats().generation;
+        assert!(store.insert(side0.clone(), pixels(60), cur_side_gen));
+        let side1 = key(1, 1);
+        assert!(store.insert(side1.clone(), pixels(60), cur_side_gen));
+        assert!(store.get(&side0).is_none(), "older sidebar thumbnail evicted");
+        assert!(store.get(&reveal_k).is_some(), "B2: active reveal must survive sidebar pressure");
+        // Oversized sidebar thumbnail (100*2=200 > 160 remaining) cannot evict active reveal either!
+        let side2 = key(1, 2);
+        assert!(!store.insert(side2.clone(), pixels(100), cur_side_gen));
+        assert!(store.get(&reveal_k).is_some(), "B2: oversized sidebar insert must not evict active reveal");
     }
 }

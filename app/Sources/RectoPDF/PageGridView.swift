@@ -54,6 +54,12 @@ import QuartzCore
             object: scrollView
         )
         scrollView.postsFrameChangedNotifications = true
+        imageCache.registerEvictionObserver(owner: self) { [weak self] evictedId in
+            guard let self else { return }
+            for cell in self.cells.values where cell.shownImageId == evictedId {
+                cell.clearImage()
+            }
+        }
     }
 
     deinit {
@@ -62,6 +68,7 @@ import QuartzCore
 
     func tearDown() {
         NotificationCenter.default.removeObserver(self)
+        imageCache.unregisterEvictionObserver(owner: self)
         for cell in cells.values {
             cell.clearImage()
             cell.removeFromSuperview()
@@ -80,7 +87,7 @@ import QuartzCore
         let resetImages = next.tabId != model.tabId || next.thumbGeneration != model.thumbGeneration
         model = next
         if resetImages {
-            imageCache.clear()
+            imageCache.clearSidebar()
             for cell in cells.values { cell.clearImage() }
         }
         layoutAndPopulate()
@@ -140,7 +147,8 @@ import QuartzCore
         let totalVisible = lastIdx - firstIdx + 1
         // Match Rust's `MIN_THUMBNAIL_EDGE = 16` so even 256+ card multi-monitor viewports fit inside the
         // 8 MiB double-charged cache without omitting or starving any visible page (Astra M5 R6 #1).
-        let budgetEdge = Int(floor(sqrt(Double(8 * 1024 * 1024) / Double(8 * max(Int(totalVisible) + 2, 1)))))
+        let remainingBytes = max(8 * 1024 * 1024 - imageCache.revealBytes * 2, 512 * 1024)
+        let budgetEdge = Int(floor(sqrt(Double(remainingBytes) / Double(8 * max(Int(totalVisible) + 2, 1)))))
         let effectiveEdge = UInt16(max(16, min(Int(Self.maxEdgePx), budgetEdge)))
 
         let wantedRange = firstIdx..<(firstIdx + totalVisible)

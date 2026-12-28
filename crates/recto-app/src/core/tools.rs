@@ -48,8 +48,8 @@ impl Tools {
             find_field: Mutex::new(crate::find::Field::default()),
             page_ids: Arc::default(),
             removal: super::removal::Removal::default(),
-            page_editor: Arc::new(crate::page_editor::PageEditor::new(thumbnails)),
-            text_editor: Arc::new(crate::text_editor::TextEditor::new()),
+            page_editor: Arc::new(crate::page_editor::PageEditor::new(Arc::clone(&thumbnails))),
+            text_editor: Arc::new(crate::text_editor::new_with_thumbnails(thumbnails)),
         }
     }
 

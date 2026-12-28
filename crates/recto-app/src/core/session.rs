@@ -334,7 +334,10 @@ pub fn session_thread(inner: &Arc<Inner>) {
             CoreCall::SleepTabs(tabs, why) => {
                 inner.on_disk.sleeper().go_dormant(&going_dormant, &tabs, why);
             }
-            CoreCall::MemoryPressure(critical) => inner.on_disk.sleeper().memory_pressure(&going_dormant, critical),
+            CoreCall::MemoryPressure(critical) => {
+                inner.tools.text_editor().page_box.on_memory_pressure();
+                inner.on_disk.sleeper().memory_pressure(&going_dormant, critical);
+            }
             CoreCall::WokenFileIsOther(id, status, against) => woken_file_is_other(inner, &mut reads, id, status, against),
             CoreCall::LookAgain(id) => inner.on_disk.sleeper().check_woken_file(&inner.host.session, &inner.core, id),
             CoreCall::FileLength(id, pages, version) => file_length(inner, &mut reads, id, pages, version),

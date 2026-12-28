@@ -441,8 +441,13 @@ impl PageEditor {
         // Release thumbnail cache immediately (and bump generation even when the sole request is in-flight —
         // Astra M2 Round 2 #5) on tab switch, visibility loss, paper change, withholding, or hidden-highlight change.
         let now_visible = thumbs_visible(&s);
-        if tab_changed || paper_changed || newly_withheld || hidden_changed || (was_visible && !now_visible) || (!now_visible && self.thumbs.has_activity()) {
+        if tab_changed || newly_withheld || hidden_changed {
             self.thumbs.clear();
+        } else if paper_changed {
+            // Preserve any new-paper reveal request queued earlier in the same reconcile pass (Astra Round 2 S4).
+            self.thumbs.clear_for_paper(input.paper);
+        } else if (was_visible && !now_visible) || (!now_visible && self.thumbs.has_activity()) {
+            self.thumbs.clear_sidebar();
         }
 
         let next_view = build_view(&s, self.thumbs.stats().generation);
@@ -489,7 +494,9 @@ impl PageEditor {
         s.mode.sidebar_tab = next;
         if next == SidebarTab::Contents {
             s.sel.focused = false;
-            self.thumbs.clear();
+            // Clear sidebar thumbnails (bumping sidebar_generation to reject late renders) while preserving
+            // any active Crop live-reveal backdrop (Astra Round 1 S3).
+            self.thumbs.clear_sidebar();
         }
         s.version = s.version.saturating_add(1);
         true
@@ -921,13 +928,20 @@ impl PageEditor {
         if s.sel.page_count == 0 || first >= s.sel.page_count {
             return (Vec::new(), false);
         }
-        let edge = max_edge.clamp(MIN_THUMBNAIL_EDGE, MAX_THUMBNAIL_EDGE);
         let take = count.min(MAX_THUMB_FETCH).min(s.sel.page_count.saturating_sub(first));
-        // S21: Separate total 8 MiB double-charged cache capacity from the per-batch render queue limit
-        // (`MAX_DESIRED_THUMBS = 32`) so a 40-card adaptive Grid completes in batches without starving
-        // trailing visible cards OR evicting already-cached visible cards in a loop!
+        // S21 + Round 2 S1: Reserve the active Crop reveal's accounted bytes, and when a reveal is active adapt
+        // thumbnail edge down so ALL visible thumbnails fit cleanly alongside a 768px reveal without starving.
+        let reveal_reserved = self.thumbs.reveal_reserved_bytes();
+        let available_bytes = self.thumbs.stats().max_bytes.saturating_sub(reveal_reserved);
+        let edge = if reveal_reserved > 0 {
+            let visible_slots = (take as usize).saturating_add(1).max(1);
+            let max_fit_edge = (((available_bytes / visible_slots) / 8) as f64).sqrt().floor() as u16;
+            max_edge.min(max_fit_edge.max(MIN_THUMBNAIL_EDGE)).clamp(MIN_THUMBNAIL_EDGE, MAX_THUMBNAIL_EDGE)
+        } else {
+            max_edge.clamp(MIN_THUMBNAIL_EDGE, MAX_THUMBNAIL_EDGE)
+        };
         let worst_entry_bytes = (usize::from(edge) * usize::from(edge) * 4 * 2).max(1);
-        let cache_capacity = (self.thumbs.stats().max_bytes / worst_entry_bytes).saturating_sub(1).max(1);
+        let cache_capacity = (available_bytes / worst_entry_bytes).saturating_sub(1).max(1);
         let mut rows = Vec::with_capacity(take as usize);
         let mut cached_visible = 0usize;
         let mut uncached_visible = Vec::new();

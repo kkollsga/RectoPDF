@@ -313,9 +313,11 @@ final class PageThumbTable: NSTableView {
 }
 
 /// One shared byte-accounted host CGImage LRU (capped at 4 MiB so Rust ≤ 4 MiB + Host ≤ 4 MiB ≤ 8 MiB combined)
-/// reused by BOTH the sidebar thumbnail strip and the Central Page Overview Grid (Astra M5 S8).
+/// reused across ALL three host image consumers: sidebar thumbnails, Central Page Overview Grid, AND the single
+/// active Crop live-reveal backdrop (Astra M5 S8 + Round 1 B2).
 @MainActor final class SharedThumbImageCache {
     static let maxHostImageBytes = 4 * 1024 * 1024
+    static let shared = SharedThumbImageCache()
 
     private struct CachedImage {
         let image: CGImage
@@ -323,14 +325,102 @@ final class PageThumbTable: NSTableView {
         var tick: UInt64
     }
 
+    private struct EvictionObserver {
+        weak var owner: AnyObject?
+        let cb: (UInt64) -> Void
+    }
+
     private var entries: [UInt64: CachedImage] = [:]
+    private var revealImageId: UInt64?
+    private var evictionObservers: [ObjectIdentifier: EvictionObserver] = [:]
     private(set) var totalBytes: Int = 0
     private var tick: UInt64 = 0
     var count: Int { entries.count }
 
+    /// Exact byte size currently held by the active Crop reveal image inside the shared 4 MiB host budget.
+    var revealBytes: Int {
+        guard let rid = revealImageId else { return 0 }
+        return entries[rid]?.bytes ?? 0
+    }
+
+    func registerEvictionObserver(owner: AnyObject, _ cb: @escaping (UInt64) -> Void) {
+        evictionObservers[ObjectIdentifier(owner)] = EvictionObserver(owner: owner, cb: cb)
+    }
+
+    func unregisterEvictionObserver(owner: AnyObject) {
+        evictionObservers.removeValue(forKey: ObjectIdentifier(owner))
+    }
+
+    private func notifyEvicted(_ id: UInt64) {
+        evictionObservers = evictionObservers.filter { $0.value.owner != nil }
+        for obs in evictionObservers.values {
+            obs.cb(id)
+        }
+    }
+
     func clear() {
+        let ids = Array(entries.keys)
         entries.removeAll(keepingCapacity: false)
+        revealImageId = nil
         totalBytes = 0
+        for id in ids { notifyEvicted(id) }
+    }
+
+    /// Drops sidebar/grid images while preserving an active Crop live-reveal image (Astra Round 1 S3).
+    func clearSidebar() {
+        let evictedIds = entries.keys.filter { $0 != revealImageId }
+        if let rid = revealImageId, let kept = entries[rid] {
+            entries = [rid: kept]
+            totalBytes = kept.bytes
+        } else {
+            entries.removeAll(keepingCapacity: false)
+            revealImageId = nil
+            totalBytes = 0
+        }
+        for id in evictedIds { notifyEvicted(id) }
+    }
+
+    func cachedRevealImage(id: UInt64) -> CGImage? {
+        guard id != 0, revealImageId == id, var hit = entries[id] else { return nil }
+        tick &+= 1
+        hit.tick = tick
+        entries[id] = hit
+        return hit.image
+    }
+
+    /// Stores the single active Crop live-reveal image inside the shared 4 MiB host budget, evicting oldest
+    /// sidebar/grid thumbnails first and invalidating their layer contents so total retained host image memory
+    /// never exceeds 4 MiB (Astra Round 1 B2 + Round 2 B2).
+    func storeReveal(imageId: UInt64, image: CGImage, bytes: Int) -> CGImage? {
+        guard bytes > 0, bytes <= Self.maxHostImageBytes else { return nil }
+        clearReveal()
+        var evictedIds: [UInt64] = []
+        while totalBytes + bytes > Self.maxHostImageBytes,
+              let oldest = entries.min(by: { $0.value.tick < $1.value.tick })?.key {
+            if let removed = entries.removeValue(forKey: oldest) {
+                totalBytes = max(totalBytes - removed.bytes, 0)
+            }
+            evictedIds.append(oldest)
+        }
+        for id in evictedIds { notifyEvicted(id) }
+        guard totalBytes + bytes <= Self.maxHostImageBytes else { return nil }
+        tick &+= 1
+        entries[imageId] = CachedImage(image: image, bytes: bytes, tick: tick)
+        revealImageId = imageId
+        totalBytes += bytes
+        return image
+    }
+
+    /// Clears the active reveal image (optionally scoped to `ifMatches` so non-reading comparison panes never clear
+    /// the reading pane's reveal image — Astra Round 2 S6).
+    func clearReveal(ifMatches expectedId: UInt64? = nil) {
+        guard let rid = revealImageId else { return }
+        if let expectedId, rid != expectedId { return }
+        if let removed = entries.removeValue(forKey: rid) {
+            totalBytes = max(totalBytes - removed.bytes, 0)
+        }
+        revealImageId = nil
+        notifyEvicted(rid)
     }
 
     func image(for row: PageThumbRow, onEvict: ((UInt64) -> Void)? = nil) -> CGImage? {
@@ -364,12 +454,14 @@ final class PageThumbTable: NSTableView {
               )
         else { return nil }
         while totalBytes + bytes > Self.maxHostImageBytes,
-              let oldest = entries.min(by: { $0.value.tick < $1.value.tick })?.key {
+              let oldest = entries.filter({ $0.key != revealImageId }).min(by: { $0.value.tick < $1.value.tick })?.key {
             if let removed = entries.removeValue(forKey: oldest) {
                 totalBytes = max(totalBytes - removed.bytes, 0)
             }
             onEvict?(oldest)
+            notifyEvicted(oldest)
         }
+        guard totalBytes + bytes <= Self.maxHostImageBytes else { return nil }
         tick &+= 1
         entries[row.imageId] = CachedImage(image: img, bytes: bytes, tick: tick)
         totalBytes += bytes
@@ -378,7 +470,7 @@ final class PageThumbTable: NSTableView {
 }
 
 /// Virtualized sidebar thumbnail strip controller. All policy, selection, drag math, and Rust LRU limits live in Rust;
-/// shares one 4 MiB host CGImage cache with PageGridPane so combined Rust + Host <= 8 MiB (Astra M2 B1 + M5 S8).
+/// shares one 4 MiB host CGImage cache with PageGridPane and Crop reveal so combined Rust + Host <= 8 MiB (Astra M2 B1 + M5 S8 + Round 1 B2).
 @MainActor final class PageThumbnailsPane: NSObject, NSTableViewDataSource, NSTableViewDelegate {
     static let defaultRowHeight: CGFloat = 240
 
@@ -391,7 +483,7 @@ final class PageThumbTable: NSTableView {
     let scroll = NSScrollView()
     let table = PageThumbTable()
     let thumb = ThumbView()
-    let imageCache = SharedThumbImageCache()
+    let imageCache = SharedThumbImageCache.shared
     var pausedForGrid = false
     private let core: AppCore
     var performAction: ((String) -> Void)?
@@ -479,10 +571,18 @@ final class PageThumbTable: NSTableView {
         thumb.attach(to: scroll)
         scroll.contentView.postsBoundsChangedNotifications = true
         NotificationCenter.default.addObserver(self, selector: #selector(scrolled), name: NSView.boundsDidChangeNotification, object: scroll.contentView)
+        imageCache.registerEvictionObserver(owner: self) { [weak self] evictedId in
+            guard let self else { return }
+            self.table.enumerateAvailableRowViews { [self] _, r in
+                if let cell = self.table.view(atColumn: 0, row: r, makeIfNecessary: false) as? PageThumbCell, cell.shownImageId == evictedId {
+                    cell.clearImage()
+                }
+            }
+        }
     }
 
     private func clearHostImages() {
-        imageCache.clear()
+        imageCache.clearSidebar()
         table.enumerateAvailableRowViews { [self] _, row in
             (table.view(atColumn: 0, row: row, makeIfNecessary: false) as? PageThumbCell)?.clearImage()
         }
@@ -546,15 +646,16 @@ final class PageThumbTable: NSTableView {
         return ceil(cardH + 28)
     }
 
-    /// Computes crisp Retina thumbnail resolution bounded strictly within the 4 MiB host image cache (Rule 1 + Astra M1).
-    /// Always rounds DOWN against the complete requested range PLUS Rust's 1 reserved LRU slot so tall windows never starve visible rows.
+    /// Computes crisp Retina thumbnail resolution bounded strictly within the remaining 4 MiB host image cache
+    /// (subtracting any active Crop reveal image so visible thumbnails never starve — Rule 1 + Astra Round 2 S1).
     private func adaptiveMaxEdgePx(requestedCount: Int) -> UInt16 {
         let backing = table.window?.backingScaleFactor ?? 2.0
         let cardW = max(sidebarWidth - 28, 60)
         let cardH = max(lastAppliedRowHeight - 28, 60)
         let wanted = ceil(max(cardW, cardH) * backing)
         let slots = max(requestedCount, 1) + 1
-        let budgetCap = floor(sqrt(Double(SharedThumbImageCache.maxHostImageBytes) / (4.0 * Double(slots))))
+        let remainingHostBytes = max(SharedThumbImageCache.maxHostImageBytes - imageCache.revealBytes, 256 * 1024)
+        let budgetCap = floor(sqrt(Double(remainingHostBytes) / (4.0 * Double(slots))))
         let clamped = min(wanted, min(budgetCap, 480))
         // Round DOWN to 32 px steps (never up!) and respect Rust's `MIN_THUMBNAIL_EDGE = 16` (Astra M1).
         let floored = floor(clamped / 32.0) * 32.0

@@ -344,6 +344,7 @@ RowParts::pub fn can_save(&self) -> bool
 RowParts::pub fn cancel_print(&self)
 RowParts::pub fn cancel_snapshot_once(&self) -> bool
 RowParts::pub fn copy_selection(&self, anyway: bool)
+RowParts::pub fn crop_preset(&self, expected_tab: Option<TabId>, action: crate::menus::CropAction) -> Option<&'static str>
 RowParts::pub fn edit_landing(&self, tab: TabId) -> bool
 RowParts::pub fn let_go_image(&self)
 RowParts::pub fn link_asked(&self)

@@ -145,3 +145,86 @@ fn a_host_answer_does_not_wait_for_another_answers_json_decode() {
     }
     drop(app.quit());
 }
+
+/// Failure (Astra Round 2 B1): a protected tab supplies a `qa state` panel snapshot, then an unprotected tab
+/// becomes active before `QaBridge::ask` decodes the JSON reply; the protected Crop orientation/ISO size leaks.
+#[test]
+fn protected_qa_panel_is_redacted_across_intervening_tab_switch_at_before_decode() {
+    use crate::core::controls::UiAction;
+    use crate::core::headless::withheld_events::{person_unlocks, protected};
+    use crate::testkit::headless::Disk;
+
+    let disk = Disk::new();
+    let plain = disk.pdf("plain-unprotected.pdf", 1);
+    let locked = protected(&disk, 1, "Secret");
+    let app = disk.start();
+    app.open(&plain);
+    let plain_tab = app.core().host.session.with_session(|s| s.tabs().active()).expect("plain tab");
+    person_unlocks(&app, &locked);
+    app.act(UiAction::Menu { id: "edit_mode.enter".into() });
+    app.act(UiAction::Menu { id: "edit_tool.crop".into() });
+    app.settle();
+
+    // Build real panel model while protected tab is active (atomic `panel_crop_snapshot` stamps protection
+    // under the same state lock as clipping/orientation/paper — Astra Round 3 B1).
+    let (prot_before_panel, seq_before_panel) = app.core().tools.text_editor().page_box.panel_protection_stamp();
+    let prot_panel = crate::core::editing::panel_model(&app.core().window, &app.core().published, &app.core().tools);
+    let (prot_after_panel, seq_after_panel) = app.core().tools.text_editor().page_box.panel_protection_stamp();
+    assert!(!prot_before_panel || seq_after_panel > seq_before_panel);
+    assert!(prot_after_panel, "B1: panel_crop_snapshot must record protected flag atomically");
+    assert!(
+        seq_after_panel > seq_before_panel,
+        "B1: protected panel_crop_snapshot must bump protected_panel_seq"
+    );
+    let reply_json = json!({
+        "panel": {
+            "open": prot_panel.open,
+            "items": [
+                { "id": "crop.fit_content", "title": "Uncrop", "selected": true, "enabled": true },
+                { "id": "crop.portrait", "title": "Portrait", "selected": false, "enabled": true },
+                { "id": "crop.landscape", "title": "Landscape", "selected": true, "enabled": true },
+                { "id": "crop.size_a4", "title": "A4", "selected": true, "enabled": true }
+            ]
+        }
+    })
+    .to_string();
+
+    let inner = app.core();
+    let (requests, heard) = mpsc::channel();
+    let qa = QaBridge::new(Arc::new(Requests(requests)), inner.engine.clone(), Watchdog::new(), Arc::clone(&inner.core));
+    qa.attach(Arc::downgrade(inner));
+    let hold = Arc::new(DecodeHold::default());
+
+    let answer = std::thread::scope(|scope| {
+        let cleanup = Cleanup { hold: &hold, qa: &qa };
+        let worker = scope.spawn(|| {
+            DECODING.with(|slot| *slot.borrow_mut() = Some(Arc::clone(&hold)));
+            qa.ask("state", "")
+        });
+        let req_id = heard.recv_timeout(LIMIT).expect("state ask reached host");
+        qa.answer(req_id, true, reply_json);
+        assert!(hold.entered(), "ask paused at before_decode()");
+
+        // Switch to the unprotected tab and rebuild `panel_model` while `ask` is paused at `before_decode()`!
+        let plain_row = app.tabs().into_iter().find(|row| row.tab == plain_tab.0).expect("plain row");
+        app.act(UiAction::Row { row: plain_row, adding: false });
+        app.settle();
+        let _ = crate::core::editing::panel_model(&app.core().window, &app.core().published, &app.core().tools);
+        assert!(!app.core().tools.text_editor().page_box.is_protected_tab(), "active tab is now unprotected");
+
+        drop(cleanup);
+        worker.join().unwrap().expect("qa state succeeded")
+    });
+
+    let items = answer["panel"]["items"].as_array().expect("panel items");
+    for id in ["crop.fit_content", "crop.portrait", "crop.landscape", "crop.size_a4"] {
+        let item = items.iter().find(|v| v["id"] == id).expect(id);
+        assert_eq!(item["selected"], json!(false), "B1 race: {id} leaked across tab switch");
+    }
+    assert_eq!(
+        items.iter().find(|v| v["id"] == "crop.fit_content").unwrap()["title"],
+        json!("Fit"),
+        "B1 race: Uncrop title leaked across tab switch"
+    );
+    drop(app.quit());
+}

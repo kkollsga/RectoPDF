@@ -136,8 +136,12 @@ final class CenteringClipView: NSClipView {
     /// Live GPU tile shift deltas per page so tiles arriving mid-shift inherit the active translation (Astra S4).
     private var activeTileShifts: [UInt32: CGPoint] = [:]
     /// Detached stale tile layers retained briefly at `-0.5` zPosition during an active <= 1.5 s crop hold
-    /// so replacement renders never flash blank between detach and attach (Astra Round 3 S1).
-    private var heldStaleTileLayers: [UInt32: [CALayer]] = [:]
+    /// so replacement renders never flash blank between detach and attach (Astra Round 3 S1 + S3: `isReplacement`
+    /// keeps detached replacement tiles at `CATransform3DIdentity` so they are never shifted twice).
+    private var heldStaleTileLayers: [UInt32: [(layer: CALayer, isReplacement: Bool)]] = [:]
+    /// Tile IDs attached as new replacement tiles during a crop hold (their crop/shift is already baked in, so
+    /// `applyLiveTileShift` must keep them at `CATransform3DIdentity` — Astra Round 2 S3).
+    private var replacementTileIds: [UInt32: Set<UInt64>] = [:]
     private var spareLayers: [CALayer] = []
     private var live = false
     private var scrolledTo: UInt64 = 0
@@ -570,37 +574,50 @@ final class CenteringClipView: NSClipView {
     }
 
     private func releaseHeldStaleTiles(page: UInt32) {
+        replacementTileIds.removeValue(forKey: page)
         guard let stale = heldStaleTileLayers.removeValue(forKey: page) else { return }
-        for layer in stale {
-            layer.zPosition = 0
-            recycle(layer)
+        for entry in stale {
+            entry.layer.zPosition = 0
+            recycle(entry.layer)
         }
     }
 
     private func releaseAllHeldStaleTiles() {
+        replacementTileIds.removeAll()
         for page in Array(heldStaleTileLayers.keys) {
             releaseHeldStaleTiles(page: page)
         }
     }
 
-    /// Translates all rendered tile sublayers on `page` on the GPU so Crop interior shift drags move the actual page image at 120 fps.
+    /// Translates stale/live tile sublayers on `page` on the GPU during Crop shift drags while keeping any
+    /// already-shifted replacement tiles at `CATransform3DIdentity` (Astra Round 2 S3).
     private func applyLiveTileShift(page: UInt32, delta: CGPoint?) {
         if let delta {
             activeTileShifts[page] = delta
         } else {
             activeTileShifts.removeValue(forKey: page)
+            replacementTileIds.removeValue(forKey: page)
         }
         let ids = tilesOnPage[page] ?? []
         let stale = heldStaleTileLayers[page] ?? []
+        let replacements = replacementTileIds[page] ?? []
         guard !ids.isEmpty || !stale.isEmpty else { return }
         let transform = delta.map { CATransform3DMakeTranslation($0.x, $0.y, 0) } ?? CATransform3DIdentity
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         for id in ids {
-            tiles[id]?.layer.transform = transform
+            if delta != nil && replacements.contains(id) {
+                tiles[id]?.layer.transform = CATransform3DIdentity
+            } else {
+                tiles[id]?.layer.transform = transform
+            }
         }
-        for layer in stale {
-            layer.transform = transform
+        for entry in stale {
+            if delta != nil && entry.isReplacement {
+                entry.layer.transform = CATransform3DIdentity
+            } else {
+                entry.layer.transform = transform
+            }
         }
         CATransaction.commit()
     }
@@ -946,6 +963,9 @@ final class CenteringClipView: NSClipView {
             // Incoming replacement tiles already have the new crop/shift baked in; keep them unshifted on top
             // while held stale tiles remain shifted underneath until release (Astra Round 3 S1).
             let incomingReplacement = textOverlay.isReplacementReadyForHold(page: page, pageLayers: pageLayers)
+            if incomingReplacement {
+                replacementTileIds[page, default: []].insert(id)
+            }
             layer.transform = incomingReplacement
                 ? CATransform3DIdentity
                 : (activeTileShifts[page].map { CATransform3DMakeTranslation($0.x, $0.y, 0) } ?? CATransform3DIdentity)
@@ -970,10 +990,14 @@ final class CenteringClipView: NSClipView {
         case let .detach(id):
             guard let tile = tiles.removeValue(forKey: id) else { return }
             tilesOnPage[tile.page]?.removeAll { $0 == id }
+            let wasReplacement = replacementTileIds[tile.page]?.remove(id) != nil
             if textOverlay.isHoldingCrop(page: tile.page) {
                 // Keep detached pixels visible beneath incoming replacement tiles so the page never flashes blank (Astra Round 3 S1).
                 tile.layer.zPosition = -0.5
-                heldStaleTileLayers[tile.page, default: []].append(tile.layer)
+                if wasReplacement {
+                    tile.layer.transform = CATransform3DIdentity
+                }
+                heldStaleTileLayers[tile.page, default: []].append((tile.layer, wasReplacement))
                 textOverlay.notePageTileDetached(page: tile.page)
             } else {
                 textOverlay.notePageTileDetached(page: tile.page)

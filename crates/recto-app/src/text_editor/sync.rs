@@ -73,30 +73,121 @@ fn collect_pane_candidates(
     candidates
 }
 
+type PageSourceInfo = (std::path::PathBuf, recto_platform::FileStamp, u32, u32, Option<[f32; 2]>);
+
+fn resolve_preview_source(
+    edits_opt: Option<&recto_session::edit::PageEdits>,
+    own_path: &Option<std::path::PathBuf>,
+    own_stamp: Option<recto_platform::FileStamp>,
+    own_pages: u32,
+    pos: u32,
+) -> Option<PageSourceInfo> {
+    match edits_opt {
+        None => own_path.clone().zip(own_stamp).map(|(p, st)| (p, st, pos, own_pages, None)),
+        Some(edits) => edits.slots().get(pos as usize).copied().and_then(|slot| {
+            if slot.source == 0 {
+                own_path.clone().zip(own_stamp).map(|(p, st)| (p, st, slot.page, edits.file_pages(), None))
+            } else {
+                let added = edits.added_sources().get(usize::from(slot.source) - 1)?;
+                if let Some(sz) = added.blank {
+                    let pts = sz.to_pt();
+                    let blank_stamp = recto_platform::FileStamp {
+                        device: 0,
+                        inode: ((pts[0].to_bits() as u64) << 32) | (pts[1].to_bits() as u64),
+                        size: 0,
+                        mtime_ns: 0,
+                    };
+                    return Some((added.path.to_path_buf(), blank_stamp, 0, 1, Some(pts)));
+                }
+                let st = added.stamp?;
+                Some((added.path.to_path_buf(), st, slot.page, added.page_count, None))
+            }
+        }),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn collect_crop_reveal_preview(
+    editor: &Arc<TextEditor>,
+    edits_opt: Option<&recto_session::edit::PageEdits>,
+    source: PageSourceInfo,
+    reveal: (TabId, u32, [f32; 4], u8),
+    paper: recto_reader::paper::PaperKind,
+    hidden_version: u64,
+    wanted: &mut HashMap<PreviewKey, u8>,
+    jobs: &mut Vec<PreviewJob>,
+) -> Option<recto_reader::thumbnails::ThumbWant> {
+    let (rtab, rpos, reveal_box, extra_turns) = reveal;
+    let reveal_edit = recto_core::page_box::PageBoxEdit::from_points(reveal_box, None).ok()?;
+    let (src_path, src_stamp, src_page, file_pages, blank_size) = source;
+    let repls = edits_opt
+        .map(|edits| {
+            recto_session::edit::text::for_save(edits)
+                .into_iter()
+                .find(|(p, _)| *p == rpos)
+                .map_or_else(Vec::new, |(_, r)| r)
+        })
+        .unwrap_or_default();
+    let rkey = PreviewKey {
+        tab: rtab,
+        position: rpos,
+        source_path: src_path,
+        source_stamp_key: stamp_key(src_stamp),
+        source_page: src_page,
+        edits_hash: hash_page_edits(&repls, Some(reveal_edit)),
+        is_reveal: true,
+    };
+    wanted.entry(rkey.clone()).and_modify(|p| *p = (*p).min(1)).or_insert(1);
+    if let Some((rpath, rstamp)) = editor.previews().get(&rkey) {
+        Some(crate::page_box_ui::reveal_thumb_want(rtab, rpath, rstamp, extra_turns, paper, hidden_version))
+    } else {
+        jobs.push(PreviewJob {
+            key: rkey,
+            source_stamp: src_stamp,
+            file_pages,
+            blank_size,
+            replacements: repls,
+            box_edit: Some(reveal_edit),
+            priority: 1,
+        });
+        None
+    }
+}
+
 /// Computes bounded per-pane [`PageOverride`] maps for UNPROTECTED tabs (at most [`MAX_PREVIEW_PAGES`] total
 /// across all panes, prioritized by proximity to each pane's visible page — eliminating eviction loops for
-/// more than 8 edited pages — Blocking #3) and requests missing single-page committed previews & artwork-only live
-/// backdrops asynchronously. Protected/encrypted tabs are STRICTLY skipped (zero disk writes).
+/// more than 8 edited pages — Blocking #3) and requests missing single-page committed previews, artwork-only live
+/// backdrops, and the active Crop live-reveal backdrop asynchronously. Protected/encrypted tabs are STRICTLY skipped.
+/// Returns `(overrides_by_pane, wake_reveal_tab)` where `wake_reveal_tab` is `Some(tab)` when a newly queued
+/// sandboxed reveal thumbnail needs its owning engine woken.
 pub fn collect_page_overrides(
     editor: &Arc<TextEditor>,
     session: &recto_control::host::SessionHost,
     panes: &[crate::PaneSnapshot],
+    paper: recto_reader::paper::PaperKind,
+    hidden_version: u64,
     notify: impl Fn() + Send + Sync + Clone + 'static,
-) -> Vec<BTreeMap<u32, PageOverride>> {
+) -> (Vec<BTreeMap<u32, PageOverride>>, Option<TabId>) {
     let active_artwork = editor.active_unprotected_draft_artwork();
+    let reveal_req = editor.page_box.reveal_request();
     let mut wanted: HashMap<PreviewKey, u8> = HashMap::new();
     let mut jobs: Vec<PreviewJob> = Vec::new();
     let mut overrides_by_pane: Vec<BTreeMap<u32, PageOverride>> = vec![BTreeMap::new(); panes.len()];
     let mut building_pages: std::collections::HashSet<(TabId, u32)> = std::collections::HashSet::new();
     let mut artwork_ready_now: Option<(TabId, u32, String)> = None;
+    let mut reveal_thumb_want: Option<recto_reader::thumbnails::ThumbWant> = None;
 
     session.with_session(|s| {
+        let in_crop_mode = s.viewing().edit_mode() && s.viewing().edit_tool() == EditTool::Crop;
         for (pane_idx, snap) in panes.iter().enumerate() {
             let edits_opt = s.lists().get(snap.id);
             let has_staged_text = edits_opt.is_some_and(recto_session::edit::text::has_any_on_active_slots);
             let has_staged_box = edits_opt.is_some_and(|e| !recto_session::edit::page_box::for_save(e).is_empty());
             let has_active_artwork = active_artwork.as_ref().is_some_and(|(t, _, _, _)| *t == snap.id);
-            if !has_staged_text && !has_staged_box && !has_active_artwork {
+            // Check live session Crop mode BEFORE admitting any reveal preview so leaving Crop retires the
+            // expanded preview PDF on the very same reconcile pass (Astra Round 1 S1).
+            let has_reveal = in_crop_mode && reveal_req.is_some_and(|(t, p, _, _)| t == snap.id && p == snap.page);
+            if !has_staged_text && !has_staged_box && !has_active_artwork && !has_reveal {
                 continue;
             }
             if s.tabs().withheld_from_agents(snap.id) || s.tabs().needs_password(snap.id) {
@@ -114,29 +205,8 @@ pub fn collect_page_overrides(
                 if wanted.len() >= MAX_PREVIEW_PAGES {
                     break;
                 }
-                let source_info = match edits_opt {
-                    None => own_path.clone().zip(own_stamp).map(|(p, st)| (p, st, pos, own_pages, None)),
-                    Some(edits) => edits.slots().get(pos as usize).copied().and_then(|slot| {
-                        if slot.source == 0 {
-                            own_path.clone().zip(own_stamp).map(|(p, st)| (p, st, slot.page, edits.file_pages(), None))
-                        } else {
-                            let added = edits.added_sources().get(usize::from(slot.source) - 1)?;
-                            if let Some(sz) = added.blank {
-                                let pts = sz.to_pt();
-                                let blank_stamp = recto_platform::FileStamp {
-                                    device: 0,
-                                    inode: ((pts[0].to_bits() as u64) << 32) | (pts[1].to_bits() as u64),
-                                    size: 0,
-                                    mtime_ns: 0,
-                                };
-                                return Some((added.path.to_path_buf(), blank_stamp, 0, 1, Some(pts)));
-                            }
-                            let st = added.stamp?;
-                            Some((added.path.to_path_buf(), st, slot.page, added.page_count, None))
-                        }
-                    }),
-                };
-                let Some((src_path, src_stamp, src_page, file_pages, blank_size)) = source_info else {
+                let Some((src_path, src_stamp, src_page, file_pages, blank_size)) = resolve_preview_source(edits_opt, &own_path, own_stamp, own_pages, pos)
+                else {
                     continue;
                 };
                 let key = PreviewKey {
@@ -146,6 +216,7 @@ pub fn collect_page_overrides(
                     source_stamp_key: stamp_key(src_stamp),
                     source_page: src_page,
                     edits_hash: hash_page_edits(&repls, box_edit),
+                    is_reveal: false,
                 };
                 let priority = if is_artwork { 0 } else { (cand_idx as u8).saturating_add(1) };
                 wanted.entry(key.clone()).and_modify(|p| *p = (*p).min(priority)).or_insert(priority);
@@ -191,6 +262,14 @@ pub fn collect_page_overrides(
                     });
                 }
             }
+
+            if has_reveal
+                && wanted.len() < MAX_PREVIEW_PAGES
+                && let Some(reveal) = reveal_req
+                && let Some(src) = resolve_preview_source(edits_opt, &own_path, own_stamp, own_pages, reveal.1)
+            {
+                reveal_thumb_want = collect_crop_reveal_preview(editor, edits_opt, src, reveal, paper, hidden_version, &mut wanted, &mut jobs);
+            }
         }
     });
 
@@ -207,12 +286,14 @@ pub fn collect_page_overrides(
         })
         .collect();
     let _ = editor.page_box.set_pane_preview_statuses(pane_statuses);
+    let wake_reveal_tab = reveal_thumb_want.as_ref().map(|w| TabId(w.tab));
+    let wake_reveal = editor.page_box.sync_reveal_thumb(reveal_thumb_want).then_some(wake_reveal_tab).flatten();
     let _ = editor.set_artwork_ready(artwork_ready_now);
     editor.previews().retain(&wanted);
     for job in jobs {
         editor.previews().ensure(job, notify.clone());
     }
-    overrides_by_pane
+    (overrides_by_pane, wake_reveal)
 }
 
 /// Stable non-zero token identifying one rendered `PageOverride` (`0` = original unedited document; Astra S1).

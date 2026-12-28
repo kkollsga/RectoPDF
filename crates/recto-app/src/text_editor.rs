@@ -417,15 +417,21 @@ impl Default for TextEditor {
     }
 }
 
+/// Constructs a [`TextEditor`] sharing the app-wide ≤ 8 MiB `Thumbnails` LRU for sandboxed Crop live-reveal rendering.
+#[must_use]
+pub fn new_with_thumbnails(thumbs: Arc<recto_reader::thumbnails::Thumbnails>) -> TextEditor {
+    TextEditor {
+        state: Mutex::new(EditorState::default()),
+        latest_inspect_gen: Arc::new(AtomicU64::new(0)),
+        previews: Arc::new(PreviewCache::default()),
+        page_box: Arc::new(crate::page_box_ui::PageBoxUi::with_thumbnails(thumbs)),
+    }
+}
+
 impl TextEditor {
     #[must_use]
     pub fn new() -> Self {
-        Self {
-            state: Mutex::new(EditorState::default()),
-            latest_inspect_gen: Arc::new(AtomicU64::new(0)),
-            previews: Arc::new(PreviewCache::default()),
-            page_box: Arc::new(crate::page_box_ui::PageBoxUi::new()),
-        }
+        new_with_thumbnails(recto_reader::thumbnails::Thumbnails::new())
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, EditorState> {
@@ -446,6 +452,7 @@ impl TextEditor {
     pub fn shutdown(&self) {
         self.latest_inspect_gen.fetch_add(1, Ordering::Release);
         self.previews.clear_all();
+        self.page_box.clear_reveal();
         let mut st = self.lock();
         st.cache.clear();
         st.draft = None;
@@ -555,11 +562,19 @@ impl TextEditor {
         self.lock().clipboard_text.take()
     }
 
-    /// Returns TrueType/OpenType font bytes for `font_key` (`"tuffy"` or an embedded `"emb:..."` PDF font).
+    /// Returns TrueType/OpenType font bytes for `font_key` (`"tuffy"` or an embedded `"emb:..."` PDF font),
+    /// or tightly packed `[w_u32_le, h_u32_le, ...bgra]` pixels for the active unprotected Crop reveal (`"crop_reveal:<id>"`).
     #[must_use]
     pub fn font_bytes(&self, font_key: &str) -> Option<Vec<u8>> {
         if font_key == "tuffy" {
             return Some(recto_core::text_edit::bundled_fallback_ttf().to_vec());
+        }
+        if let Some(rest) = font_key.strip_prefix("crop_reveal:") {
+            let id: u64 = rest.parse().ok()?;
+            return self.page_box.reveal_image_bytes(id);
+        }
+        if let Some(rest) = font_key.strip_prefix("crop_snap:") {
+            return self.page_box.snap_query(rest);
         }
         let st = self.lock();
         if let Some(bytes) = st.cache.loaded.as_ref().and_then(|c| c.font_bytes(font_key)) {
