@@ -1092,7 +1092,7 @@ fn flag_for_stray_word(spec: &Spec, word: &str) -> Option<(&'static str, String)
     let flagged = || spec.args.iter().filter(|arg| arg.flag.is_some());
     let for_a_page = flagged().find_map(|arg| match arg.kind {
         Kind::Page if whole_number(word).is_some_and(|page| page > 0) => arg.flag,
-        Kind::Pages if crate::parse_pages(word, false).is_ok() => arg.flag,
+        Kind::Pages if crate::parse_page_runs(word).is_ok() => arg.flag,
         Kind::PagesOpen if crate::parse_pages(word, true).is_ok() => arg.flag,
         _ => None,
     });
@@ -1133,9 +1133,9 @@ fn read_value(arg: &Arg, value: &str) -> Result<Value, String> {
             Some(page) => Ok(json!(page)),
         },
         Kind::Pages if value == "all" => Ok(json!(value)),
-        Kind::Pages => crate::parse_pages(value, false)
+        Kind::Pages => crate::parse_page_runs(value)
             .map(|_| json!(value))
-            .map_err(|_| format!("`{}` isn't pages. Write 4 or 4-6.", recto_core::clean_line(value))),
+            .map_err(|_| format!("`{}` isn't pages. Write 4, 4-6, or 2,4-6,9.", recto_core::clean_line(value))),
         Kind::PagesOpen => crate::parse_pages(value, true)
             .map(|_| json!(value))
             .map_err(|_| format!("`{}` isn't pages. Write 4, 4-6 or 4-.", recto_core::clean_line(value))),

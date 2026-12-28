@@ -113,10 +113,11 @@ impl<A: SessionAccess> Pages<'_, A> {
 
     fn read_checked(&mut self, position: u32, hidden_check: bool) -> Result<Option<PageText>, AgentError> {
         let id = self.id;
-        let source = self.access.with(|s| s.page_source(id, position)).ok_or_else(no_such_page)?;
+        let mut source = self.access.with(|s| s.page_source(id, position)).ok_or_else(no_such_page)?;
         if !source.is_current() {
             return Err(source_changed(&source.path));
         }
+        crate::resolve_page_source(&mut source)?;
         let is_found = self.found.filter(|found| found.page == position + 1);
         if let Some(found) = is_found {
             crate::locating::agree(found, &source)?;

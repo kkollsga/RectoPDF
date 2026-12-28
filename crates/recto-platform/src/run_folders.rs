@@ -51,6 +51,12 @@ impl RunFolders {
         self.inside(path).is_some()
     }
 
+    /// Pure in-memory prefix check for a path already resolved via [`resolved`] outside any lock (zero syscalls).
+    #[must_use]
+    pub fn admits_resolved(&self, real: &Path) -> bool {
+        self.roots.iter().any(|root| real.starts_with(root))
+    }
+
     /// Where this path really leads, if that's in one of the folders: the path a read should go by, so it goes where the rule looked.
     #[must_use]
     pub fn inside(&self, path: &Path) -> Option<PathBuf> {

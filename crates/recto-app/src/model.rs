@@ -873,7 +873,13 @@ pub fn pane_snapshot<L: DocLoader>(session: &recto_session::Session<L>, id: TabI
         },
         Some(edits) => {
             let mut files = vec![own];
-            files.extend(edits.added_sources().iter().map(|added| added.path.to_path_buf()));
+            files.extend(edits.added_sources().iter().map(|added| match added.blank {
+                Some(size) => {
+                    let [w, h] = size.to_pt();
+                    recto_core::blank::blank_path_if_ready(w, h).unwrap_or_else(|| added.path.to_path_buf())
+                }
+                None => added.path.to_path_buf(),
+            }));
             // A page's quarter turns, one byte a page of an edited tab, and none at all while nothing's turned.
             let turns = edits
                 .slots()

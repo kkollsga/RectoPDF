@@ -13,7 +13,9 @@
 //! - All operations here are compartment functions taking `&PageEdits` / `&mut PageEdits`, adding zero methods to `impl PageEdits`.
 
 use super::{EditError, PageEdits, PageSlot, Step};
-use crate::record::{CURRENT_VERSION, EditsRecord, INSTANCED_JOURNAL_VERSION, JournalOp, MARKED_JOURNAL_VERSION, SlotRun, StepRecord};
+use crate::record::{
+    CURRENT_VERSION, EditsRecord, INSTANCED_JOURNAL_VERSION, JournalOp, MARKED_JOURNAL_VERSION, MULTI_EDIT_JOURNAL_VERSION, SlotRun, StepRecord,
+};
 use serde::{Deserialize, Deserializer, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::num::NonZeroU32;
@@ -56,7 +58,7 @@ pub struct InstanceRun(pub u32, pub u32);
 /// Pages and their optional logical instance identities held by a `Step::Restore`.
 /// Boxed inside `Step::Restore` so `Step` and `Entry` stay within their size budgets.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) struct RestoredSlots {
+pub(crate) struct RestoredSlots {
     pub(super) slots: Box<[PageSlot]>,
     pub(super) instances: Option<Box<[PageInstanceId]>>,
 }
@@ -148,6 +150,10 @@ impl Instances {
 
     pub(super) fn splice(&mut self, start: usize, ids: &[PageInstanceId]) {
         self.ids.splice(start..start, ids.iter().copied());
+    }
+
+    pub(super) fn replace_ids(&mut self, ids: Vec<PageInstanceId>) {
+        self.ids = ids;
     }
 
     pub(super) fn count_past(&mut self, id: PageInstanceId) {
@@ -338,17 +344,18 @@ pub fn arrangement_mark(edits: &PageEdits) -> u64 {
     (base & 0xFFFF_FFFF_0000_0000) ^ (u64::from(hash.finalize()) << 32) ^ u64::from(base as u32) | 1
 }
 
-/// Total slots across legacy (`instances: None`) `Step::Restore` entries in `undo` and `redo` that will need
-/// fresh IDs if undone/redone after instances are materialized. Reserved across all subsequent allocations.
+/// Total slots across legacy (`instances: None`) restore entries (`Step::Restore` and `MultiStep::RestoreRuns`)
+/// in `undo` and `redo` that will need fresh IDs if undone/redone after instances are materialized. Reserved across all subsequent allocations.
 pub(super) fn legacy_restore_slots(edits: &PageEdits) -> usize {
     edits
         .history
         .undo
         .iter()
         .chain(&edits.history.redo)
-        .filter_map(|entry| match &entry.step {
-            Step::Restore { restored, .. } if restored.instances.is_none() => Some(restored.slots.len()),
-            _ => None,
+        .map(|entry| match &entry.step {
+            Step::Restore { restored, .. } if restored.instances.is_none() => restored.slots.len(),
+            Step::Multi(multi) => multi.legacy_restore_slots(),
+            _ => 0,
         })
         .fold(0usize, usize::saturating_add)
 }
@@ -393,7 +400,23 @@ pub(super) fn deletes_legacy_marked_slot(edits: &PageEdits, start: u32, len: u32
         .any(|slot| origins.contains(&(slot.source, slot.page)))
 }
 
-/// Extra history bytes that [`ensure`] will add when attaching instances to legacy `Restore` steps that hold
+/// Whether deleting disjoint `runs` removes any slot carrying a legacy (`instance: None`) highlight.
+pub(super) fn deletes_legacy_marked_runs(edits: &PageEdits, runs: &[(u32, u32)]) -> bool {
+    let origins = legacy_marked_origins(edits);
+    if origins.is_empty() {
+        return false;
+    }
+    runs.iter().any(|&(start, len)| {
+        edits
+            .slots
+            .get(start as usize..(start + len) as usize)
+            .unwrap_or_default()
+            .iter()
+            .any(|slot| origins.contains(&(slot.source, slot.page)))
+    })
+}
+
+/// Extra history bytes that [`ensure`] will add when attaching instances to legacy restore steps that hold
 /// previously deleted legacy-marked slots (so `pushes_owner` predicts the exact byte total).
 pub(super) fn ensure_extra_history_bytes(edits: &PageEdits) -> usize {
     if edits.instances.is_some() {
@@ -405,18 +428,27 @@ pub(super) fn ensure_extra_history_bytes(edits: &PageEdits) -> usize {
     }
     let mut slots = 0usize;
     for entry in edits.history.undo.iter().chain(&edits.history.redo) {
-        if let Step::Restore { restored, .. } = &entry.step
-            && restored.instances.is_none()
-            && restored.slots.iter().any(|slot| origins.contains(&(slot.source, slot.page)))
-        {
-            slots = slots.saturating_add(restored.slots.len());
+        match &entry.step {
+            Step::Restore { restored, .. } if restored.instances.is_none() && restored.slots.iter().any(|slot| origins.contains(&(slot.source, slot.page))) => {
+                slots = slots.saturating_add(restored.slots.len());
+            }
+            Step::Multi(multi) => {
+                if let super::multi::MultiStep::RestoreRuns { runs } = &**multi {
+                    for (_, restored) in runs {
+                        if restored.instances.is_none() && restored.slots.iter().any(|slot| origins.contains(&(slot.source, slot.page))) {
+                            slots = slots.saturating_add(restored.slots.len());
+                        }
+                    }
+                }
+            }
+            _ => {}
         }
     }
     slots.saturating_mul(size_of::<PageInstanceId>())
 }
 
 /// Materializes `edits.instances` if not already allocated, and migrates any unambiguous legacy (`instance: None`)
-/// highlights — both on active slots AND on deleted slots held in legacy `Step::Restore` history entries — so future
+/// highlights — both on active slots AND on deleted slots held in legacy restore history entries — so future
 /// inserted copies can never inherit or resurrect them. Must only be called on committed mutations.
 pub(super) fn ensure(edits: &mut PageEdits) {
     if edits.instances.is_some() {
@@ -433,11 +465,8 @@ pub(super) fn ensure(edits: &mut PageEdits) {
                 .and_modify(|existing| *existing = None)
                 .or_insert(Some(id));
         }
-        // Also assign instances to legacy Restore steps holding any legacy-marked deleted origin, so a deleted
-        // legacy highlight binds to its deleted restore slot and cannot resurrect onto a later copy of that origin.
-        for entry in edits.history.undo.iter_mut().chain(&mut edits.history.redo) {
-            if let Step::Restore { restored, .. } = &mut entry.step
-                && restored.instances.is_none()
+        let mut bind_restored = |restored: &mut RestoredSlots, history_bytes: &mut usize| {
+            if restored.instances.is_none()
                 && restored.slots.iter().any(|slot| origins.contains(&(slot.source, slot.page)))
                 && let Ok(ids) = inst.alloc(restored.slots.len())
             {
@@ -447,8 +476,23 @@ pub(super) fn ensure(edits: &mut PageEdits) {
                         .and_modify(|existing| *existing = None)
                         .or_insert(Some(*id));
                 }
-                edits.history.bytes += size_of_val::<[PageInstanceId]>(&ids);
+                *history_bytes += size_of_val::<[PageInstanceId]>(&ids);
                 restored.instances = Some(ids);
+            }
+        };
+        // Also assign instances to legacy restore steps holding any legacy-marked deleted origin, so a deleted
+        // legacy highlight binds to its deleted restore slot and cannot resurrect onto a later copy of that origin.
+        for entry in edits.history.undo.iter_mut().chain(&mut edits.history.redo) {
+            match &mut entry.step {
+                Step::Restore { restored, .. } => bind_restored(restored, &mut edits.history.bytes),
+                Step::Multi(multi) => {
+                    if let super::multi::MultiStep::RestoreRuns { runs } = &mut **multi {
+                        for (_, restored) in runs {
+                            bind_restored(restored, &mut edits.history.bytes);
+                        }
+                    }
+                }
+                _ => {}
             }
         }
         edits.marks.bind_legacy(&unique);
@@ -468,15 +512,25 @@ pub(super) fn ensure(edits: &mut PageEdits) {
 }
 
 /// Whether inserting `slots` would introduce a `(source, page)` already present in `edits.slots`, in any
-/// recoverable `Step::Restore`, or referenced by a legacy (`instance: None`) highlight.
+/// recoverable restore entry, or referenced by a legacy (`instance: None`) highlight.
 pub(super) fn would_duplicate_origin(edits: &PageEdits, incoming: &[PageSlot]) -> bool {
     if incoming.is_empty() {
         return false;
     }
     let mut existing: HashSet<(u16, u32)> = edits.slots.iter().map(|slot| (slot.source, slot.page)).collect();
     for entry in edits.history.undo.iter().chain(&edits.history.redo) {
-        if let Step::Restore { restored, .. } = &entry.step {
-            existing.extend(restored.slots.iter().map(|slot| (slot.source, slot.page)));
+        match &entry.step {
+            Step::Restore { restored, .. } => {
+                existing.extend(restored.slots.iter().map(|slot| (slot.source, slot.page)));
+            }
+            Step::Multi(multi) => {
+                if let super::multi::MultiStep::RestoreRuns { runs } = &**multi {
+                    for (_, restored) in runs {
+                        existing.extend(restored.slots.iter().map(|slot| (slot.source, slot.page)));
+                    }
+                }
+            }
+            _ => {}
         }
     }
     existing.extend(legacy_marked_origins(edits));
@@ -520,16 +574,34 @@ pub(super) fn prune_unreachable_marks(edits: &mut PageEdits) {
     }
     let mut reachable: HashSet<PageInstanceId> = slot_ids(edits).map_or_else(HashSet::new, |ids| ids.iter().copied().collect());
     for entry in edits.history.undo.iter().chain(&edits.history.redo) {
-        if let Step::Restore { restored, .. } = &entry.step
-            && let Some(ids) = restored.instances.as_deref()
-        {
-            reachable.extend(ids.iter().copied());
+        match &entry.step {
+            Step::Restore { restored, .. } => {
+                if let Some(ids) = restored.instances.as_deref() {
+                    reachable.extend(ids.iter().copied());
+                }
+            }
+            Step::Multi(multi) => {
+                if let super::multi::MultiStep::RestoreRuns { runs } = &**multi {
+                    for (_, restored) in runs {
+                        if let Some(ids) = restored.instances.as_deref() {
+                            reachable.extend(ids.iter().copied());
+                        }
+                    }
+                }
+            }
+            _ => {}
         }
     }
     edits.marks.retain_instances(&reachable);
 }
 
-/// Whether a checkpoint record carries page-instance state that pre-M0 (v1/v2) builds cannot safely interpret.
+/// Whether a checkpoint record carries Edit Mode M1 (v4) features (multi-range steps, blank pages, or managed sources)
+/// that M0 (v3) and earlier builds cannot parse.
+pub fn record_has_multi_edit(base: &EditsRecord) -> bool {
+    base.added.iter().any(|a| a.blank.is_some() || a.managed) || base.undo.iter().chain(&base.redo).any(|entry| matches!(entry.step, StepRecord::Multi(_)))
+}
+
+/// Whether a checkpoint record carries M0 page-instance state (v3) that pre-M0 (v1/v2) builds cannot safely interpret.
 pub fn record_has_instances(base: &EditsRecord) -> bool {
     !base.slot_instances.is_empty()
         || base.next_instance_id > 0
@@ -541,7 +613,16 @@ pub fn record_has_instances(base: &EditsRecord) -> bool {
         })
 }
 
-/// Whether journal operations carry instance-bound highlights that pre-M0 (v1/v2) builds would misread as origin-bound.
+/// Whether journal operations carry Edit Mode M1 (v4) ops that M0 (v3) and earlier builds cannot parse.
+pub fn ops_have_multi_edit(ops: &[JournalOp]) -> bool {
+    ops.iter().any(|op| match op {
+        JournalOp::Multi(_) | JournalOp::Blank(..) => true,
+        JournalOp::AddSource(added) => added.blank.is_some() || added.managed,
+        _ => false,
+    })
+}
+
+/// Whether journal operations carry M0 instance-bound highlights (v3) that pre-M0 (v1/v2) builds would misread.
 pub fn ops_have_instances(ops: &[JournalOp]) -> bool {
     ops.iter().any(|op| match op {
         JournalOp::Mark(super::marks::MarkOp::Add { pages, .. }) => pages.iter().any(|page| page.instance.is_some()),
@@ -551,7 +632,9 @@ pub fn ops_have_instances(ops: &[JournalOp]) -> bool {
 
 /// Minimum journal version required to faithfully read `base`.
 pub fn journal_version_for_record(base: &EditsRecord) -> u32 {
-    if record_has_instances(base) {
+    if record_has_multi_edit(base) {
+        MULTI_EDIT_JOURNAL_VERSION
+    } else if record_has_instances(base) {
         INSTANCED_JOURNAL_VERSION
     } else if super::marks::record_has_marks(base) {
         MARKED_JOURNAL_VERSION
@@ -562,7 +645,16 @@ pub fn journal_version_for_record(base: &EditsRecord) -> u32 {
 
 /// Minimum journal version required to faithfully represent the live state of `edits`.
 pub fn journal_version_for_edits(edits: &PageEdits) -> u32 {
-    if edits.instances.is_some() {
+    if edits.added.iter().any(|a| a.blank.is_some() || a.managed)
+        || edits
+            .history
+            .undo
+            .iter()
+            .chain(&edits.history.redo)
+            .any(|entry| matches!(entry.step, Step::Multi(_)))
+    {
+        MULTI_EDIT_JOURNAL_VERSION
+    } else if edits.instances.is_some() {
         INSTANCED_JOURNAL_VERSION
     } else if !edits.marks.is_empty()
         || edits
@@ -580,7 +672,9 @@ pub fn journal_version_for_edits(edits: &PageEdits) -> u32 {
 
 /// Minimum journal version required to faithfully read `ops`.
 pub fn journal_version_for_ops(ops: &[JournalOp]) -> u32 {
-    if ops_have_instances(ops) {
+    if ops_have_multi_edit(ops) {
+        MULTI_EDIT_JOURNAL_VERSION
+    } else if ops_have_instances(ops) {
         INSTANCED_JOURNAL_VERSION
     } else if super::marks::ops_have_marks(ops) {
         MARKED_JOURNAL_VERSION

@@ -38,6 +38,8 @@ impl<L: DocLoader> Session<L> {
                 kept: false,
                 protected: tab.file.encrypted,
                 holds: None,
+                blank: None,
+                managed: false,
             })
         });
         self.journal_desk().retire_sleep_file(id);

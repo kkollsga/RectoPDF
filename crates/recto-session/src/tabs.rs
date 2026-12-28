@@ -279,6 +279,7 @@ impl<L: DocLoader> Session<L> {
         }
         self.journals.drop_fresh(id);
         self.lists.remove(id);
+        self.lists.retire_tab(id);
         self.journal_desk().retire_sleep_file(id);
         let index = self.tabs.position(id).ok_or(SessionError::NoSuchTab)?;
         self.tabs.remove(index);

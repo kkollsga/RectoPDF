@@ -5,6 +5,15 @@ use crate::edit::{Author, PageEdits};
 use crate::record::{self, EditsSummary};
 use std::collections::HashMap;
 
+/// Heap-boxed per-tab revision tracking (allocated lazily on first edit/restore so `Session` stays within its
+/// inline size budget and clean/cold tabs allocate zero bytes).
+#[derive(Default)]
+struct TabRevisions {
+    restore_gen: u64,
+    next_rev: u64,
+    by_tab: HashMap<TabId, u64>,
+}
+
 /// Every tab's list of edits, in memory or gone to disk. What's public here reads a list, or says whether an agent's at Full; what puts a list in, takes one
 /// out, puts it to sleep or wakes it stays the crate's, as the journals, the saves and the tabs hold something of every list.
 pub struct Lists {
@@ -16,6 +25,8 @@ pub struct Lists {
     asleep: HashMap<TabId, EditsSummary>,
     /// An agent is acting at Full, so losing the owner's history is the holder's call. Set for each command.
     agent_at_full: bool,
+    /// Per-tab structural revision & restore generation, lazily boxed (8 bytes inline).
+    revisions: Option<Box<TabRevisions>>,
 }
 
 impl Lists {
@@ -26,7 +37,23 @@ impl Lists {
             wake_failed: Vec::new(),
             asleep: HashMap::new(),
             agent_at_full: false,
+            revisions: None,
         }
+    }
+
+    /// Target-specific structural revision `(restore_gen, tab_rev)` covering edit-list creation,
+    /// replacement, discard, sleep, wake, and session restore without cross-tab invalidation.
+    pub fn tab_revision(&self, id: TabId) -> (u64, u64) {
+        match &self.revisions {
+            None => (0, 0),
+            Some(rev) => (rev.restore_gen, rev.by_tab.get(&id).copied().unwrap_or(0)),
+        }
+    }
+
+    fn bump_tab(&mut self, id: TabId) {
+        let rev = self.revisions.get_or_insert_with(Box::default);
+        rev.next_rev = rev.next_rev.wrapping_add(1);
+        rev.by_tab.insert(id, rev.next_rev);
     }
 
     /// **A tab's list, if it's in memory, which isn't the same as whether it has edits:** `None` for a tab with no list *and* for one whose list is
@@ -58,16 +85,33 @@ impl Lists {
     }
 
     pub(crate) fn insert(&mut self, id: TabId, list: PageEdits) {
+        self.bump_tab(id);
         self.edits.insert(id, list);
     }
 
     pub(crate) fn remove(&mut self, id: TabId) -> Option<PageEdits> {
-        self.edits.remove(&id)
+        let removed = self.edits.remove(&id);
+        if removed.is_some() {
+            self.bump_tab(id);
+        }
+        removed
+    }
+
+    /// Retires a permanently closed tab's revision entry so closed tabs never accumulate entries over a long
+    /// session (tab IDs are monotonic and never reused until `restore`, which bumps `restore_gen`).
+    pub(crate) fn retire_tab(&mut self, id: TabId) {
+        if let Some(rev) = self.revisions.as_deref_mut() {
+            rev.by_tab.remove(&id);
+        }
     }
 
     /// A tab's list, made for a file of this many pages if it has none.
     pub(crate) fn get_or_new(&mut self, id: TabId, page_count: u32) -> &mut PageEdits {
-        self.edits.entry(id).or_insert_with(|| PageEdits::new(page_count))
+        if !self.edits.contains_key(&id) {
+            self.bump_tab(id);
+            self.edits.insert(id, PageEdits::new(page_count));
+        }
+        self.edits.get_mut(&id).expect("just inserted")
     }
 
     /// Every tab with a list in memory.
@@ -161,6 +205,7 @@ impl Lists {
     pub(crate) fn put_to_sleep(&mut self, id: TabId) -> bool {
         let Some(list) = self.edits.remove(&id) else { return false };
         self.asleep.insert(id, list.summary());
+        self.bump_tab(id);
         true
     }
 
@@ -168,6 +213,7 @@ impl Lists {
     pub(crate) fn woken(&mut self, id: TabId, list: PageEdits) -> bool {
         self.asleep.remove(&id);
         self.edits.insert(id, list);
+        self.bump_tab(id);
         let said_unreadable = self.wake_failed.contains(&id);
         self.wake_failed.retain(|failed| *failed != id);
         said_unreadable
@@ -182,7 +228,9 @@ impl Lists {
 
     /// A list on disk is given up on, and that it couldn't be read with it.
     pub(crate) fn forget_asleep(&mut self, id: TabId) {
-        self.asleep.remove(&id);
+        if self.asleep.remove(&id).is_some() {
+            self.bump_tab(id);
+        }
         self.wake_failed.retain(|failed| *failed != id);
     }
 
@@ -191,6 +239,9 @@ impl Lists {
         self.edits.clear();
         self.asleep.clear();
         self.wake_failed.clear();
+        let rev = self.revisions.get_or_insert_with(Box::default);
+        rev.by_tab.clear();
+        rev.restore_gen = rev.restore_gen.wrapping_add(1);
     }
 
     /// Whether an edit by this author may push the owner's steps out of the history: an agent's, at Full.

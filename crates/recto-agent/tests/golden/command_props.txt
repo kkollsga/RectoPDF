@@ -387,3 +387,13 @@ page_move level=control tab=Some("active") about=Some("active") protected_ok=fal
 wait level=read_only tab=Some("active") about=Some("active") protected_ok=false draws=false reads_pages=false route=server log=null
 permission_request level=off tab=None about=None protected_ok=false draws=false reads_pages=false route=server log={"level":"read_only"}
 close level=control tab=Some("report") about=Some("report") protected_ok=true draws=false reads_pages=false route=session log={"tab":"by name"}
+edit_tool level=control tab=None about=None protected_ok=true draws=false reads_pages=false route=session log={"tool":"pages"}
+edit_tool level=control tab=None about=None protected_ok=true draws=false reads_pages=false route=session log={"tool":"text"}
+page_blank level=control tab=Some("active") about=Some("active") protected_ok=false draws=false reads_pages=false route=session log={"at":1,"tab":"active"}
+page_blank level=control tab=Some("#2") about=Some("#2") protected_ok=false draws=false reads_pages=false route=session log={"at":3,"tab":"#2"}
+page_copy level=control tab=Some("active") about=Some("active") protected_ok=false draws=false reads_pages=true route=session log={"pages":"1","tab":"active"}
+page_copy level=control tab=Some("#2") about=Some("#2") protected_ok=false draws=false reads_pages=true route=session log={"pages":"2,4-6","tab":"#2"}
+page_paste level=control tab=Some("active") about=Some("active") protected_ok=false draws=false reads_pages=false route=session log={"at":1,"tab":"active"}
+page_paste level=control tab=Some("#2") about=Some("#2") protected_ok=false draws=false reads_pages=false route=session log={"at":3,"tab":"#2"}
+page_duplicate level=control tab=Some("active") about=Some("active") protected_ok=false draws=false reads_pages=true route=session log={"at":null,"pages":"2","tab":"active"}
+page_duplicate level=control tab=Some("#2") about=Some("#2") protected_ok=false draws=false reads_pages=true route=session log={"at":1,"pages":"2,4-5","tab":"#2"}

@@ -24,6 +24,10 @@ const ORDERED: &[&str] = &[
     "page_move",
     "page_delete",
     "page_insert",
+    "page_blank",
+    "page_copy",
+    "page_paste",
+    "page_duplicate",
     "discard",
     "clear_history",
     "save",
@@ -47,6 +51,7 @@ const NOT_ORDERED: &[&str] = &[
     "contents_stop",
     "copy",
     "edit_mode",
+    "edit_tool",
     "edits",
     "export_pdf",
     "export_svg",
@@ -139,6 +144,7 @@ const READS: &[&str] = &[
     "link",
     "links",
     "log",
+    "page_copy",
     "permission_show",
     "print",
     "qa_read",
@@ -181,6 +187,7 @@ const CHANGES: &[&str] = &[
     "contents_stop",
     "discard",
     "edit_mode",
+    "edit_tool",
     "find",
     "follow",
     "forward",
@@ -188,9 +195,12 @@ const CHANGES: &[&str] = &[
     "highlight",
     "highlight_remove",
     "open",
+    "page_blank",
     "page_delete",
+    "page_duplicate",
     "page_insert",
     "page_move",
+    "page_paste",
     "page_rotate",
     "palette",
     "permission_request",
@@ -226,7 +236,7 @@ const CHANGES: &[&str] = &[
 
 /// The edits that land later: run on a thread of their own, the session publishes what they did only once they land, so a close asks and Undo and Save
 /// are on meanwhile (review of the lane, D1 and D3).
-const LANDS_LATER: &[&str] = &["highlight", "highlight_remove", "page_insert"];
+const LANDS_LATER: &[&str] = &["highlight", "highlight_remove", "page_insert", "page_blank", "page_paste", "page_duplicate"];
 
 /// Every other command: done, or refused, by the time the session thread publishes. Read only by the test that every command is placed.
 #[cfg(test)]
@@ -247,6 +257,7 @@ const LANDS_NOW: &[&str] = &[
     "copy",
     "discard",
     "edit_mode",
+    "edit_tool",
     "edits",
     "export_pdf",
     "export_svg",
@@ -269,6 +280,7 @@ const LANDS_NOW: &[&str] = &[
     "local",
     "log",
     "open",
+    "page_copy",
     "page_delete",
     "page_move",
     "page_rotate",

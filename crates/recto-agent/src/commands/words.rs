@@ -17,6 +17,7 @@ const CHOICES: &[&[&str]] = &[
     super::getting::Grain::WORDS,
     super::getting::Form::WORDS,
     crate::render::snapshot::Format::WORDS,
+    recto_session::EditTool::WORDS,
 ];
 
 /// The word of a value, from a type's values and its words in the same order.

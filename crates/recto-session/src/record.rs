@@ -59,8 +59,11 @@ pub const JOURNAL_KIND: &str = "recto-journal";
 /// none is [`CURRENT_VERSION`], which that app reads.
 pub const MARKED_JOURNAL_VERSION: u32 = 2;
 /// A journal carrying logical page-instance identity (Edit Mode M0) says this version, so pre-M0 builds do not silently discard instance bindings and
-/// alias highlights across duplicated pages. [`parse_journal`] is asked with this to read v1, v2, and v3 journals.
+/// alias highlights across duplicated pages.
 pub const INSTANCED_JOURNAL_VERSION: u32 = 3;
+/// A journal carrying Edit Mode M1 features (disjoint multi-range steps/ops, synthetic blank pages, or managed copied/duplicated sources) says this
+/// version, so M0 (v3) and earlier builds leave it untouched as `RecordError::Newer(4)` instead of treating unknown ops as torn tails.
+pub const MULTI_EDIT_JOURNAL_VERSION: u32 = 4;
 
 /// A window's or screen's place on the desktop, in the system's own points.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -590,6 +593,19 @@ pub fn is_kept_name(name: &str) -> bool {
         .is_some_and(|rest| is_journal_name(&format!("journal-{rest}.log")))
 }
 
+/// Whether a name is a managed copied/duplicated page package (`managed-<16hex>-<digits>.keptpages`).
+/// Strict allowlist so checkpoints/journals can never mark arbitrary files as managed sources and agents can never
+/// open or insert managed packages directly by path.
+pub fn is_managed_name(name: &str) -> bool {
+    let Some(rest) = name.strip_prefix("managed-").and_then(|rest| rest.strip_suffix(&format!(".{KEPT_EXTENSION}"))) else {
+        return false;
+    };
+    let Some((key, seq)) = rest.split_once('-') else {
+        return false;
+    };
+    key.len() == 16 && key.bytes().all(|b| b.is_ascii_hexdigit()) && !seq.is_empty() && seq.len() <= 16 && seq.bytes().all(|b| b.is_ascii_digit())
+}
+
 /// What a tab's sleep file is called: its file's identity, as a journal goes by.
 pub fn sleep_file_name(stamp: FileStamp, path: &Path) -> String {
     let name = journal_file_name(Some(stamp), path, None);
@@ -786,6 +802,12 @@ pub struct AddedRecord {
     /// A kept copy of only these pages of the file as it was, in order, until the save it was kept for is confirmed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub holds: Option<Vec<u32>>,
+    /// Synthetic blank page of exact centipoint dimensions `(w, h)`, materialized on demand when rendered or saved.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blank: Option<crate::edit::multi::BlankSize>,
+    /// Private managed package created by page copy/paste or duplicate (bounded by [`crate::edit::multi::MAX_MANAGED_SOURCE_BYTES`]).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub managed: bool,
 }
 
 /// One step of history: how to go back. It's the shape of [`crate::edit`]'s own steps.
@@ -815,6 +837,8 @@ pub enum StepRecord {
         instances: Vec<crate::edit::instances::InstanceRun>,
     },
     Mark(crate::edit::marks::MarkStepRecord),
+    /// Atomic disjoint multi-range page step (Edit Mode M1).
+    Multi(crate::edit::multi::MultiStepRecord),
 }
 
 /// Runs one list may have: one per slot.
@@ -922,6 +946,12 @@ pub enum JournalOp {
     Keeping(AddedRecord),
     #[serde(rename = "h")]
     Mark(crate::edit::marks::MarkOp),
+    /// Atomic disjoint multi-range page edit (Edit Mode M1).
+    #[serde(rename = "x")]
+    Multi(crate::edit::multi::MultiOp),
+    /// Blank page inserted at `at` with exact centipoint dimensions `(w, h)` (Edit Mode M1).
+    #[serde(rename = "b")]
+    Blank(u32, u32, u32, AuthorName),
 }
 
 /// A journal's first line.

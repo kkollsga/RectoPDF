@@ -12,6 +12,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 pub mod agreement;
+pub mod blank;
 pub mod doclang;
 mod effects;
 pub mod highlights;

@@ -2028,5 +2028,47 @@ null
     refused {"error":{"candidates":[],"code":"bad_limit","exit":1,"message":"A limit has to be at least 1.","next":"Leave it out to get the default, or ask for 1 or more."},"ok":false,"v":1}
 {"cmd":"compare","tabs":"#1,#2,#3,#4,#5,#6,#7,#8,#9"}
     refused {"error":{"candidates":[],"code":"too_many_panes","exit":1,"message":"At most three PDFs can be side by side.","next":"`recto status` shows whether the session is healthy. If this keeps happening, tell the user what you tried."},"ok":false,"v":1}
+{"cmd":"edit_tool","tool":"pages"}
+    ok edit_tool EditTool { tool: "pages" }
+{"cmd":"edit_tool","tool":"text"}
+    ok edit_tool EditTool { tool: "text" }
+{"cmd":"edit_tool","tool":"brush"}
+    refused {"error":{"candidates":[],"code":"usage","exit":2,"message":"`brush` isn't an edit tool. Choose `pages` or `text`.","next":"`recto help` lists every command."},"ok":false,"v":1}
+{"cmd":"edit_tool","tool":"pages","extra":1}
+    refused {"error":{"candidates":[],"code":"bad_command","exit":1,"message":"That isn't a command RectoPDF knows.","next":"`recto help` lists every command."},"ok":false,"v":1}
+{"cmd":"edit_tool"}
+    refused {"error":{"candidates":[],"code":"bad_command","exit":1,"message":"That isn't a command RectoPDF knows.","next":"`recto help` lists every command."},"ok":false,"v":1}
+{"cmd":"page_blank","at":1}
+    ok page_blank PageBlank { tab: "active", at: 1 }
+{"cmd":"page_blank","tab":"#2","at":3}
+    ok page_blank PageBlank { tab: "#2", at: 3 }
+{"cmd":"page_blank","at":1,"extra":1}
+    refused {"error":{"candidates":[],"code":"bad_command","exit":1,"message":"That isn't a command RectoPDF knows.","next":"`recto help` lists every command."},"ok":false,"v":1}
+{"cmd":"page_blank"}
+    refused {"error":{"candidates":[],"code":"bad_command","exit":1,"message":"That isn't a command RectoPDF knows.","next":"`recto help` lists every command."},"ok":false,"v":1}
+{"cmd":"page_copy","pages":"1"}
+    ok page_copy PageCopy { tab: "active", pages: "1" }
+{"cmd":"page_copy","tab":"#2","pages":"2,4-6"}
+    ok page_copy PageCopy { tab: "#2", pages: "2,4-6" }
+{"cmd":"page_copy","pages":"1","extra":1}
+    refused {"error":{"candidates":[],"code":"bad_command","exit":1,"message":"That isn't a command RectoPDF knows.","next":"`recto help` lists every command."},"ok":false,"v":1}
+{"cmd":"page_copy"}
+    refused {"error":{"candidates":[],"code":"bad_command","exit":1,"message":"That isn't a command RectoPDF knows.","next":"`recto help` lists every command."},"ok":false,"v":1}
+{"cmd":"page_paste","from":"pg-00000000-00000001","at":1}
+    ok page_paste PagePaste { tab: "active", from: "pg-00000000-00000001", at: 1 }
+{"cmd":"page_paste","tab":"#2","from":"pg-00000000-00000001","at":3}
+    ok page_paste PagePaste { tab: "#2", from: "pg-00000000-00000001", at: 3 }
+{"cmd":"page_paste","from":"pg-00000000-00000001","at":1,"extra":1}
+    refused {"error":{"candidates":[],"code":"bad_command","exit":1,"message":"That isn't a command RectoPDF knows.","next":"`recto help` lists every command."},"ok":false,"v":1}
+{"cmd":"page_paste","at":1}
+    refused {"error":{"candidates":[],"code":"bad_command","exit":1,"message":"That isn't a command RectoPDF knows.","next":"`recto help` lists every command."},"ok":false,"v":1}
+{"cmd":"page_duplicate","pages":"2"}
+    ok page_duplicate PageDuplicate { tab: "active", pages: "2", at: None }
+{"cmd":"page_duplicate","tab":"#2","pages":"2,4-5","at":1}
+    ok page_duplicate PageDuplicate { tab: "#2", pages: "2,4-5", at: Some(1) }
+{"cmd":"page_duplicate","pages":"2","extra":1}
+    refused {"error":{"candidates":[],"code":"bad_command","exit":1,"message":"That isn't a command RectoPDF knows.","next":"`recto help` lists every command."},"ok":false,"v":1}
+{"cmd":"page_duplicate"}
+    refused {"error":{"candidates":[],"code":"bad_command","exit":1,"message":"That isn't a command RectoPDF knows.","next":"`recto help` lists every command."},"ok":false,"v":1}
 <65561 bytes>
     refused {"error":{"candidates":[],"code":"bad_command","exit":1,"message":"That command is too long.","next":"`recto help` lists every command."},"ok":false,"v":1}

@@ -59,6 +59,10 @@ Change pages, then save:
   page move            Moves pages, so the first of them ends up at `--to`.
   page delete          Removes pages from the edited document.
   page insert          Adds every page of another PDF.
+  page blank           Inserts a blank page at `--at` using the median displayed width and height of the document's pages.
+  page copy            Copies edited pages into an isolated standalone package and returns an opaque token for `recto page paste`.
+  page paste           Pastes pages copied by `recto page copy` into this tab at `--at`, giving each pasted page an independent identity.
+  page duplicate       Duplicates edited pages into this tab as independent copies.
   edits                A tab's unsaved edits, as runs of pages.
   discard              Throws away a tab's edits, undone ones included.
   undo                 Reverses the last page edit.
@@ -67,6 +71,7 @@ Change pages, then save:
   save                 Saves a tab's edits into its file.
   save-as              Saves a tab's document as a new file, and the tab goes over to it.
   edit mode            Turns the window's edit mode on or off, as the user does: on, the sidebar shows its tools for editing pages and its Rotate turns the page being read rather than every page.
+  edit tool            Selects the active tool inside Edit Mode: `pages` (sidebar page organization) or `text` (in-place text editing).
   highlight            Highlights what `recto select` takes for the same arguments, as Mark Up > Highlight does: an unsaved edit like a turn, written into the PDF as a standard highlight on Save.
   highlight remove     Takes highlights away, as one step: those made as edits, by number, under a point, or wherever a pick touches one (with none, every one on the page being read), and the file's own under the point or the pick, which the next save takes out of the file (a rewrite, at Full).
 

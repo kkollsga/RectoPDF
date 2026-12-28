@@ -49,14 +49,15 @@ impl Cmd for PageMove {
         let Self { tab, pages, to } = self;
         let (access, actor, events) = (cx.access, cx.actor, &mut *cx.events);
         {
-            let (start, len) = parse_pages(pages, false)?;
+            let runs = parse_page_runs(pages)?;
             let destination = one_based(*to)?;
-            let did = if start == destination {
+            let no_op = runs.len() == 1 && runs[0].0 == destination;
+            let did = if no_op {
                 format!("{} already at {to}, so nothing changed.", which_pages(pages, "is", "are"))
             } else {
                 format!("Moved {} to {to}.", which_pages(pages, "", ""))
             };
-            edit(access, actor, tab, events, did, |e| e.move_pages(start, len, destination))
+            edit(access, actor, tab, events, did, |e| e.move_runs(&runs, destination))
         }
     }
     fn human(data: &Value) -> String {
@@ -100,9 +101,9 @@ impl Cmd for PageDelete {
         let Self { tab, pages } = self;
         let (access, actor, events) = (cx.access, cx.actor, &mut *cx.events);
         {
-            let (start, len) = parse_pages(pages, false)?;
+            let runs = parse_page_runs(pages)?;
             edit(access, actor, tab, events, format!("Deleted {}.", which_pages(pages, "", "")), |e| {
-                e.delete(start, len)
+                e.delete_runs(&runs)
             })
         }
     }
@@ -294,7 +295,7 @@ pub(crate) const ROWS_PAGE_MOVE: &[Spec] = &[Spec {
             flag: None,
             kind: Kind::Pages,
             required: true,
-            help: "Which: `4` or `4-6`.",
+            help: "Which: `4`, `4-6`, or `2,4-6,9`.",
         },
         Arg {
             key: "to",
@@ -307,7 +308,11 @@ pub(crate) const ROWS_PAGE_MOVE: &[Spec] = &[Spec {
     ],
     data: EDIT_STATE,
     emits: &["edits_changed"],
-    examples: &["recto page move 3 --to 1", "recto page move 4-6 --to 10 --tab report"],
+    examples: &[
+        "recto page move 3 --to 1",
+        "recto page move 4-6 --to 10 --tab report",
+        "recto page move 2,4-6 --to 1",
+    ],
     ..BASE
 }];
 
@@ -323,13 +328,13 @@ pub(crate) const ROWS_PAGE_DELETE: &[Spec] = &[Spec {
             flag: None,
             kind: Kind::Pages,
             required: true,
-            help: "Which: `4` or `4-6`.",
+            help: "Which: `4`, `4-6`, or `2,4-6,9`.",
         },
         TAB,
     ],
     data: EDIT_STATE,
     emits: &["edits_changed"],
-    examples: &["recto page delete 5", "recto page delete 2-3 --tab report"],
+    examples: &["recto page delete 5", "recto page delete 2-3 --tab report", "recto page delete 1,3-4"],
     ..BASE
 }];
 
@@ -391,12 +396,16 @@ fn edits_words(data: &Value) -> String {
     out.extend(crate::followed::words(data));
     for run in data["runs"].as_array().map_or(&[][..], Vec::as_slice) {
         let _ = write!(out, "\n  pages {}: ", text(&run["pages"]));
-        match run["untrusted"]["added_file"].as_str() {
-            Some(file) => {
-                let _ = write!(out, "added from {file:?}, its pages {}", text(&run["from_file_pages"]));
-            }
-            None => {
-                let _ = write!(out, "this file's pages {}", text(&run["from_file_pages"]));
+        if run["blank"] == true {
+            let _ = write!(out, "blank page");
+        } else {
+            match run["untrusted"]["added_file"].as_str() {
+                Some(file) => {
+                    let _ = write!(out, "added from {file:?}, its pages {}", text(&run["from_file_pages"]));
+                }
+                None => {
+                    let _ = write!(out, "this file's pages {}", text(&run["from_file_pages"]));
+                }
             }
         }
         let degrees = number(&run["rotation_degrees"]);
@@ -451,14 +460,14 @@ impl Cmd for PageRotate {
                 e.rotate(0, e.len(), turns)
             });
         }
-        let (start, len) = parse_pages(pages, false)?;
+        let runs = parse_page_runs(pages)?;
         edit(
             access,
             actor,
             tab,
             events,
             format!("Rotated {} by {degrees} degrees.", which_pages(pages, "", "")),
-            |e| e.rotate(start, len, turns),
+            |e| e.rotate_runs(&runs, turns),
         )
     }
     fn human(data: &Value) -> String {
@@ -635,7 +644,7 @@ pub(crate) const ROWS_PAGE_ROTATE: &[Spec] = &[Spec {
             flag: None,
             kind: Kind::Pages,
             required: true,
-            help: "Which: `4`, `4-6`, or `all`.",
+            help: "Which: `4`, `4-6`, `2,4-6,9`, or `all`.",
         },
         Arg {
             key: "degrees",

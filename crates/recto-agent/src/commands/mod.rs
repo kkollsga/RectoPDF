@@ -20,6 +20,7 @@ pub mod compare;
 pub mod contents;
 pub mod doclang;
 pub mod edit_mode;
+pub mod edit_pages;
 pub mod editing;
 pub mod export;
 pub mod finding;
@@ -418,12 +419,16 @@ family! {
 }
 
 family! {
-    /// Changing pages and saving them: rotate, move, delete, insert, the edits, discard, undo, redo, clear-history, save, and the window's edit mode.
+    /// Changing pages and saving them: rotate, move, delete, insert, blank, copy, paste, duplicate, the edits, discard, undo, redo, clear-history, save, and the window's edit mode.
     pub enum Edit {
         PageRotate(editing::PageRotate),
         PageMove(editing::PageMove),
         PageDelete(editing::PageDelete),
         PageInsert(editing::PageInsert),
+        PageBlank(edit_pages::PageBlank),
+        PageCopy(edit_pages::PageCopy),
+        PagePaste(edit_pages::PagePaste),
+        PageDuplicate(edit_pages::PageDuplicate),
         Edits(editing::Edits),
         Discard(editing::Discard),
         Undo(editing::Undo),
@@ -432,6 +437,8 @@ family! {
         Save(saving::Save),
         #[line(edit_mode::line::EditMode)]
         EditMode(edit_mode::EditMode),
+        #[line(edit_pages::line::EditTool)]
+        EditTool(edit_pages::EditTool),
         #[line(highlight::line::Highlight)]
         Highlight(highlight::Highlight),
         #[line(highlight::line::HighlightRemove)]

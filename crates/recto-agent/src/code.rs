@@ -182,6 +182,7 @@ codes! {
     CHECK_FAILED = "check_failed", Next::ByExit;
     CHECKSUM = "checksum", Next::ByExit;
     CLEAR_INCOMPLETE = "clear_incomplete", Next::ByExit;
+    CLIPBOARD_TOO_LARGE = "clipboard_too_large", Next::Says("Copy fewer pages at a time.");
     CONNECTION_DROPPED = "connection_dropped", Next::ByExit;
     COPY_RESTRICTED = "copy_restricted", Next::ByExit;
     DAMAGED = "damaged", Next::ByExit;
@@ -225,6 +226,7 @@ codes! {
     LINK_GOES_NOWHERE = "link_goes_nowhere", Next::ByExit;
     LINK_REFUSED = "link_refused", Next::ByExit;
     LOCKED_BY_SIGNATURE = "locked_by_signature", Next::ByExit;
+    MANAGED_SOURCES_TOO_LARGE = "managed_sources_too_large", Next::Says("Save first, and then continue.");
     MEMORY_TIGHT = "memory_tight", Next::ByExit;
     NEEDS_APP = "needs_app", Next::ByExit;
     NEEDS_PASSWORD = "needs_password", Next::Says("Ask the user to open it in the app and allow it. Passwords are never taken here.");
@@ -241,6 +243,7 @@ codes! {
     NO_PAGES_LEFT = "no_pages_left", Next::ByExit;
     NO_RECORD = "no_record", Next::ByExit;
     NO_STATE = "no_state", Next::ByExit;
+    NO_SUCH_CLIPBOARD = "no_such_clipboard", Next::Says("Run `recto page copy <pages>` first to get a token.");
     NO_SUCH_ENTRY = "no_such_entry", Next::ByExit;
     NO_SUCH_HIGHLIGHT = "no_such_highlight", Next::Says("`recto highlights` lists this tab's unsaved highlights and their numbers.");
     NO_SUCH_HIT = "no_such_hit", Next::ByExit;

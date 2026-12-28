@@ -85,6 +85,13 @@ impl PersonsLane<'_> {
     /// **A person's ordered command that runs on a thread of its own** (one that may wait): started now if it's its turn, or parked till it is, counted
     /// as the person's running meanwhile. Never waits.
     pub fn submit_waiting(self, command: Command, turn: Turn) {
+        // Pin `TabRef::Active` to the tab showing right now (matching `turn_for`'s `named_tab`) so switching active
+        // tabs while this waiting command is parked can never redirect the edit onto another tab.
+        let active = {
+            let tab = crate::lock(&self.app.published).reader.shown_tab;
+            (tab != 0).then_some(TabId(tab))
+        };
+        let command = named(command, active);
         // Answered as refused if it's dropped before its turn, then no longer counted: in that order, as the fields of a tuple go.
         let held = (self.unrun(command, &turn), person::Counted::new(&self.app.life, &self.app.core));
         let app = Arc::downgrade(self.app);
@@ -312,6 +319,10 @@ fn named(mut command: Command, active: Option<TabId>) -> Command {
             Edit::PageMove(asked) => &mut asked.tab,
             Edit::PageDelete(asked) => &mut asked.tab,
             Edit::PageInsert(asked) => &mut asked.tab,
+            Edit::PageBlank(asked) => &mut asked.tab,
+            Edit::PageCopy(asked) => &mut asked.tab,
+            Edit::PagePaste(asked) => &mut asked.tab,
+            Edit::PageDuplicate(asked) => &mut asked.tab,
             Edit::Discard(asked) => &mut asked.tab,
             Edit::Undo(asked) => &mut asked.tab,
             Edit::Redo(asked) => &mut asked.tab,
@@ -319,7 +330,7 @@ fn named(mut command: Command, active: Option<TabId>) -> Command {
             Edit::Save(asked) => &mut asked.tab,
             Edit::Highlight(asked) => &mut asked.tab,
             Edit::HighlightRemove(asked) => &mut asked.tab,
-            Edit::Edits(_) | Edit::EditMode(_) => return command,
+            Edit::Edits(_) | Edit::EditMode(_) | Edit::EditTool(_) => return command,
         },
         Command::Read(Read::Print(asked)) => &mut asked.tab,
         Command::Move(Move::Close(asked)) => &mut asked.tab,

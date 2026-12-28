@@ -83,7 +83,15 @@ pub fn plan_in_memory_within(target: &[u8], added: &[u8], work_limit: u64) -> Re
     let mut out = Vec::new();
     let mut writer = AppendWriter::new(&reader, &mut out).map_err(from_append)?;
     let began = writer.position();
-    let expected = plan.write(&reader, &sources, &mut AppendSink { writer: &mut writer, began })?;
+    let expected = plan.write(
+        &reader,
+        &sources,
+        &mut AppendSink {
+            writer: &mut writer,
+            began,
+            max_bytes: None,
+        },
+    )?;
     writer.finish().map_err(from_append)?;
     // Read back as a save reads back what it wrote: the pages are the objects written, in order.
     let (_, written) = open_bytes_for_save(&out).map_err(|_| SaveError::CheckFailed { detail: "doesn't open" })?;
@@ -133,7 +141,15 @@ pub fn highlights_in_memory(target: &[u8]) -> Result<(usize, bool), SaveError> {
     let mut out = Vec::new();
     let mut writer = AppendWriter::new(&reader, &mut out).map_err(from_append)?;
     let began = writer.position();
-    let expected = plan.write(&reader, &[], &mut AppendSink { writer: &mut writer, began })?;
+    let expected = plan.write(
+        &reader,
+        &[],
+        &mut AppendSink {
+            writer: &mut writer,
+            began,
+            max_bytes: None,
+        },
+    )?;
     writer.finish().map_err(from_append)?;
     let (written_reader, written) = open_bytes_for_save(&out).map_err(|_| SaveError::CheckFailed { detail: "doesn't open" })?;
     if written.len() != expected.len() {
@@ -156,6 +172,8 @@ pub fn highlights_in_memory(target: &[u8]) -> Result<(usize, bool), SaveError> {
             changes: &mut changes,
             held: 0,
             cap,
+            stream_bytes: 0,
+            output_limit: None,
         },
     )?;
     let mut out = Vec::new();
@@ -230,6 +248,8 @@ pub fn rewrite_in_memory(target: &[u8], added: &[u8], with_added: bool) -> Resul
             changes: &mut changes,
             held: 0,
             cap: plan.append_cap.min(MAX_REWRITE_HELD_BYTES),
+            stream_bytes: 0,
+            output_limit: None,
         },
     )?;
     let mut out = Vec::new();
@@ -306,7 +326,15 @@ mod tests {
         let mut out = Vec::new();
         let mut writer = AppendWriter::new(&reader, &mut out).unwrap();
         let began = writer.position();
-        let written = plan.write(&reader, &[], &mut AppendSink { writer: &mut writer, began });
+        let written = plan.write(
+            &reader,
+            &[],
+            &mut AppendSink {
+                writer: &mut writer,
+                began,
+                max_bytes: None,
+            },
+        );
         assert_eq!(written, Err(SaveError::TooLarge));
         let taken = writer.position() - began;
         assert!(taken < CAP + 8 * 1024, "{taken} bytes written against a bound of {CAP}");

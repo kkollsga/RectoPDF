@@ -112,6 +112,16 @@ impl Writer {
 }
 
 fn file_label(path: &Path) -> String {
+    if let Some(name) = path.file_name().and_then(|name| name.to_str())
+        && name.starts_with("managed-")
+        && name.ends_with(".keptpages")
+    {
+        return if crate::blank::is_blank_file_name(name) {
+            "blank page".to_string()
+        } else {
+            "copied pages".to_string()
+        };
+    }
     crate::clean_line(&path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default())
 }
 
@@ -140,12 +150,14 @@ mod in_memory;
 pub use annotate::{GoneHighlight, HIGHLIGHT_RGB, MAX_EDGE, MAX_GONE, MAX_RECTS, MarksWritten, NewHighlight, RECT_SLACK};
 pub use in_memory::{HIGHLIGHTS_DONT_HOLD, highlights_in_memory, plan_in_memory, plan_in_memory_within, rewrite_in_memory, signatures_and_keep_in_memory};
 mod copying;
+mod sinks;
 mod streams;
 mod temps;
 pub use crate::signatures::{SignatureFacts, persons_signature, signature_facts, signature_facts_of, signature_facts_of_with_password};
 pub use backups::{backup_name, backup_of, keep_backup, prune_backups};
 use catalog::{catalog_additions, update_catalog};
 use copying::*;
+use sinks::{AppendSink, RewriteSink, Sink, held_size};
 use streams::{EncodedRead, LazyStream};
 pub use temps::{writer_temp_prefix, writer_temp_shape};
 
@@ -284,6 +296,10 @@ pub trait SaveHooks {
     fn prepared(&mut self, _written: &Path, _stamp: FileStamp) -> std::io::Result<()> {
         Ok(())
     }
+    /// Optional hard output byte limit enforced before copying or committing (used by bounded clipboard packages).
+    fn max_output_bytes(&self) -> Option<u64> {
+        None
+    }
 }
 
 /// No hooks: a caller with no one to ask, such as a test of the writer or a tool, which may rewrite.
@@ -361,6 +377,14 @@ pub fn save_with_password(
     if writer == Writer::Rewrite && !hooks.may_rewrite() {
         return Err(SaveError::RewriteNotAllowed);
     }
+    // Enforce any caller output budget before copying an oversized source file via Append.
+    if writer == Writer::Append
+        && let Some(limit) = hooks.max_output_bytes()
+        && let Ok(meta) = std::fs::metadata(request.path)
+        && meta.len() > limit
+    {
+        return Err(SaveError::TooLarge);
+    }
     let plan = Plan::make(&reader, &map, request, &sources, facts, writer, MAX_COPY_WORK)?;
     match writer {
         Writer::Append => reader.check_appendable().map_err(from_append)?,
@@ -375,7 +399,7 @@ pub fn save_with_password(
     pause_for_a_kill("writing");
     write_prepared_save(
         (&reader, &map, &sources),
-        (request, password_bytes, target, writer),
+        (request, request.path, password_bytes, target, writer),
         (&plan, &removed, backup),
         hooks,
     )
@@ -383,21 +407,22 @@ pub fn save_with_password(
 
 fn write_prepared_save(
     (reader, map, sources): (&IndexedReader, &lopdf::PageMap, &[Opened]),
-    (request, password_bytes, target, writer): (&SaveRequest<'_>, Option<&[u8]>, Target<'_>, Writer),
+    (request, dest_own_path, password_bytes, target, writer): (&SaveRequest<'_>, &Path, Option<&[u8]>, Target<'_>, Writer),
     (plan, removed, backup): (&Plan, &[usize], Option<PathBuf>),
     hooks: &mut dyn SaveHooks,
 ) -> Result<SaveOutcome, SaveError> {
     let copy = target != Target::Same;
     let destination = match target {
-        Target::Same => AppendDestination::SameFile(request.path),
+        Target::Same => AppendDestination::SameFile(dest_own_path),
         Target::NewFile(path) => AppendDestination::NewFile(path),
         Target::Replace(path) => AppendDestination::OverwriteOther(path),
     };
-    let original = request.path.to_path_buf();
+    let original = dest_own_path.to_path_buf();
+    let max_bytes = hooks.max_output_bytes();
     let expected = std::cell::RefCell::new(Vec::new());
     let mut prepared_stamp = None;
     let attributes_missed = std::cell::Cell::new(false);
-    let mut copy_failed = None;
+    let copy_failed: std::cell::RefCell<Option<SaveError>> = std::cell::RefCell::new(None);
     let hooks_cell = std::cell::RefCell::new(&mut *hooks);
     let prepare = |written: &Path, _target: &Path| -> std::io::Result<()> {
         // A save over the file is the same file to the person using it, so it keeps its tags, quarantine and ACL. A copy keeps where it came from.
@@ -407,8 +432,12 @@ fn write_prepared_save(
             Target::NewFile(_) | Target::Replace(_) => recto_platform::local::carry_origin(&original, written),
         };
         attributes_missed.set(!matches!(carried, Ok(0)));
-        plan.check_written(written, &expected.borrow(), (reader, map, request.pages, writer), password_bytes)?;
         let stamp = recto_platform::file_stamp(written)?;
+        if max_bytes.is_some_and(|limit| stamp.size > limit) {
+            *copy_failed.borrow_mut() = Some(SaveError::TooLarge);
+            return Err(std::io::Error::other("output exceeded caller byte budget"));
+        }
+        plan.check_written(written, &expected.borrow(), (reader, map, request.pages, writer), password_bytes)?;
         prepared_stamp = Some(stamp);
         let mut hooks = hooks_cell.borrow_mut();
         hooks.step(SaveStep::Prepared);
@@ -421,26 +450,25 @@ fn write_prepared_save(
     let pages_removed = u32::try_from(removed.len()).unwrap_or(u32::MAX);
     let outcome = match writer {
         Writer::Append => {
-            let options = AppendOptions::new().prepare_replacement(prepare);
+            let mut options = AppendOptions::new().prepare_replacement(prepare);
+            if let Some(limit) = max_bytes {
+                options = options.max_output_bytes(limit);
+            }
             let appended = lopdf::append_atomically(reader, destination, options, |writer| {
-                // The temporary file exists here, with the original copied into it and the update not yet written.
                 pause_for_a_kill("copying");
                 let began = writer.position();
-                match plan.write(reader, sources, &mut AppendSink { writer, began }) {
+                match plan.write(reader, sources, &mut AppendSink { writer, began, max_bytes }) {
                     Ok(ids) => {
                         *expected.borrow_mut() = ids;
                         Ok(())
                     }
                     Err(error) => {
-                        copy_failed = Some(error);
+                        *copy_failed.borrow_mut() = Some(error);
                         Err(AppendError::Abandoned)
                     }
                 }
-            });
-            let appended = match appended {
-                Ok(appended) => appended,
-                Err(error) => return Err(copy_failed.unwrap_or_else(|| from_append(error))),
-            };
+            })
+            .map_err(|error| sinks::finish_append_error(error, copy_failed.into_inner()))?;
             SaveOutcome {
                 writer: Writer::Append,
                 previous_len: appended.summary.previous_len,
@@ -458,34 +486,39 @@ fn write_prepared_save(
             }
         }
         Writer::Rewrite => {
-            // Over the file itself only usage rights may go, which aren't a person's signature (owner, 2026-11-08): the fork refuses anything else there. A copy goes
-            // without every signature, as SPEC decision 27 has it.
             let policy = if copy {
                 RewritePolicy::new().remove_signatures().remove_usage_rights()
             } else {
                 RewritePolicy::new().remove_usage_rights()
             };
-            let options = RewriteOptions::new().policy(policy).prepare_replacement(prepare);
-            let cap = plan.append_cap.min(MAX_REWRITE_HELD_BYTES);
+            let mut options = RewriteOptions::new().policy(policy).prepare_replacement(prepare);
+            if let Some(limit) = max_bytes {
+                options = options.max_output_bytes(limit);
+            }
+            let cap = plan.append_cap.min(MAX_REWRITE_HELD_BYTES).min(max_bytes.unwrap_or(u64::MAX));
             let rewritten = lopdf::rewrite_atomically(reader, destination, options, |changes| {
                 for index in removed {
                     changes.remove_page(*index);
                 }
-                match plan.write(reader, sources, &mut RewriteSink { changes, held: 0, cap }) {
+                let mut sink = RewriteSink {
+                    changes,
+                    held: 0,
+                    cap,
+                    stream_bytes: 0,
+                    output_limit: max_bytes,
+                };
+                match plan.write(reader, sources, &mut sink) {
                     Ok(ids) => {
                         *expected.borrow_mut() = ids;
                         Ok(())
                     }
                     Err(error) => {
-                        copy_failed = Some(error);
+                        *copy_failed.borrow_mut() = Some(error);
                         Err(RewriteError::Io(std::io::Error::other("the save's plan stopped")))
                     }
                 }
-            });
-            let rewritten = match rewritten {
-                Ok(rewritten) => rewritten,
-                Err(error) => return Err(copy_failed.unwrap_or_else(|| from_rewrite(error))),
-            };
+            })
+            .map_err(|error| sinks::finish_rewrite_error(error, copy_failed.into_inner()))?;
             let summary = &rewritten.summary;
             let (persons, rights) = removed_signatures(summary);
             SaveOutcome {
@@ -1309,122 +1342,6 @@ fn copied_page(source: &IndexedReader, entry: &PageMapEntry) -> Result<Dictionar
         dict.set("Annots", Object::Array(items));
     }
     Ok(dict)
-}
-
-/// **Where a plan's objects go:** an appended update, or a rewrite's changes. The plan is the same for both, so what a save copies, renumbers and drops is
-/// one piece of code whichever writer takes it.
-trait Sink<'c> {
-    fn allocate(&mut self) -> Result<ObjectId, SaveError>;
-    fn put(&mut self, id: ObjectId, object: Object) -> Result<(), SaveError>;
-    fn add(&mut self, object: Object) -> Result<ObjectId, SaveError>;
-    /// A copied stream: `dict` as it's written, and `length` stored bytes of object `from` in `source`, copied as they are.
-    fn put_stream(&mut self, id: ObjectId, dict: Dictionary, length: u64, source: &'c IndexedReader, from: ObjectId) -> Result<(), SaveError>;
-    /// What this has taken so far: bytes appended, or about what a rewrite holds until it writes.
-    fn taken(&self) -> u64;
-    /// An update has to hold something; a rewrite doesn't.
-    fn needs_something(&self) -> bool;
-    /// Takes an object out of the file, with every reference to it: a file's highlight or its popup (`annotate`). Only a rewrite can.
-    fn remove(&mut self, id: ObjectId) -> Result<(), SaveError>;
-}
-
-struct AppendSink<'w, 'r, W: lopdf::AppendOutput> {
-    writer: &'w mut AppendWriter<'r, W>,
-    began: u64,
-}
-
-impl<'c, W: lopdf::AppendOutput> Sink<'c> for AppendSink<'_, '_, W> {
-    fn allocate(&mut self) -> Result<ObjectId, SaveError> {
-        self.writer.allocate().map_err(from_append)
-    }
-    fn put(&mut self, id: ObjectId, object: Object) -> Result<(), SaveError> {
-        self.writer.write_object(id, &object).map(|_| ()).map_err(from_append)
-    }
-    fn add(&mut self, object: Object) -> Result<ObjectId, SaveError> {
-        self.writer.add_object(&object).map(|written| written.id).map_err(from_append)
-    }
-    fn put_stream(&mut self, id: ObjectId, dict: Dictionary, length: u64, source: &'c IndexedReader, from: ObjectId) -> Result<(), SaveError> {
-        let descriptor = source.resolve_stream_descriptor(from).map_err(|_| SaveError::Damaged)?;
-        let mut bytes = EncodedRead(descriptor.open_plain_encoded().map_err(|_| SaveError::Damaged)?);
-        self.writer.write_stream_from(id, &dict, length, &mut bytes).map(|_| ()).map_err(from_append)
-    }
-    fn taken(&self) -> u64 {
-        self.writer.position().saturating_sub(self.began)
-    }
-    fn needs_something(&self) -> bool {
-        true
-    }
-    fn remove(&mut self, _id: ObjectId) -> Result<(), SaveError> {
-        Err(SaveError::RewriteNotAllowed)
-    }
-}
-
-/// A rewrite's changes, which it holds until it writes the file: what's held is counted, and a plan that would hold more than `cap` is refused.
-struct RewriteSink<'w, 'r, 'c> {
-    changes: &'w mut RewriteChanges<'r, 'c>,
-    held: u64,
-    cap: u64,
-}
-
-impl RewriteSink<'_, '_, '_> {
-    fn hold(&mut self, object: &Object) -> Result<(), SaveError> {
-        self.held = self.held.saturating_add(held_size(object, 0));
-        if self.held > self.cap { Err(SaveError::TooLarge) } else { Ok(()) }
-    }
-}
-
-impl<'c> Sink<'c> for RewriteSink<'_, '_, 'c> {
-    fn allocate(&mut self) -> Result<ObjectId, SaveError> {
-        self.changes.allocate().map_err(from_rewrite)
-    }
-    fn put(&mut self, id: ObjectId, object: Object) -> Result<(), SaveError> {
-        self.hold(&object)?;
-        self.changes.write_object(id, object).map_err(from_rewrite)
-    }
-    fn add(&mut self, object: Object) -> Result<ObjectId, SaveError> {
-        self.hold(&object)?;
-        self.changes.add_object(object).map_err(from_rewrite)
-    }
-    fn put_stream(&mut self, id: ObjectId, dict: Dictionary, length: u64, source: &'c IndexedReader, from: ObjectId) -> Result<(), SaveError> {
-        self.hold(&Object::Dictionary(dict.clone()))?;
-        // Opened only when the rewrite reaches it, and let go at its end, so a million copied streams hold no reader each until then.
-        self.changes
-            .write_stream_from(id, dict, length, LazyStream { source, id: from, open: None })
-            .map_err(from_rewrite)
-    }
-    fn taken(&self) -> u64 {
-        self.held
-    }
-    fn needs_something(&self) -> bool {
-        false
-    }
-    // `clippy.toml` refuses `remove_object` because nothing reports a kept page still using what it removes. What's removed here is only ever an
-    // annotation (`annotate::removable`: a highlight or its popup, never a page or the catalog), which no page's content can draw or name: only lists
-    // and keys reach it, and the fork drops every one of those (second review of R4.3, S1).
-    #[expect(clippy::disallowed_methods, reason = "a highlight or its popup, which no page's content uses: see above")]
-    fn remove(&mut self, id: ObjectId) -> Result<(), SaveError> {
-        self.changes.remove_object(id);
-        Ok(())
-    }
-}
-
-/// About what an object costs held in memory: a few dozen bytes for each value and its bytes. Only for a bound, so close is enough.
-fn held_size(object: &Object, depth: usize) -> u64 {
-    const EACH: u64 = 32;
-    if depth > 128 {
-        return EACH;
-    }
-    match object {
-        Object::String(bytes, _) | Object::Name(bytes) => EACH + bytes.len() as u64,
-        Object::Array(items) => EACH + items.iter().map(|item| held_size(item, depth + 1)).sum::<u64>(),
-        Object::Dictionary(dict) => {
-            EACH + dict
-                .iter()
-                .map(|(key, value)| EACH + key.len() as u64 + held_size(value, depth + 1))
-                .sum::<u64>()
-        }
-        Object::Stream(stream) => EACH + held_size(&Object::Dictionary(stream.dict.clone()), depth + 1) + stream.content.len() as u64,
-        _ => EACH,
-    }
 }
 
 impl Plan {

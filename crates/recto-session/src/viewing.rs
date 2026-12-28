@@ -2,6 +2,35 @@
 
 use crate::record::{self, FindRecord, ViewRecord};
 use crate::{Paper, ViewSettings};
+use serde::{Deserialize, Serialize};
+
+/// Active tool inside Edit Mode (`recto edit tool pages|text`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EditTool {
+    #[default]
+    Pages,
+    Text,
+}
+
+impl EditTool {
+    pub const WORDS: &'static [&'static str] = &["pages", "text"];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Pages => "pages",
+            Self::Text => "text",
+        }
+    }
+
+    pub fn from_name(word: &str) -> Option<Self> {
+        match word {
+            "pages" => Some(Self::Pages),
+            "text" => Some(Self::Text),
+            _ => None,
+        }
+    }
+}
 
 /// The view's settings, Find and edit mode.
 #[derive(Debug)]
@@ -9,8 +38,10 @@ pub struct Viewing {
     view: ViewSettings,
     /// Find, as the reader left it.
     find: FindRecord,
-    /// Edit mode: the panel opens on its tools, and Rotate turns the page being read rather than every page.
+    /// Edit mode: the sidebar opens on its page tools, and Rotate turns the page being read rather than every page.
     edit_mode: bool,
+    /// Active tool inside Edit Mode (`pages` or `text`). Fits in `Viewing`'s existing padding (0 bytes added).
+    edit_tool: EditTool,
     /// Find's hit gone to last was stepped to from a place withheld from agents (S2's round): it's the next hit past where following left a tab, so an
     /// agent is told nothing of it and steps from nothing of it. In memory only, and let go with the hit.
     find_current_withheld: bool,
@@ -23,6 +54,7 @@ impl Viewing {
             view: ViewSettings::default(),
             find: FindRecord::default(),
             edit_mode: false,
+            edit_tool: EditTool::Pages,
             find_current_withheld: false,
         }
     }
@@ -40,6 +72,10 @@ impl Viewing {
         self.edit_mode
     }
 
+    pub fn edit_tool(&self) -> EditTool {
+        self.edit_tool
+    }
+
     /// Whether Find's hit gone to last was stepped to from a place withheld from agents.
     pub fn find_current_withheld(&self) -> bool {
         self.find_current_withheld && self.find.current.is_some()
@@ -51,6 +87,7 @@ impl Viewing {
             view,
             find,
             edit_mode,
+            edit_tool: _,
             find_current_withheld: _,
         } = self;
         let ViewSettings {
@@ -75,6 +112,7 @@ impl Viewing {
         self.find = find.clone();
         self.find_current_withheld = false;
         self.edit_mode = edit_mode;
+        self.edit_tool = EditTool::Pages;
         let sidebar_hidden = view.sidebar_comes_back_hidden();
         let ViewRecord {
             paper,
@@ -134,5 +172,12 @@ impl crate::parts::PartMut<'_, Viewing> {
 
     pub fn set_edit_mode(&mut self, on: bool) {
         self.0.edit_mode = on;
+        if !on {
+            self.0.edit_tool = EditTool::Pages;
+        }
+    }
+
+    pub fn set_edit_tool(&mut self, tool: EditTool) {
+        self.0.edit_tool = tool;
     }
 }

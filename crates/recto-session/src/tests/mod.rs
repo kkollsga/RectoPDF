@@ -126,6 +126,8 @@ fn kept(name: &str, size: u64) -> edit::AddedSource {
         kept: true,
         protected: false,
         holds: None,
+        blank: None,
+        managed: false,
     }
 }
 

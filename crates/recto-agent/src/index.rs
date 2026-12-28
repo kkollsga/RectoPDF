@@ -361,14 +361,20 @@ fn tab_files<A: SessionAccess>(access: &A, tab: &TabRef) -> Result<(u32, Vec<Tab
         }];
         if let Some(edits) = s.lists().get(id) {
             files[0].pages_used = 0;
+            // Synthetic blank pages have no text to index and need zero disk I/O under the session lock.
             files.extend(edits.added_sources().iter().map(|added| TabFile {
                 path: added.path.to_path_buf(),
-                expected: Some(added.stamp),
+                expected: if added.blank.is_some() { None } else { Some(added.stamp) },
                 added: true,
                 pages_used: 0,
             }));
             for slot in edits.slots() {
-                if let Some(file) = files.get_mut(usize::from(slot.source)) {
+                let is_blank = slot.source != 0
+                    && edits
+                        .added_sources()
+                        .get(usize::from(slot.source) - 1)
+                        .is_some_and(|added| added.blank.is_some());
+                if !is_blank && let Some(file) = files.get_mut(usize::from(slot.source)) {
                     file.pages_used += 1;
                 }
             }

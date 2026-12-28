@@ -22,6 +22,31 @@ impl crate::parts::PartMut<'_, PageEdits> {
         self.0.delete(start, len)
     }
 
+    /// [`crate::edit::multi::rotate_runs`]: rotates one or more disjoint ascending runs atomically.
+    pub fn rotate_runs(&mut self, runs: &[(u32, u32)], quarter_turns: i32) -> Result<(), EditError> {
+        crate::edit::multi::rotate_runs(self.0, runs, quarter_turns)
+    }
+
+    /// [`crate::edit::multi::move_runs`]: moves one or more disjoint ascending runs atomically so they land contiguously at `to`.
+    pub fn move_runs(&mut self, runs: &[(u32, u32)], to: u32) -> Result<(), EditError> {
+        crate::edit::multi::move_runs(self.0, runs, to)
+    }
+
+    /// [`crate::edit::multi::move_runs_to_gap`]: drag-and-drop move of disjoint runs onto insertion gap `gap`.
+    pub fn move_runs_to_gap(&mut self, runs: &[(u32, u32)], gap: u32) -> Result<(), EditError> {
+        crate::edit::multi::move_runs_to_gap(self.0, runs, gap)
+    }
+
+    /// [`crate::edit::multi::delete_runs`]: deletes one or more disjoint ascending runs atomically.
+    pub fn delete_runs(&mut self, runs: &[(u32, u32)]) -> Result<(), EditError> {
+        crate::edit::multi::delete_runs(self.0, runs)
+    }
+
+    /// [`crate::edit::multi::insert_blank`]: inserts a synthetic blank page of exact size `size` at `at`.
+    pub fn insert_blank(&mut self, at: u32, size: crate::edit::multi::BlankSize) -> Result<(), EditError> {
+        crate::edit::multi::insert_blank(self.0, at, size)
+    }
+
     /// [`PageEdits::mark`]: a highlight added, or one made as an edit taken away.
     pub fn mark(&mut self, change: crate::edit::marks::MarkChange) -> Result<(), EditError> {
         self.0.mark(change)
@@ -100,7 +125,13 @@ impl<L: DocLoader> Session<L> {
         let result = change(&mut crate::parts::PartMut(&mut edits.acting(by, may_push_owner)));
         let changed = self.lists.get(id).is_some_and(|edits| edits.changes() != before_changes);
         if result.is_ok() && changed {
-            self.after_change(id, place);
+            self.after_change(
+                id,
+                Before {
+                    deleted_from_redo: Some(false),
+                    ..place
+                },
+            );
         } else {
             self.drop_list_if_idle(id);
         }
@@ -134,12 +165,18 @@ impl<L: DocLoader> Session<L> {
             place,
             stops,
             fit: self.notices().fit(id),
+            deleted_from_redo: None,
         }
     }
 
     /// Everything a change to the page order means: a drawn page's number no longer names that page, and the reader stays on what they were reading.
     pub(crate) fn after_change(&mut self, id: TabId, before: Before) {
-        let Before { place, stops, fit } = before;
+        let Before {
+            place,
+            stops,
+            fit,
+            deleted_from_redo,
+        } = before;
         // Edits that didn't fit their file, undone or discarded back to nothing unsaved: what's left is history about another version, which redo mustn't bring
         // back, so it goes, and the tab is the file as last read, said once, as only history is when its file's found changed (`compare_read_with_edits`).
         // Not for edits whose version is only unknown: their history is about the file they read, whichever version that was.
@@ -217,8 +254,16 @@ impl<L: DocLoader> Session<L> {
         let near = place.map_or(0, |(_, _, _, near)| near);
         self.mail.set_place_lost(place.is_some() && found.is_none());
         let last = pages.saturating_sub(1);
+        let fallback = if found.is_none() {
+            let deleted_before = deleted_from_redo
+                .and_then(|from_redo| self.lists.get(id).map(|edits| edit::multi::deleted_before_index(edits, near, from_redo)))
+                .unwrap_or(0);
+            near.saturating_sub(deleted_before)
+        } else {
+            near
+        };
         if let Some(tab) = self.tabs.tab_mut(id) {
-            tab.page = found.unwrap_or(near).min(last);
+            tab.page = found.unwrap_or(fallback).min(last);
             tab.place_dirty = true;
         }
     }
@@ -303,6 +348,7 @@ impl<L: DocLoader> Session<L> {
                         quarter_turns: 0,
                         added: false,
                         expected: None,
+                        blank_size: None,
                     })
                 })
                 .flatten();
@@ -316,6 +362,7 @@ impl<L: DocLoader> Session<L> {
                 added: false,
                 // Edits that don't fit the file name no version of it that can be current.
                 expected: Some(tab.file.stamp.filter(|_| self.notices().fit(id).fits())),
+                blank_size: None,
             }),
             source => {
                 let added = edits.added_sources().get(usize::from(source) - 1)?;
@@ -325,6 +372,7 @@ impl<L: DocLoader> Session<L> {
                     quarter_turns: slot.quarter_turns,
                     added: true,
                     expected: Some(added.stamp),
+                    blank_size: added.blank,
                 })
             }
         }
@@ -345,14 +393,20 @@ impl<L: DocLoader> Session<L> {
         let place = self.place_of(id);
         let undone = self.lists.get_mut(id).is_some_and(PageEdits::undo);
         if undone {
-            self.after_change(id, place);
+            self.after_change(
+                id,
+                Before {
+                    deleted_from_redo: Some(true),
+                    ..place
+                },
+            );
         }
         undone
     }
 
     /// [`Self::undo_edit`] for whoever's asking: an agent's can be refused, if it would push the owner's steps out of the history.
     pub fn undo_edit_as(&mut self, id: TabId, by: Author) -> Result<bool, SessionError> {
-        self.step_back_or_on(id, by, PageEdits::try_undo)
+        self.step_back_or_on(id, by, true, PageEdits::try_undo)
     }
 
     /// Whether a tab's pages can be edited now: it's there, nothing refuses an edit of it (`edit_refused`: more than the renderer reads its file, and its edits aren't about a file known to be another), and its edits can be read. What greys out the panel's Rotate. Cheap: no list is woken for it.
@@ -377,10 +431,10 @@ impl<L: DocLoader> Session<L> {
 
     /// [`Self::redo_edit`] for whoever's asking.
     pub fn redo_edit_as(&mut self, id: TabId, by: Author) -> Result<bool, SessionError> {
-        self.step_back_or_on(id, by, PageEdits::try_redo)
+        self.step_back_or_on(id, by, false, PageEdits::try_redo)
     }
 
-    fn step_back_or_on(&mut self, id: TabId, by: Author, step: fn(&mut PageEdits) -> Result<bool, EditError>) -> Result<bool, SessionError> {
+    fn step_back_or_on(&mut self, id: TabId, by: Author, is_undo: bool, step: fn(&mut PageEdits) -> Result<bool, EditError>) -> Result<bool, SessionError> {
         if self.saves.is_saving(id) {
             return Err(SessionError::Saving);
         }
@@ -394,7 +448,13 @@ impl<L: DocLoader> Session<L> {
         let result = step(&mut edits.acting(by, may_push_owner));
         let stepped = result.map_err(SessionError::Edit)?;
         if stepped {
-            self.after_change(id, place);
+            self.after_change(
+                id,
+                Before {
+                    deleted_from_redo: Some(is_undo),
+                    ..place
+                },
+            );
         }
         Ok(stepped)
     }
@@ -408,7 +468,13 @@ impl<L: DocLoader> Session<L> {
         let place = self.place_of(id);
         let redone = self.lists.get_mut(id).is_some_and(PageEdits::redo);
         if redone {
-            self.after_change(id, place);
+            self.after_change(
+                id,
+                Before {
+                    deleted_from_redo: Some(false),
+                    ..place
+                },
+            );
         }
         redone
     }
@@ -431,4 +497,28 @@ fn edit_refused(notices: &crate::fit::Notices<'_>, tab: &TabRecord) -> Option<Se
     }
     let fit = notices.fit_of(tab);
     fit.file_known_other().then_some(SessionError::EditsDontFit(fit))
+}
+
+/// Inserts pages from a private managed PDF package (copy/paste or duplicate), enforcing the per-document
+/// [`crate::edit::multi::MAX_MANAGED_SOURCE_BYTES`] cap and confinement rules. `path` must already be resolved
+/// outside the session lock so confinement verification performs zero syscalls under the lock. Free compartment
+/// function so `impl Session` stays within its method ratchet.
+pub fn insert_managed_pdf_with_facts<L: DocLoader>(
+    session: &mut Session<L>,
+    id: TabId,
+    by: Author,
+    at: u32,
+    path: &Path,
+    page_count: u32,
+    stamp: Option<FileStamp>,
+) -> Result<(), SessionError> {
+    if !session.tabs.confinement().admits_resolved(path) {
+        return Err(SessionError::OutsideQuietRun);
+    }
+    if page_count == 0 {
+        return Err(SessionError::Open(OpenError::NotPdf));
+    }
+    session.edit_pages_as(id, by, |edits| {
+        crate::edit::multi::insert_managed_pdf(edits.0, at, path, page_count, stamp, false)
+    })
 }

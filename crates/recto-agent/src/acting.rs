@@ -87,6 +87,9 @@ impl<A: SessionAccess> SessionAccess for Acting<'_, A> {
     fn clipboard(&self, actor: Actor) -> Option<&dyn crate::clipboard::ClipboardSink> {
         self.access.clipboard(actor)
     }
+    fn page_clipboard(&self) -> Option<&crate::page_clipboard::PageClipboard> {
+        self.access.page_clipboard()
+    }
 }
 
 #[cfg(test)]

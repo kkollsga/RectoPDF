@@ -671,6 +671,8 @@ mod tests {
             kept: true,
             protected: false,
             holds: Some(Box::new([1])),
+            blank: None,
+            managed: false,
         };
         let asked = SaveMarks::of(&edits);
         assert!(asked.highlights.is_empty(), "nothing to write: its page isn't in the document");
@@ -722,6 +724,8 @@ mod tests {
             kept: true,
             protected: false,
             holds: Some(Box::new([2])),
+            blank: None,
+            managed: false,
         };
         let asked = SaveMarks::of(&with_copy);
         let saved = SavedMarks::of(&asked, &MarksWritten::default()).unwrap();

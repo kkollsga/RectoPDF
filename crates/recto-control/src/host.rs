@@ -88,6 +88,8 @@ pub struct SessionHost<L = DrawableLoader> {
     print_watch: std::sync::OnceLock<Arc<dyn recto_agent::print::PrintWatch>>,
     /// The window's clipboard, for the person's own snapshot, set once by the app: none for a session with no window.
     clipboard: std::sync::OnceLock<Arc<dyn recto_agent::clipboard::ClipboardSink>>,
+    /// Session-scoped bounded page clipboard for `page copy` / `page paste` / `page duplicate` (Person vs Agent isolated).
+    page_clipboard: recto_agent::page_clipboard::PageClipboard,
 }
 
 /// What carries a command's [`recto_agent::Effect`] to the window.
@@ -136,6 +138,7 @@ struct Hosted<'a, L> {
     /// The person's passwords, for their own Find and Print: only in an access made by [`SessionHost::persons_access`].
     persons_keys: Option<&'a recto_agent::keys::PersonsKeys>,
     own_record: Option<own_record::OwnRecord<'a, L>>,
+    page_clipboard: &'a recto_agent::page_clipboard::PageClipboard,
 }
 
 #[cfg(test)]
@@ -202,6 +205,9 @@ impl<L: DocLoader + Clone> SessionAccess for Hosted<'_, L> {
     fn clipboard(&self, actor: Actor) -> Option<&dyn recto_agent::clipboard::ClipboardSink> {
         self.clipboard.filter(|_| actor.at_the_window())
     }
+    fn page_clipboard(&self) -> Option<&recto_agent::page_clipboard::PageClipboard> {
+        Some(self.page_clipboard)
+    }
 }
 
 impl Default for SessionHost<DrawableLoader> {
@@ -239,6 +245,7 @@ impl<L: DocLoader + Clone> SessionHost<L> {
             places: std::sync::OnceLock::new(),
             print_watch: std::sync::OnceLock::new(),
             clipboard: std::sync::OnceLock::new(),
+            page_clipboard: recto_agent::page_clipboard::PageClipboard::new(),
         }
     }
 
@@ -247,7 +254,8 @@ impl<L: DocLoader + Clone> SessionHost<L> {
     #[must_use]
     pub fn on_state(paths: &StatePaths, loader: L) -> Self {
         recto_render_service::doclang::set_cache_dir(paths.doclang());
-        let host = Self::new(loader);
+        let mut host = Self::new(loader);
+        host.page_clipboard = recto_agent::page_clipboard::PageClipboard::in_durable_dir(paths.root.join("managed-pages.noindex"));
         crate::quiet::confine(&mut host.session.lock(), paths);
         host
     }
@@ -372,9 +380,28 @@ impl<L: DocLoader + Clone> SessionHost<L> {
         self.generator.as_ref()
     }
 
+    /// Returns all managed-package filenames currently live in this host: promoted clipboard slots, in-flight
+    /// writes/promotions, AND resident tabs' (possibly unjournaled) managed sources, so `session restore`
+    /// never prunes a package this process still references.
+    pub fn live_managed_packages(&self) -> Vec<String> {
+        let mut live = self.page_clipboard.live_file_names();
+        let session = self.session.lock();
+        for tab in session.tabs().iter() {
+            if let Some(edits) = session.lists().get(tab.id) {
+                for (_, added) in recto_session::edit::multi::managed_sources(edits) {
+                    if let Some(name) = added.path.file_name().and_then(|n| n.to_str()) {
+                        live.push(name.to_string());
+                    }
+                }
+            }
+        }
+        live
+    }
+
     /// With `session save` and `session restore`, to a record of its own.
     #[must_use]
     pub fn with_own_record(mut self, paths: &StatePaths) -> Self {
+        self.page_clipboard = recto_agent::page_clipboard::PageClipboard::in_durable_dir(paths.root.join("managed-pages-windowless.noindex"));
         self.record = Some(RecordStore::open(paths, Flavor::Windowless));
         self
     }
@@ -394,7 +421,12 @@ impl<L: DocLoader + Clone> SessionHost<L> {
             reads_later: None,
             answer_read: true,
             persons_keys: None,
-            own_record: self.record.as_ref().map(|store| own_record::OwnRecord { session: &self.session, store }),
+            own_record: self.record.as_ref().map(|store| own_record::OwnRecord {
+                session: &self.session,
+                store,
+                page_clipboard: &self.page_clipboard,
+            }),
+            page_clipboard: &self.page_clipboard,
         }
     }
 

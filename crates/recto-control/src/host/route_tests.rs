@@ -186,6 +186,7 @@ fn a_session_replaced_inside_the_hosts_own_record_stays_confined_as_its_host() {
     let own = super::own_record::OwnRecord {
         session: &host.session,
         store: &store,
+        page_clipboard: &host.page_clipboard,
     };
     let replaced = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         own.with(|session| *session = recto_session::Session::new(Fake))

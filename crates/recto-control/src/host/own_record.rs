@@ -15,6 +15,7 @@ use serde_json::Value;
 pub(super) struct OwnRecord<'a, L> {
     pub session: &'a Held<L>,
     pub store: &'a RecordStore,
+    pub page_clipboard: &'a recto_agent::page_clipboard::PageClipboard,
 }
 
 impl<L: DocLoader + Clone> OwnRecord<'_, L> {
@@ -54,6 +55,23 @@ impl<L: DocLoader + Clone> Records for OwnRecord<'_, L> {
         for (name, header, list) in &checkpoints {
             self.store.write_checkpoint(name, header, list).map_err(store_error)?;
         }
+        if !retired.is_empty() {
+            crate::record_store::prune_with_live(self.store, || {
+                let mut live = self.page_clipboard.live_file_names();
+                self.with(|session| {
+                    for tab in session.tabs().iter() {
+                        if let Some(edits) = session.lists().get(tab.id) {
+                            for (_, added) in recto_session::edit::multi::managed_sources(edits) {
+                                if let Some(name) = added.path.file_name().and_then(|n| n.to_str()) {
+                                    live.push(name.to_string());
+                                }
+                            }
+                        }
+                    }
+                });
+                live
+            });
+        }
         self.store.next_write_whole();
         self.store
             .write_record(&record, &recto_session::record::PlaceDelta::default(), true)
@@ -73,7 +91,23 @@ impl<L: DocLoader + Clone> Records for OwnRecord<'_, L> {
     }
 
     fn restore(&self) -> Result<Restored, AgentError> {
-        let loaded = self.store.load();
+        let loaded = self.store.load_with_live(|| {
+            // Strictly read clipboard + in_flight BEFORE resident session sources (linearizable with producer
+            // order: register in_flight -> write/publish -> commit to session -> drop in_flight).
+            let mut live = self.page_clipboard.live_file_names();
+            self.with(|session| {
+                for tab in session.tabs().iter() {
+                    if let Some(edits) = session.lists().get(tab.id) {
+                        for (_, added) in recto_session::edit::multi::managed_sources(edits) {
+                            if let Some(name) = added.path.file_name().and_then(|n| n.to_str()) {
+                                live.push(name.to_string());
+                            }
+                        }
+                    }
+                }
+            });
+            live
+        });
         let notice = notice_for(&loaded).and_then(recto_session::record::notices::words);
         let Loaded::Restored(restored) = loaded else {
             return Ok(Restored { restored: false, notice });

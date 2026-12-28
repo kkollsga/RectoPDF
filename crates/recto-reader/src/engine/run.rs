@@ -536,6 +536,16 @@ enum Unopened {
 
 /// Opens a file's renderer on a thread of its own, the one part of this that a dead volume can hold up for ever, and waits for it only while the job's still wanted. One file not answering is no reason for a healthy tab to get no tiles. The wait is a look every [`OPEN_LOOK`], and only while a file's being opened.
 /// A password the keyring has for the file is given it for `tab`, the tab whose job opens it ([`OpenDoc::keyed_for`]).
+/// Resolves a render job's file path on the background render thread (off UI thread and off session lock),
+/// materializing virtual blank paths (`/recto-blank/...`) reconstructed by journal replay on demand.
+fn resolve_render_path(path: &Path) -> Result<PathBuf, Unopened> {
+    if let Some([w, h]) = recto_core::blank::parse_blank_virtual_path(path) {
+        recto_core::blank::materialize_blank(w, h).map_err(|_| Unopened::Failed(RenderFailure::Unavailable))
+    } else {
+        Ok(path.to_path_buf())
+    }
+}
+
 fn renderer_for<'a>(
     shared: &Shared,
     renderers: &'a mut HashMap<PathBuf, OpenDoc>,
@@ -547,12 +557,13 @@ fn renderer_for<'a>(
 ) -> Result<&'a mut OpenDoc, Unopened> {
     if !renderers.contains_key(path) {
         let config = service.as_ref().map_err(|failure| Unopened::Failed(*failure))?.clone();
+        let open_path = resolve_render_path(path)?;
         if !openings.contains_key(path) {
             if openings.len() >= MAX_OPENINGS || shared.opens_waiting.load(Ordering::SeqCst) >= MAX_OPENINGS {
                 return Err(Unopened::Busy);
             }
             let (sender, receiver) = sync_channel(1);
-            let opening = path.to_path_buf();
+            let opening = open_path.clone();
             let waiting = shared.opens_waiting.clone();
             waiting.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             /// Counts an open down, and takes its file off the list of files being opened, when its thread ends, a panic included (a poisoned list too).
@@ -601,7 +612,7 @@ fn renderer_for<'a>(
             .filter(|keys| !keys.is_empty())
             .and_then(|keys| keys.get(recto_platform::secret::open_file_identity(&file)?));
         let keyed_for = key.is_some().then_some(tab);
-        let doc = DocRenderer::with_file(file, path, key, config, policy.clone()).map_err(Unopened::Failed)?;
+        let doc = DocRenderer::with_file(file, &open_path, key, config, policy.clone()).map_err(Unopened::Failed)?;
         renderers.insert(
             path.to_path_buf(),
             OpenDoc {
@@ -975,5 +986,17 @@ mod tests {
             assert!(matches!(draw_failed(failure), Outcome::DocumentFailed { .. }), "{failure:?}");
             assert!(matches!(open_failed(failure), Outcome::DocumentFailed { .. }), "{failure:?}");
         }
+    }
+
+    /// Failure: a recovered blank page carries its virtual journal path (`/recto-blank/...`) with a cold
+    /// materialization cache; `renderer_for`'s path resolver must materialize a real readable PDF on disk.
+    #[test]
+    fn renderer_path_resolution_materializes_recovered_virtual_blank_paths() {
+        let vpath = PathBuf::from("/recto-blank/managed-blank-42000x59400.keptpages");
+        assert!(!vpath.exists(), "virtual path must not exist directly on disk");
+        let resolved = resolve_render_path(&vpath).ok().expect("renderer must materialize virtual blank path");
+        assert_ne!(resolved, vpath);
+        let file = DocRenderer::open_file(&resolved).expect("materialized blank PDF must open through DocRenderer");
+        assert!(file.metadata().unwrap().len() > 100);
     }
 }

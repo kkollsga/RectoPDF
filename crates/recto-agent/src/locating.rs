@@ -588,6 +588,7 @@ mod tests {
             quarter_turns: 0,
             added,
             expected: None,
+            blank_size: None,
         };
         assert!(agree(&found, &source(found.file_page, false)).is_ok());
         for refused in [source(found.file_page + 1, false), source(found.file_page, true)] {

@@ -294,9 +294,13 @@ impl Saver {
         }
         // Sleep files about to be removed: nothing queued for them is written after.
         sleeper.retire(&work.retired);
-        let (outcome, failed) = self.store.write_journals(work, force);
+        let had_closed_or_retired = !work.retired.is_empty() || work.appends.iter().any(|a| a.closing);
+        let (outcome, failed) = recto_control::record_store::write_journals_unpruned(&self.store, work, force);
         let written: Vec<(recto_session::TabId, String)> = outcome.written.iter().map(|(id, _, name)| (*id, name.clone())).collect();
         session.with_session(|session| session.journal_desk().outcome(outcome));
+        if had_closed_or_retired {
+            recto_control::record_store::prune_with_live(&self.store, || session.live_managed_packages());
+        }
         for (id, name) in written {
             if self.store.should_compact(&name) {
                 let checkpoint = session.with_session(|session| session.journal_look().checkpoint_if_caught_up(id));

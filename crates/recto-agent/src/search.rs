@@ -58,17 +58,17 @@ struct PlanFile {
     /// nothing was recorded, as with a tab with no edits.
     expected: Option<Option<FileStamp>>,
     added: bool,
+    /// Synthetic blank page: always has no text and requires no disk I/O or worker process.
+    blank: bool,
 }
 
 impl PlanFile {
     fn is_current(&self) -> bool {
-        recto_session::recorded_version_is_current(&self.path, self.expected)
+        self.blank || recto_session::recorded_version_is_current(&self.path, self.expected)
     }
 
     fn label(&self) -> String {
-        self.path
-            .file_name()
-            .map_or_else(String::new, |name| recto_core::clean_line(&name.to_string_lossy()))
+        crate::file_label(&self.path)
     }
 }
 
@@ -174,14 +174,16 @@ pub(crate) fn plan_of<L: recto_session::DocLoader>(
             path,
             expected: s.notices().own_file_expected(id),
             added: false,
+            blank: false,
         }];
         let list = match s.lists().get(id) {
             None => (start..start.saturating_add(len)).map(|page| (page, 0, page)).collect(),
             Some(edits) => {
                 files.extend(edits.added_sources().iter().map(|added| PlanFile {
                     path: added.path.to_path_buf(),
-                    expected: Some(added.stamp),
+                    expected: if added.blank.is_some() { None } else { Some(added.stamp) },
                     added: true,
+                    blank: added.blank.is_some(),
                 }));
                 edits
                     .slots()
@@ -726,6 +728,9 @@ impl<'a> Reader<'a> {
             return Ok(Got::Failed("changed_file"));
         }
         let source = &self.plan.files[usize::from(file)];
+        if source.blank {
+            return Ok(Got::NoText);
+        }
         let Slot { buffer, live } = slot;
         let mut read_again_live = false;
         if let FileRoute::Index(key) = self.route_of(file, false) {
@@ -983,6 +988,7 @@ pub(crate) fn plan_for_test(paths: &[PathBuf], pages: &[(u16, u32)]) -> Plan {
                 path: path.clone(),
                 expected: None,
                 added: at > 0,
+                blank: false,
             })
             .collect(),
         pages: pages
@@ -1763,6 +1769,7 @@ mod tests {
                     path,
                     expected: None,
                     added: false,
+                    blank: false,
                 }],
                 pages: (0..count).map(|page| (page, 0, page)).collect(),
                 tab: 1,
@@ -2180,6 +2187,7 @@ mod tests {
             path: PathBuf::from(path),
             expected: None,
             added,
+            blank: false,
         };
         let plan = Plan {
             files: vec![file("/d/own.pdf", false), file("/d/protected.pdf", true), file("/d/own.pdf", true)],

@@ -20,6 +20,7 @@ mod cold_start_tests;
 mod followed;
 mod hold;
 mod kept;
+pub use kept::prune_with_live;
 mod lock;
 mod page_ids;
 mod sleep_files;
@@ -174,6 +175,8 @@ pub struct RecordStore {
     refused: Mutex<Option<String>>,
     /// It has let go, for good.
     gone: std::sync::atomic::AtomicBool,
+    /// Incremented under `progress` whenever `history_of` reopens a closed journal, synchronizing pruning with reopen.
+    reopen_epoch: std::sync::atomic::AtomicU64,
     progress: Mutex<Progress>,
     /// Which version this writes, which a test can make it pretend isn't this build's.
     version: u32,
@@ -239,7 +242,7 @@ fn read_journal(path: &Path) -> Result<Option<(ParsedJournal, u64)>, RecordError
     };
     let Some(bytes) = bytes else { return Ok(None) };
     let length = bytes.len() as u64;
-    record::parse_journal(&bytes, record::INSTANCED_JOURNAL_VERSION).map(|parsed| Some((parsed, length)))
+    record::parse_journal(&bytes, record::MULTI_EDIT_JOURNAL_VERSION).map(|parsed| Some((parsed, length)))
 }
 
 /// Whether a journal was saved away: it says a save was about to put a file of this identity in place, and that's what's there. So its edits are in the PDF, and it's stale, whether or not the crash let it be removed.
@@ -281,10 +284,11 @@ fn kept_file_is_there(added: &AddedSource) -> bool {
         .is_some_and(|want| file_stamp(&added.path).is_ok_and(|now| now.same_contents(want) && now.inode == want.inode))
 }
 
-/// Takes off the steps that need a kept file that isn't what it was, so undo stops short of them rather than undoing wrongly. A look at each, which are few. Says whether any went.
+/// Takes off the steps that need a kept or managed file that isn't what it was, so undo stops short of them rather than undoing wrongly. A look at each, which are few. Says whether any went.
 fn roll_off_what_isnt_kept(edits: &mut PageEdits) -> bool {
     let gone: Vec<u16> = edits
         .kept_sources()
+        .chain(recto_session::edit::multi::managed_sources(edits))
         .filter(|(_, added)| !kept_file_is_there(added))
         .map(|(source, _)| source)
         .collect();
@@ -347,6 +351,7 @@ impl RecordStore {
             number: lock::next_store(),
             refused: Mutex::new(None),
             gone: std::sync::atomic::AtomicBool::new(false),
+            reopen_epoch: std::sync::atomic::AtomicU64::new(0),
             progress: Mutex::new(Progress::default()),
             version,
         };
@@ -420,11 +425,17 @@ impl RecordStore {
 
     /// Looks at what's here, on a thread that can wait. See the crate's rules for what becomes of what.
     pub fn load(&self) -> Loaded {
-        self.while_loading(Self::load_folder)
+        self.load_with_live(Vec::new)
+    }
+
+    /// [`Self::load`] while querying `live_now` AFTER enumerating managed packages on disk (so concurrent
+    /// in-flight or newly committed managed packages are never mistaken for orphans during `session restore`).
+    pub fn load_with_live(&self, live_now: impl Fn() -> Vec<String>) -> Loaded {
+        self.while_loading(|store| store.load_folder(&live_now))
     }
 
     /// What `load` does once it has the record and has marked itself (`hold::while_loading`).
-    fn load_folder(&self) -> Loaded {
+    fn load_folder(&self, live_now: &dyn Fn() -> Vec<String>) -> Loaded {
         // Before anything is moved, copied, rotated or removed: each step can bring back what a removal is purging.
         if let Some(withheld) = self.gate() {
             return Loaded::Withheld(withheld);
@@ -446,16 +457,16 @@ impl RecordStore {
                     let _ = copy_folder(&main, &kept);
                 }
                 let notice = newest_passed_over(&main, slot).then_some(record::notices::OLDER_RECORD);
-                self.finish_load(&main, Some((decoded, slot)), notice)
+                self.finish_load(&main, Some((decoded, slot)), notice, live_now)
             }
-            Ok(None) => self.finish_load(&main, None, None),
+            Ok(None) => self.finish_load(&main, None, None, live_now),
             Err(SlotsError::Newer) => {
                 // The newer app's record is never touched. This app has its own place beside it, which also holds what it left when it went forward.
                 *self.dir.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = own.clone();
                 self.progress().beside_newer = true;
                 match Self::read_slots(&own, self.version) {
-                    Ok(Some(found)) => self.finish_load(&own, Some(found), Some(record::notices::NEWER_KEPT)),
-                    _ => match self.finish_load(&own, None, None) {
+                    Ok(Some(found)) => self.finish_load(&own, Some(found), Some(record::notices::NEWER_KEPT), live_now),
+                    _ => match self.finish_load(&own, None, None, live_now) {
                         Loaded::Nothing => Loaded::Newer,
                         other => other,
                     },
@@ -474,7 +485,7 @@ impl RecordStore {
                         let _ = std::fs::rename(main.join(name), aside.join(name));
                     }
                 }
-                match self.finish_load(&main, None, Some(record::notices::DAMAGED)) {
+                match self.finish_load(&main, None, Some(record::notices::DAMAGED), live_now) {
                     Loaded::Nothing => Loaded::Damaged,
                     other => other,
                 }
@@ -495,8 +506,7 @@ impl RecordStore {
     }
 
     fn fold_root(&self) -> PathBuf {
-        let locked = self.lock_path.file_stem().map_or(String::new(), |name| name.to_string_lossy().into_owned());
-        self.root.join(locked)
+        self.root.join(kept::flavor_prefix(&self.lock_path))
     }
 
     fn version_folder(&self, main: &Path, version: u32) -> PathBuf {
@@ -544,7 +554,7 @@ impl RecordStore {
         false
     }
 
-    fn finish_load(&self, dir: &Path, found: Option<(DecodedRecord, usize)>, notice: Option<&'static str>) -> Loaded {
+    fn finish_load(&self, dir: &Path, found: Option<(DecodedRecord, usize)>, notice: Option<&'static str>, live_now: &dyn Fn() -> Vec<String>) -> Loaded {
         let mut progress = self.progress();
         if let Some(withheld) = progress.gate.flatten() {
             return Loaded::Withheld(withheld);
@@ -583,7 +593,7 @@ impl RecordStore {
         let as_read = had_record.then(|| crc_of(&record));
         // A PDF is open once, whatever a record says. The journals of tabs that lost out are left as they are, and said.
         let not_merged = record::one_tab_per_file(&mut record);
-        let journals = load_journals(dir, &mut record, &mut progress, &not_merged);
+        let (journals, read_total, scan_complete) = load_journals(dir, &mut record, &mut progress, &not_merged);
         // A sidecar whose journal went, whichever way it went, goes with it.
         page_ids::sweep(&dir.join(JOURNALS));
         // Nothing's changed by coming back, unless the journals said otherwise: writing what was read would be a write for nothing.
@@ -600,7 +610,7 @@ impl RecordStore {
                     .collect::<Vec<_>>()
             })
             .collect();
-        prune_history(&dir.join(JOURNALS), Some(&in_use));
+        kept::prune_history_and_managed(self, &dir.join(JOURNALS), &journals, Some(&in_use), live_now, read_total, scan_complete);
         if !had_record && record.tabs.is_empty() {
             return Loaded::Nothing;
         }
@@ -609,154 +619,7 @@ impl RecordStore {
 
     /// Writes journals' waiting operations: removes what's retired first, as one being taken up again starts afresh, then appends. One failing stops only itself: the outcome says what's in the file, for the session to let go of, and the error says what wasn't, for trying again. Nothing that's there and isn't known is truncated or overwritten: it goes under another name beside it. A journal that's past its compaction point is left to [`Self::compact`].
     pub fn write_journals(&self, work: &JournalWork, force: bool) -> (JournalOutcome, Option<StoreError>) {
-        let mut outcome = JournalOutcome::default();
-        if let Some(error) = self.refuses_writes() {
-            return hold::refused_journals(work, error);
-        }
-        let dir = self.dir();
-        if Self::ensure_dirs(&dir).is_err() {
-            return hold::refused_journals(work, io_failed("written to"));
-        }
-        self.note_going_back(&dir);
-        let mut failed = None;
-        let mut closed_one = false;
-        hold::parked(&self.root, "journals");
-        let mut progress = self.progress();
-        if let Some(error) = progress.refusal() {
-            return hold::refused_journals(work, error);
-        }
-        let folder = dir.join(JOURNALS);
-        for name in &work.retired {
-            if !is_journal_name(name) && !record::is_kept_name(name) && !record::is_sleep_name(name) {
-                continue;
-            }
-            page_ids::remove(&folder, name, &mut progress);
-            match std::fs::remove_file(folder.join(name)) {
-                Ok(()) => {
-                    progress.journal_bytes.remove(name);
-                }
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                    progress.journal_bytes.remove(name);
-                }
-                Err(_) => {
-                    outcome.not_retired.push(name.clone());
-                    failed = Some(io_failed("written to"));
-                }
-            }
-        }
-        if !work.retired.is_empty() {
-            let _ = local::hand_folder_to_drive(&folder);
-        }
-        for append in &work.appends {
-            if !is_journal_name(&append.name) {
-                failed = Some(StoreError::new("write_failed", "A journal's name isn't one of ours."));
-                continue;
-            }
-            let mut name = append.name.clone();
-            let known = progress.journal_bytes.get(&name).copied();
-            // Something's at that name that this process hasn't read. It's left exactly as it is.
-            if known.is_none() && std::fs::symlink_metadata(folder.join(&name)).is_ok() {
-                let Some(free) = free_name(&folder, append) else {
-                    failed = Some(io_failed("written to"));
-                    continue;
-                };
-                name = free;
-            }
-            // A journal starting again is the whole list, in one step, and whatever it takes over from goes once it's there.
-            if let Some(base) = &append.base {
-                let header = JournalHeader {
-                    base_seq: append.through,
-                    ..append.header.clone()
-                };
-                let start = record::journal_start(&header, Some(base));
-                let path = folder.join(&name);
-                if replace(&path, &start, force).is_err() {
-                    failed = Some(io_failed("written to"));
-                    continue;
-                }
-                progress.wrote_bytes += start.len() as u64;
-                progress.appends += 1;
-                if let Some(old) = append.replaces.as_ref().filter(|old| is_journal_name(old) && **old != name) {
-                    if std::fs::remove_file(folder.join(old)).is_err() {
-                        outcome.not_retired.push(old.clone());
-                    }
-                    progress.journal_bytes.remove(old);
-                    page_ids::remove(&folder, old, &mut progress);
-                }
-                if append.closing {
-                    progress.journal_bytes.remove(&name);
-                    page_ids::remove(&folder, &name, &mut progress);
-                    if let Some(closed) = closed_journal_name(&name) {
-                        let _ = close_journal(&path, &folder.join(closed));
-                    }
-                    closed_one = true;
-                } else {
-                    progress.journal_bytes.insert(name.clone(), start.len() as u64);
-                }
-                let _ = local::hand_folder_to_drive(&folder);
-                outcome.written.push((append.tab, append.through, name));
-                continue;
-            }
-            let mut lines = Vec::new();
-            let ops_version = append.header.version.max(recto_session::edit::instances::journal_version_for_ops(&append.ops));
-            if known.is_none() {
-                // New: its header goes first, for as many operations as came before these, saying the newer version if needed.
-                let header = JournalHeader {
-                    base_seq: append.through.saturating_sub(append.ops.len() as u64),
-                    version: ops_version,
-                    ..append.header.clone()
-                };
-                lines.extend_from_slice(&record::journal_start(&header, None));
-            }
-            lines.extend_from_slice(&record::journal_lines(&append.ops));
-            let path = folder.join(&name);
-            let mut start = known.unwrap_or(0);
-            // A journal an older app could read is about to get a newer operation or instanced live state: upgrade its header first, once, in one replace.
-            if let Some(upgraded) = known
-                .filter(|_| ops_version > CURRENT_VERSION)
-                .and_then(|good| journal_upgraded_at(&path, good, ops_version))
-            {
-                if replace(&path, &upgraded, force).is_err() {
-                    failed = Some(io_failed("written to"));
-                    continue;
-                }
-                progress.wrote_bytes += upgraded.len() as u64;
-                start = upgraded.len() as u64;
-            }
-            let result = (|| -> std::io::Result<()> {
-                let mut file = local::open_private_for_writing(&path, false)?;
-                // A torn tail from a crash, or a write that failed, is cut off, and what's good is built on.
-                file.set_len(start)?;
-                file.seek(SeekFrom::Start(start))?;
-                file.write_all(&lines)?;
-                sync(&file, force)
-            })();
-            if result.is_err() {
-                failed = Some(io_failed("written to"));
-                continue;
-            }
-            progress.wrote_bytes += lines.len() as u64;
-            progress.appends += 1;
-            if append.closing {
-                // Closed: no launch reads it now. If this doesn't go, the next launch sees to it.
-                progress.journal_bytes.remove(&name);
-                page_ids::remove(&folder, &name, &mut progress);
-                if let Some(closed) = closed_journal_name(&name) {
-                    let _ = close_journal(&path, &folder.join(closed));
-                }
-                closed_one = true;
-            } else {
-                progress.journal_bytes.insert(name.clone(), start + lines.len() as u64);
-            }
-            outcome.written.push((append.tab, append.through, name));
-        }
-        page_ids::write_all(&folder, &mut progress, &work.pages, &outcome.written, force, &mut outcome.pages);
-        drop(progress);
-        // Something's being done here anyway, and a closed history is what the limits are about. No timer.
-        if closed_one {
-            prune_history(&folder, None);
-        }
-        (outcome, failed)
+        write_journals_inner(self, work, force, true)
     }
 
     /// Working beside a newer app's record, this folder is what going forward has to bring with it.
@@ -1064,7 +927,12 @@ impl HistorySource for RecordStore {
         if progress.withholds() {
             return None;
         }
+        // Fail closed if any non-blank managed page package referenced by this closed journal was already evicted.
+        if !recto_session::edit::multi::managed_sources(&restored.edits).all(|(_, added)| added.blank.is_some() || added.path.is_file()) {
+            return None;
+        }
         std::fs::rename(folder.join(&closed), folder.join(&name)).ok()?;
+        self.reopen_epoch.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let mut bytes = parsed.good_bytes;
         if roll_off_what_isnt_kept(&mut restored.edits) {
             restored.rolled_off = true;
@@ -1081,6 +949,157 @@ impl HistorySource for RecordStore {
         drop(progress);
         Some(TakenHistory { name, restored })
     }
+}
+
+/// Writes journals without running a preliminary blind prune (for callers like `Saver::write_work` that follow
+/// immediately with one unified [`prune_with_live`] pass so orphaned managed packages never prematurely evict
+/// recent closed journals).
+pub fn write_journals_unpruned(store: &RecordStore, work: &JournalWork, force: bool) -> (JournalOutcome, Option<StoreError>) {
+    write_journals_inner(store, work, force, false)
+}
+
+fn write_journals_inner(store: &RecordStore, work: &JournalWork, force: bool, prune_on_close: bool) -> (JournalOutcome, Option<StoreError>) {
+    let mut outcome = JournalOutcome::default();
+    if let Some(error) = store.refuses_writes() {
+        return hold::refused_journals(work, error);
+    }
+    let dir = store.dir();
+    if RecordStore::ensure_dirs(&dir).is_err() {
+        return hold::refused_journals(work, io_failed("written to"));
+    }
+    store.note_going_back(&dir);
+    let mut failed = None;
+    let mut closed_one = false;
+    hold::parked(&store.root, "journals");
+    let mut progress = store.progress();
+    if let Some(error) = progress.refusal() {
+        return hold::refused_journals(work, error);
+    }
+    let folder = dir.join(JOURNALS);
+    for name in &work.retired {
+        if !is_journal_name(name) && !record::is_kept_name(name) && !record::is_sleep_name(name) {
+            continue;
+        }
+        page_ids::remove(&folder, name, &mut progress);
+        match std::fs::remove_file(folder.join(name)) {
+            Ok(()) => {
+                progress.journal_bytes.remove(name);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                progress.journal_bytes.remove(name);
+            }
+            Err(_) => {
+                outcome.not_retired.push(name.clone());
+                failed = Some(io_failed("written to"));
+            }
+        }
+    }
+    if !work.retired.is_empty() {
+        let _ = local::hand_folder_to_drive(&folder);
+    }
+    for append in &work.appends {
+        if !is_journal_name(&append.name) {
+            failed = Some(StoreError::new("write_failed", "A journal's name isn't one of ours."));
+            continue;
+        }
+        let mut name = append.name.clone();
+        let known = progress.journal_bytes.get(&name).copied();
+        if known.is_none() && std::fs::symlink_metadata(folder.join(&name)).is_ok() {
+            let Some(free) = free_name(&folder, append) else {
+                failed = Some(io_failed("written to"));
+                continue;
+            };
+            name = free;
+        }
+        if let Some(base) = &append.base {
+            let header = JournalHeader {
+                base_seq: append.through,
+                ..append.header.clone()
+            };
+            let start = record::journal_start(&header, Some(base));
+            let path = folder.join(&name);
+            if replace(&path, &start, force).is_err() {
+                failed = Some(io_failed("written to"));
+                continue;
+            }
+            progress.wrote_bytes += start.len() as u64;
+            progress.appends += 1;
+            if let Some(old) = append.replaces.as_ref().filter(|old| is_journal_name(old) && **old != name) {
+                if std::fs::remove_file(folder.join(old)).is_err() {
+                    outcome.not_retired.push(old.clone());
+                }
+                progress.journal_bytes.remove(old);
+                page_ids::remove(&folder, old, &mut progress);
+            }
+            if append.closing {
+                progress.journal_bytes.remove(&name);
+                page_ids::remove(&folder, &name, &mut progress);
+                if let Some(closed) = closed_journal_name(&name) {
+                    let _ = close_journal(&path, &folder.join(closed));
+                }
+                closed_one = true;
+            } else {
+                progress.journal_bytes.insert(name.clone(), start.len() as u64);
+            }
+            let _ = local::hand_folder_to_drive(&folder);
+            outcome.written.push((append.tab, append.through, name));
+            continue;
+        }
+        let mut lines = Vec::new();
+        let ops_version = append.header.version.max(recto_session::edit::instances::journal_version_for_ops(&append.ops));
+        if known.is_none() {
+            let header = JournalHeader {
+                base_seq: append.through.saturating_sub(append.ops.len() as u64),
+                version: ops_version,
+                ..append.header.clone()
+            };
+            lines.extend_from_slice(&record::journal_start(&header, None));
+        }
+        lines.extend_from_slice(&record::journal_lines(&append.ops));
+        let path = folder.join(&name);
+        let mut start = known.unwrap_or(0);
+        if let Some(upgraded) = known
+            .filter(|_| ops_version > CURRENT_VERSION)
+            .and_then(|good| journal_upgraded_at(&path, good, ops_version))
+        {
+            if replace(&path, &upgraded, force).is_err() {
+                failed = Some(io_failed("written to"));
+                continue;
+            }
+            progress.wrote_bytes += upgraded.len() as u64;
+            start = upgraded.len() as u64;
+        }
+        let result = (|| -> std::io::Result<()> {
+            let mut file = local::open_private_for_writing(&path, false)?;
+            file.set_len(start)?;
+            file.seek(SeekFrom::Start(start))?;
+            file.write_all(&lines)?;
+            sync(&file, force)
+        })();
+        if result.is_err() {
+            failed = Some(io_failed("written to"));
+            continue;
+        }
+        progress.wrote_bytes += lines.len() as u64;
+        progress.appends += 1;
+        if append.closing {
+            progress.journal_bytes.remove(&name);
+            page_ids::remove(&folder, &name, &mut progress);
+            if let Some(closed) = closed_journal_name(&name) {
+                let _ = close_journal(&path, &folder.join(closed));
+            }
+            closed_one = true;
+        } else {
+            progress.journal_bytes.insert(name.clone(), start + lines.len() as u64);
+        }
+        outcome.written.push((append.tab, append.through, name));
+    }
+    page_ids::write_all(&folder, &mut progress, &work.pages, &outcome.written, force, &mut outcome.pages);
+    drop(progress);
+    if prune_on_close && closed_one {
+        kept::prune_closed_with_managed(&store.root, &store.lock_path, &folder);
+    }
+    (outcome, failed)
 }
 
 /// Whether the record read is the older of two, as the other's been written since and doesn't read. A slot older than what's good is no news, as a crash mid-write of it leaves just that.
@@ -1148,47 +1167,10 @@ fn close_journal(from: &Path, to: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Closed PDFs' histories and the files kept for histories, for 30 days within 1 GiB, oldest out first. A look at their sizes and times, with nothing read, when something's running anyway: no timer. Only a launch knows which kept files open tabs need, so only it says, and only it lets any go. Kept files in use count towards the limit. One that goes while a closed history needs it costs that history those steps, and it says so when it's taken up.
+/// Closed PDFs' histories and the files kept for histories live in [`kept::prune_history`].
+#[cfg(test)]
 fn prune_history(folder: &Path, kept_in_use: Option<&[String]>) {
-    let now = std::time::SystemTime::now();
-    let mut files: Vec<(u64, PathBuf, u64, bool)> = std::fs::read_dir(folder)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter_map(|entry| {
-            let name = entry.file_name();
-            let name = name.to_str()?;
-            let is_kept = record::is_kept_name(name);
-            if !is_kept && !is_closed_journal_name(name) {
-                return None;
-            }
-            let meta = entry.metadata().ok()?;
-            let age = meta
-                .modified()
-                .ok()
-                .and_then(|modified| now.duration_since(modified).ok())
-                .map_or(0, |age| age.as_secs());
-            Some((age, entry.path(), meta.len(), is_kept))
-        })
-        .collect();
-    files.sort_unstable_by_key(|(age, ..)| *age);
-    let mut total = 0u64;
-    for (age, path, bytes, is_kept) in files {
-        total += bytes;
-        if age <= CLOSED_JOURNAL_DAYS * 86_400 && total <= MAX_CLOSED_JOURNAL_BYTES {
-            continue;
-        }
-        let may_go = !is_kept
-            || kept_in_use.is_some_and(|in_use| {
-                !path
-                    .file_name()
-                    .and_then(|name| name.to_str())
-                    .is_some_and(|name| in_use.iter().any(|used| used == name))
-            });
-        if may_go {
-            let _ = std::fs::remove_file(path);
-        }
-    }
+    kept::prune_history(folder, None, kept_in_use);
 }
 
 /// What a record comes to, to know it's changed. Encoded with sequence zero, so only what's in it counts.
@@ -1236,33 +1218,44 @@ struct JournalRead {
 /// 4. Otherwise it's a closed PDF's history, and goes to `closed-`, where no launch reads it.
 ///
 /// A journal from a newer app is left exactly as it is, and so is what's past the total a launch will read. One that can't be read is kept to one side. One saved away is removed. What couldn't be read of one is copied beside it before anything's cut, and what's left is written as a clean checkpoint, so nothing added after it is lost behind a line replay can't get past.
-fn load_journals(dir: &Path, record: &mut SessionRecord, progress: &mut Progress, not_merged: &[String]) -> HashMap<String, RestoredEdits> {
-    let folder = dir.join(JOURNALS);
-    let mut journals = HashMap::new();
-    let (names, aside) = went_back::names_in(&folder);
-    let mut read_total = 0u64;
+fn read_initial_journals(folder: &Path, names: Vec<String>, not_merged: &[String], read_total: &mut u64) -> (Vec<JournalRead>, bool) {
     let mut reads = Vec::new();
+    let mut complete = true;
     for name in names {
         if not_merged.contains(&name) {
-            // A record's other tab on this file: its edits can't be merged, and they aren't lost.
             let _ = std::fs::rename(folder.join(&name), folder.join(&name).with_extension("not-merged"));
+            complete = false;
             continue;
         }
         let path = folder.join(&name);
-        read_total += std::fs::metadata(&path).map_or(0, |meta| meta.len());
-        if read_total > MAX_JOURNAL_BYTES_AT_LAUNCH {
+        *read_total += std::fs::metadata(&path).map_or(0, |meta| meta.len());
+        if *read_total > MAX_JOURNAL_BYTES_AT_LAUNCH {
+            complete = false;
             continue;
         }
         match read_journal(&path) {
-            Ok(Some((parsed, _))) => reads.push(JournalRead { name, path, parsed }),
-            Ok(None) => {}
-            // A newer app's: not ours to touch. A tab that names it says it couldn't be read, and writes elsewhere.
-            Err(RecordError::Newer(_)) => {}
+            Ok(Some((parsed, length))) => {
+                if parsed.lost_lines || parsed.good_bytes != length {
+                    complete = false;
+                }
+                reads.push(JournalRead { name, path, parsed });
+            }
+            Ok(None) | Err(RecordError::Newer(_)) => complete = false,
             Err(RecordError::Damaged(_)) => {
+                complete = false;
                 let _ = std::fs::rename(&path, path.with_extension("unreadable"));
             }
         }
     }
+    (reads, complete)
+}
+
+fn load_journals(dir: &Path, record: &mut SessionRecord, progress: &mut Progress, not_merged: &[String]) -> (HashMap<String, RestoredEdits>, u64, bool) {
+    let folder = dir.join(JOURNALS);
+    let mut journals = HashMap::new();
+    let (names, aside) = went_back::names_in(&folder);
+    let mut read_total = 0u64;
+    let (reads, scan_complete) = read_initial_journals(&folder, names, not_merged, &mut read_total);
     let mut taken_tabs: Vec<bool> = record.tabs.iter().map(|_| false).collect();
     // First everything a tab names, so a tab on the same file can't take what another has claimed.
     let mut unclaimed = Vec::new();
@@ -1391,7 +1384,7 @@ fn load_journals(dir: &Path, record: &mut SessionRecord, progress: &mut Progress
             tab.notice = Some(FileNotice::EditsUnreadable);
         }
     }
-    journals
+    (journals, read_total, scan_complete)
 }
 
 /// A journal has its tab. If it was saved away, it's stale and goes. If any of it couldn't be used, a copy is kept and what's left is written clean.

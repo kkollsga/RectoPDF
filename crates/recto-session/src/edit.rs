@@ -8,17 +8,20 @@
 //!
 //! **What's on disk.** With a journal, each thing asked for is noted as a [`JournalOp`] for the writer to append, and replaying those through these same checked calls brings the whole list back, history and authors included, ending exactly where the live list is, as the same caps apply on the way.
 
-use crate::record::{AddedRecord, AuthorName, EditsRecord, EditsSummary, EntryRecord, FileRecord, JournalOp, PathField, RecordError, SlotRun, StepRecord};
+use crate::record::{AddedRecord, AuthorName, EditsRecord, EditsSummary, EntryRecord, FileRecord, JournalOp, PathField, RecordError};
 use instances::{Instances, RestoredSlots};
-use marks::{MarkChange, MarkOp, MarkRefusal, MarkStep, Marks};
+use marks::{MarkChange, MarkOp, MarkRefusal, Marks};
 use recto_platform::FileStamp;
 use std::path::{Path, PathBuf};
+use step::{Step, runs_of, slots_of};
 
 pub mod identity;
 pub mod instances;
 pub mod marks;
 pub mod matcher;
+pub mod multi;
 pub mod rebase;
+mod step;
 
 /// Most pages one edited document may have.
 pub const MAX_PAGES: usize = 200_000;
@@ -73,6 +76,8 @@ pub enum EditError {
     NoSuchHighlight,
     /// The document holds as many unsaved highlights as it may.
     TooManyHighlights,
+    /// Copied and duplicated pages attached to this document reached the 64 MiB managed-source limit.
+    ManagedSourcesTooLarge,
 }
 
 impl EditError {
@@ -86,6 +91,7 @@ impl EditError {
             Self::HistoryFull => "history_full",
             Self::NoSuchHighlight => "no_such_highlight",
             Self::TooManyHighlights => "too_many_highlights",
+            Self::ManagedSourcesTooLarge => "managed_sources_too_large",
         }
     }
 
@@ -98,141 +104,12 @@ impl EditError {
             Self::SourceChanged => "That PDF has changed since it was added, so it can't be added again.",
             Self::NoSuchHighlight => "No highlight made in this tab, and not yet saved, has that number.",
             Self::TooManyHighlights => "This document has as many unsaved highlights as it can hold. Save, and then go on.",
+            Self::ManagedSourcesTooLarge => "This document has reached the 64 MiB limit for copied and duplicated pages. Save first, and then go on.",
             Self::HistoryFull => {
                 "The undo history is full, and this edit would push the user's own steps out of it, so it wasn't made. Ask them to save or to undo, which makes room."
             }
         }
     }
-}
-
-/// A step and how to reverse it. Each direction of undo and redo produces the other.
-#[derive(Clone, Debug, PartialEq, Eq)]
-enum Step {
-    Rotate {
-        start: u32,
-        len: u32,
-        quarter_turns: u8,
-    },
-    Move {
-        start: u32,
-        len: u32,
-        to: u32,
-    },
-    Remove {
-        start: u32,
-        len: u32,
-    },
-    Restore {
-        start: u32,
-        restored: Box<RestoredSlots>,
-    },
-    /// A highlight added or taken away, which no page step depends on (see [`marks`]).
-    Mark(Box<MarkStep>),
-}
-
-impl Step {
-    fn to_record(&self) -> StepRecord {
-        match self {
-            Self::Rotate { start, len, quarter_turns } => StepRecord::Rotate {
-                start: *start,
-                len: *len,
-                quarter_turns: *quarter_turns,
-            },
-            Self::Move { start, len, to } => StepRecord::Move {
-                start: *start,
-                len: *len,
-                to: *to,
-            },
-            Self::Remove { start, len } => StepRecord::Remove { start: *start, len: *len },
-            Self::Restore { start, restored } => StepRecord::Restore {
-                start: *start,
-                runs: runs_of(&restored.slots),
-                instances: restored.instances.as_deref().map(instances::runs_of).unwrap_or_default(),
-            },
-            Self::Mark(step) => StepRecord::Mark(step.to_record()),
-        }
-    }
-
-    /// From a record already checked by `validate_edits`, whose runs have been counted.
-    fn from_record(record: &StepRecord) -> Self {
-        match record {
-            StepRecord::Rotate { start, len, quarter_turns } => Self::Rotate {
-                start: *start,
-                len: *len,
-                quarter_turns: *quarter_turns,
-            },
-            StepRecord::Move { start, len, to } => Self::Move {
-                start: *start,
-                len: *len,
-                to: *to,
-            },
-            StepRecord::Remove { start, len } => Self::Remove { start: *start, len: *len },
-            StepRecord::Restore { start, runs, instances } => Self::Restore {
-                start: *start,
-                restored: Box::new(RestoredSlots::new(
-                    slots_of(runs).into_boxed_slice(),
-                    (!instances.is_empty()).then(|| instances::ids_of(instances).into_boxed_slice()),
-                )),
-            },
-            StepRecord::Mark(step) => Self::Mark(Box::new(MarkStep::from_record(step))),
-        }
-    }
-
-    /// What its inverse would hold beyond its own size.
-    fn uses_source(&self, source: u16) -> bool {
-        match self {
-            Self::Restore { restored, .. } => restored.slots.iter().any(|slot| slot.source == source),
-            // A highlight on a page of the tab's own file needs nothing kept: a save moves it onto the page's new number (`marks::saved`).
-            Self::Mark(step) => source != 0 && step.adds().iter().any(|mark| mark.source == source),
-            _ => false,
-        }
-    }
-
-    /// What its inverse would hold, given the highlights it would act on: a highlight's removal holds the highlights it takes (review of R4.3,
-    /// should-fix 1: without them an agent's large removal was under-asked of, and could push the owner's oldest steps out).
-    fn inverse_held_bytes(&self, marks: &Marks, has_instances: bool) -> usize {
-        match self {
-            Self::Remove { len, .. } => {
-                size_of::<RestoredSlots>() + *len as usize * (size_of::<PageSlot>() + usize::from(has_instances) * size_of::<instances::PageInstanceId>())
-            }
-            Self::Mark(step) => step.inverse_held_bytes(marks),
-            _ => 0,
-        }
-    }
-
-    /// What it holds beyond its own size.
-    fn held_bytes(&self) -> usize {
-        match self {
-            Self::Restore { restored, .. } => restored.held_bytes(),
-            Self::Mark(step) => step.held_bytes(),
-            _ => 0,
-        }
-    }
-}
-
-/// Pages as runs: a long document with one page turned is three of them, whatever its length.
-fn runs_of(slots: &[PageSlot]) -> Vec<SlotRun> {
-    let mut runs: Vec<SlotRun> = Vec::new();
-    for slot in slots {
-        match runs.last_mut() {
-            Some(run) if run.0 == slot.source && run.3 == slot.quarter_turns && run.1 + run.2 == slot.page => run.2 += 1,
-            _ => runs.push(SlotRun(slot.source, slot.page, 1, slot.quarter_turns)),
-        }
-    }
-    runs
-}
-
-/// The pages of runs that have been counted.
-fn slots_of(runs: &[SlotRun]) -> Vec<PageSlot> {
-    runs.iter()
-        .flat_map(|run| {
-            (0..run.2).map(move |at| PageSlot {
-                source: run.0,
-                page: run.1 + at,
-                quarter_turns: run.3,
-            })
-        })
-        .collect()
 }
 
 /// A step and who made it. The inverse of a step keeps its author, so an undone step is still whoever's it was.
@@ -257,6 +134,10 @@ pub struct AddedSource {
     pub protected: bool,
     /// A copy kept for a save holds only these pages of the file as it was, in this order (owner, 2026-11-07: undoing a delete past a Save keeps only the removed pages). The save's rebase moves the history's page numbers onto it and drops this. `None` for a whole file.
     pub holds: Option<Box<[u32]>>,
+    /// Synthetic blank page of exact centipoint dimensions `(w, h)`, materialized on demand when rendered or saved.
+    pub blank: Option<multi::BlankSize>,
+    /// Private managed package created by page copy/paste or duplicate (bounded by [`multi::MAX_MANAGED_SOURCE_BYTES`]).
+    pub managed: bool,
 }
 
 /// What came of a save, for a list that goes on.
@@ -347,6 +228,8 @@ impl AddedSource {
             kept: self.kept,
             protected: self.protected,
             holds: self.holds.as_ref().map(|holds| holds.to_vec()),
+            blank: self.blank,
+            managed: self.managed,
         }
     }
 
@@ -366,6 +249,8 @@ impl AddedSource {
             kept: record.kept,
             protected: record.protected,
             holds,
+            blank: record.blank,
+            managed: record.managed,
         })
     }
 }
@@ -542,6 +427,19 @@ impl PageEdits {
                         }
                     }
                 }
+                Step::Multi(multi) => {
+                    if let multi::MultiStep::RestoreRuns { runs } = &**multi
+                        && let Some(inst) = slot_instances.as_deref_mut()
+                    {
+                        for (_, restored) in runs {
+                            if let Some(ids) = restored.instances.as_deref() {
+                                for id in ids {
+                                    inst.count_past(*id);
+                                }
+                            }
+                        }
+                    }
+                }
                 _ => {}
             }
         }
@@ -687,6 +585,18 @@ impl PageEdits {
                 if !crate::record::added_fits(added) {
                     return Err(EditError::OutOfRange);
                 }
+                if added.managed {
+                    let current_managed: u64 = self
+                        .added
+                        .iter()
+                        .filter(|a| a.managed)
+                        .map(|a| a.stamp.map_or(0, |s| s.size))
+                        .fold(0u64, u64::saturating_add);
+                    let added_bytes = added.file.map_or(u64::MAX, |f| f.size);
+                    if current_managed.saturating_add(added_bytes) > multi::MAX_MANAGED_SOURCE_BYTES {
+                        return Err(EditError::ManagedSourcesTooLarge);
+                    }
+                }
                 self.added.push(AddedSource::from_record(added).ok_or(EditError::OutOfRange)?);
                 Ok(())
             }
@@ -694,6 +604,11 @@ impl PageEdits {
                 let (change, by) = op.change();
                 self.acting = by.into();
                 self.mark(change)
+            }
+            JournalOp::Multi(op) => multi::apply_op(self, op),
+            JournalOp::Blank(at, w, h, by) => {
+                self.acting = (*by).into();
+                multi::insert_blank(self, *at, multi::BlankSize(*w, *h))
             }
             JournalOp::Undo => self.undo().then_some(()).ok_or(EditError::OutOfRange),
             JournalOp::Redo => self.redo().then_some(()).ok_or(EditError::OutOfRange),
@@ -732,10 +647,13 @@ impl PageEdits {
                 quarter_turns: 0,
             })
             .collect();
-        self.commit(Step::Restore {
-            start: at,
-            restored: Box::new(RestoredSlots::new(slots, None)),
-        })
+        self.commit(
+            Step::Restore {
+                start: at,
+                restored: Box::new(RestoredSlots::new(slots, None)),
+            },
+            None,
+        )
     }
 
     pub fn slots(&self) -> &[PageSlot] {
@@ -852,17 +770,22 @@ impl PageEdits {
 
     /// **The file's pages the history can put back,** ascending: what a copy kept for a save has to hold, and all it holds. Bounded by the history, which is capped.
     pub fn own_pages_needed(&self) -> Vec<u32> {
-        let mut pages: Vec<u32> = self
-            .history
-            .undo
-            .iter()
-            .chain(&self.history.redo)
-            .filter_map(|entry| match &entry.step {
-                Step::Restore { restored, .. } => Some(restored.slots.iter().filter(|slot| slot.source == 0).map(|slot| slot.page)),
-                _ => None,
-            })
-            .flatten()
-            .collect();
+        let mut pages: Vec<u32> = Vec::new();
+        for entry in self.history.undo.iter().chain(&self.history.redo) {
+            match &entry.step {
+                Step::Restore { restored, .. } => {
+                    pages.extend(restored.slots.iter().filter(|slot| slot.source == 0).map(|slot| slot.page));
+                }
+                Step::Multi(multi) => {
+                    if let multi::MultiStep::RestoreRuns { runs } = &**multi {
+                        for (_, restored) in runs {
+                            pages.extend(restored.slots.iter().filter(|slot| slot.source == 0).map(|slot| slot.page));
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
         pages.sort_unstable();
         pages.dedup();
         pages
@@ -916,18 +839,29 @@ impl PageEdits {
                 // A copy of only some pages has them at its own numbers: each step's page goes to where it is there. One it doesn't hold can't be put back, so it rolls off, with what's older.
                 holds = self.added.last_mut().and_then(|kept| kept.holds.take());
                 let mut missing = false;
+                let mut remap_slots = |slots: &mut [PageSlot]| {
+                    for slot in slots.iter_mut().filter(|slot| slot.source == 0) {
+                        match holds.as_deref().map(|holds| holds.binary_search(&slot.page)) {
+                            None => slot.source = source,
+                            Some(Ok(at)) => {
+                                slot.source = source;
+                                slot.page = u32::try_from(at).unwrap_or(u32::MAX);
+                            }
+                            Some(Err(_)) => missing = true,
+                        }
+                    }
+                };
                 for entry in self.history.undo.iter_mut().chain(&mut self.history.redo) {
-                    if let Step::Restore { restored, .. } = &mut entry.step {
-                        for slot in restored.slots.iter_mut().filter(|slot| slot.source == 0) {
-                            match holds.as_deref().map(|holds| holds.binary_search(&slot.page)) {
-                                None => slot.source = source,
-                                Some(Ok(at)) => {
-                                    slot.source = source;
-                                    slot.page = u32::try_from(at).unwrap_or(u32::MAX);
+                    match &mut entry.step {
+                        Step::Restore { restored, .. } => remap_slots(&mut restored.slots),
+                        Step::Multi(multi) => {
+                            if let multi::MultiStep::RestoreRuns { runs } = &mut **multi {
+                                for (_, restored) in runs {
+                                    remap_slots(&mut restored.slots);
                                 }
-                                Some(Err(_)) => missing = true,
                             }
                         }
+                        _ => {}
                     }
                 }
                 if missing {
@@ -1035,6 +969,13 @@ impl PageEdits {
         for entry in self.history.undo.iter().chain(&self.history.redo) {
             match &entry.step {
                 Step::Restore { restored, .. } => restored.slots.iter().for_each(|slot| note(slot.source)),
+                Step::Multi(multi) => {
+                    if let multi::MultiStep::RestoreRuns { runs } = &**multi {
+                        for (_, restored) in runs {
+                            restored.slots.iter().for_each(|slot| note(slot.source));
+                        }
+                    }
+                }
                 Step::Mark(step) => step.adds().iter().for_each(|mark| note(mark.source)),
                 _ => {}
             }
@@ -1060,6 +1001,13 @@ impl PageEdits {
         for entry in self.history.undo.iter_mut().chain(&mut self.history.redo) {
             match &mut entry.step {
                 Step::Restore { restored, .. } => restored.slots.iter_mut().for_each(|slot| renumber(&mut slot.source)),
+                Step::Multi(multi) => {
+                    if let multi::MultiStep::RestoreRuns { runs } = &mut **multi {
+                        for (_, restored) in runs {
+                            restored.slots.iter_mut().for_each(|slot| renumber(&mut slot.source));
+                        }
+                    }
+                }
                 Step::Mark(step) => step.adds_mut().iter_mut().for_each(|mark| renumber(&mut mark.source)),
                 _ => {}
             }
@@ -1097,11 +1045,14 @@ impl PageEdits {
         if turns == 0 {
             return Ok(());
         }
-        self.commit(Step::Rotate {
-            start,
-            len,
-            quarter_turns: turns,
-        })
+        self.commit(
+            Step::Rotate {
+                start,
+                len,
+                quarter_turns: turns,
+            },
+            None,
+        )
     }
 
     /// Moves a run of pages so its first page ends up at position `to` in the resulting order.
@@ -1114,7 +1065,7 @@ impl PageEdits {
         if start == to {
             return Ok(());
         }
-        self.commit(Step::Move { start, len, to })
+        self.commit(Step::Move { start, len, to }, None)
     }
 
     /// Deletes a run of pages. A document can't lose its last page.
@@ -1123,7 +1074,7 @@ impl PageEdits {
         if len >= self.len() {
             return Err(EditError::LastPage);
         }
-        self.commit(Step::Remove { start, len })
+        self.commit(Step::Remove { start, len }, None)
     }
 
     /// Adds a highlight to a page, or takes one made as an edit away: a step like any other, the acting author's.
@@ -1154,7 +1105,7 @@ impl PageEdits {
             MarkRefusal::TooMany => EditError::TooManyHighlights,
             MarkRefusal::Unsound => EditError::OutOfRange,
         })?;
-        self.commit(Step::Mark(Box::new(step)))
+        self.commit(Step::Mark(Box::new(step)), None)
     }
 
     /// The highlights made as edits, unsaved.
@@ -1184,10 +1135,13 @@ impl PageEdits {
                 quarter_turns: 0,
             })
             .collect();
-        let committed = self.commit(Step::Restore {
-            start: at,
-            restored: Box::new(RestoredSlots::new(slots, None)),
-        });
+        let committed = self.commit(
+            Step::Restore {
+                start: at,
+                restored: Box::new(RestoredSlots::new(slots, None)),
+            },
+            None,
+        );
         // A refused insert leaves nothing behind: the file it would have added isn't one of the list's, nor in its journal, so it neither counts towards the limit on files nor takes a number the next one should have.
         if committed.is_err() && self.added.len() > sources_before {
             self.added.truncate(sources_before);
@@ -1202,10 +1156,8 @@ impl PageEdits {
     /// [`Self::undo`], or says it would push the owner's steps out of the history. An undo can hold more than the step did: undoing an insert holds its pages.
     pub fn try_undo(&mut self) -> Result<bool, EditError> {
         let Some(top) = self.history.undo.last() else { return Ok(false) };
-        if let Step::Restore { restored, .. } = &top.step
-            && restored.instances.is_none()
-            && self.instances.as_deref().is_some_and(|inst| !inst.can_alloc(restored.slots.len()))
-        {
+        let legacy = top.step.legacy_restore_slots();
+        if legacy > 0 && self.instances.as_deref().is_some_and(|inst| !inst.can_alloc(legacy)) {
             return Err(EditError::TooManyPages);
         }
         let bytes = self.history.bytes - top.step.held_bytes() + top.step.inverse_held_bytes(&self.marks, self.instances.is_some());
@@ -1218,10 +1170,8 @@ impl PageEdits {
     /// [`Self::redo`], with the same check.
     pub fn try_redo(&mut self) -> Result<bool, EditError> {
         let Some(top) = self.history.redo.last() else { return Ok(false) };
-        if let Step::Restore { restored, .. } = &top.step
-            && restored.instances.is_none()
-            && self.instances.as_deref().is_some_and(|inst| !inst.can_alloc(restored.slots.len()))
-        {
+        let legacy = top.step.legacy_restore_slots();
+        if legacy > 0 && self.instances.as_deref().is_some_and(|inst| !inst.can_alloc(legacy)) {
             return Err(EditError::TooManyPages);
         }
         let bytes = self.history.bytes - top.step.held_bytes() + top.step.inverse_held_bytes(&self.marks, self.instances.is_some());
@@ -1233,14 +1183,11 @@ impl PageEdits {
 
     /// Reverses the last step. Returns false with nothing left to undo (or if a legacy restore cannot allocate instance IDs).
     pub fn undo(&mut self) -> bool {
-        if let Some(Entry {
-            step: Step::Restore { restored, .. },
-            ..
-        }) = self.history.undo.last()
-            && restored.instances.is_none()
-            && self.instances.as_deref().is_some_and(|inst| !inst.can_alloc(restored.slots.len()))
-        {
-            return false;
+        if let Some(top) = self.history.undo.last() {
+            let legacy = top.step.legacy_restore_slots();
+            if legacy > 0 && self.instances.as_deref().is_some_and(|inst| !inst.can_alloc(legacy)) {
+                return false;
+            }
         }
         let Some(Entry { step, by }) = self.history.undo.pop() else { return false };
         self.note(|| JournalOp::Undo);
@@ -1255,14 +1202,11 @@ impl PageEdits {
 
     /// Repeats the last undone step. Returns false with nothing left to redo (or if a legacy restore cannot allocate instance IDs).
     pub fn redo(&mut self) -> bool {
-        if let Some(Entry {
-            step: Step::Restore { restored, .. },
-            ..
-        }) = self.history.redo.last()
-            && restored.instances.is_none()
-            && self.instances.as_deref().is_some_and(|inst| !inst.can_alloc(restored.slots.len()))
-        {
-            return false;
+        if let Some(top) = self.history.redo.last() {
+            let legacy = top.step.legacy_restore_slots();
+            if legacy > 0 && self.instances.as_deref().is_some_and(|inst| !inst.can_alloc(legacy)) {
+                return false;
+            }
         }
         let Some(Entry { step, by }) = self.history.redo.pop() else { return false };
         self.note(|| JournalOp::Redo);
@@ -1294,7 +1238,7 @@ impl PageEdits {
         false
     }
 
-    fn commit(&mut self, step: Step) -> Result<(), EditError> {
+    fn commit(&mut self, step: Step, blank: Option<multi::BlankSize>) -> Result<(), EditError> {
         let will_materialize = self.instances.is_none()
             && match &step {
                 Step::Mark(mark_step) => mark_step.adds().iter().any(|mark| mark.instance.is_some()),
@@ -1302,12 +1246,18 @@ impl PageEdits {
                 Step::Remove { start, len } => instances::deletes_legacy_marked_slot(self, *start, *len) || instances::has_duplicate_origins(&self.slots),
                 Step::Move { .. } => instances::has_duplicate_origins(&self.slots),
                 Step::Rotate { .. } => false,
+                Step::Multi(multi) => match &**multi {
+                    multi::MultiStep::Delete { runs } => instances::deletes_legacy_marked_runs(self, runs) || instances::has_duplicate_origins(&self.slots),
+                    multi::MultiStep::Move { .. } | multi::MultiStep::Scatter { .. } | multi::MultiStep::RestoreRuns { .. } => {
+                        instances::has_duplicate_origins(&self.slots)
+                    }
+                    multi::MultiStep::Rotate { .. } => false,
+                },
             };
         let reserved_legacy = instances::legacy_restore_slots(self);
-        if let Step::Restore { restored, .. } = &step
-            && restored.instances.is_none()
-        {
-            let needed = restored.slots.len().saturating_add(reserved_legacy);
+        let step_alloc = step.legacy_restore_slots();
+        if step_alloc > 0 {
+            let needed = step_alloc.saturating_add(reserved_legacy);
             let ok = match self.instances.as_deref() {
                 Some(inst) => inst.can_alloc(needed),
                 None if will_materialize => self.slots.len().saturating_add(needed) <= instances::MAX_INSTANCE_ID as usize,
@@ -1332,19 +1282,32 @@ impl PageEdits {
             instances::ensure(self);
         }
         let by: AuthorName = self.acting.into();
-        match &step {
-            Step::Rotate { start, len, quarter_turns } => self.note(|| JournalOp::Rotate(*start, *len, *quarter_turns, by)),
-            Step::Move { start, len, to } => self.note(|| JournalOp::Move(*start, *len, *to, by)),
-            Step::Remove { start, len } => self.note(|| JournalOp::Delete(*start, *len, by)),
+        match (&step, blank) {
+            (Step::Rotate { start, len, quarter_turns }, _) => self.note(|| JournalOp::Rotate(*start, *len, *quarter_turns, by)),
+            (Step::Move { start, len, to }, _) => self.note(|| JournalOp::Move(*start, *len, *to, by)),
+            (Step::Remove { start, len }, _) => self.note(|| JournalOp::Delete(*start, *len, by)),
+            (Step::Restore { start, .. }, Some(size)) => self.note(|| JournalOp::Blank(*start, size.0, size.1, by)),
             // Only ever a PDF being added: all of it, from its first page.
-            Step::Restore { start, restored } => {
+            (Step::Restore { start, restored }, None) => {
                 let (source, count) = (
                     restored.slots.first().map_or(0, |slot| slot.source),
                     u32::try_from(restored.slots.len()).unwrap_or(0),
                 );
                 self.note(|| JournalOp::Insert(*start, source, count, by));
             }
-            Step::Mark(step) => self.note(|| JournalOp::Mark(MarkOp::of(step, by))),
+            (Step::Mark(step), _) => self.note(|| JournalOp::Mark(MarkOp::of(step, by))),
+            (Step::Multi(multi), _) => match &**multi {
+                multi::MultiStep::Rotate { runs, quarter_turns } => {
+                    self.note(|| JournalOp::Multi(multi::MultiOp::Rotate(runs.to_vec(), *quarter_turns, by)));
+                }
+                multi::MultiStep::Delete { runs } => {
+                    self.note(|| JournalOp::Multi(multi::MultiOp::Delete(runs.to_vec(), by)));
+                }
+                multi::MultiStep::Move { from, to } => {
+                    self.note(|| JournalOp::Multi(multi::MultiOp::Move(from.to_vec(), *to, by)));
+                }
+                multi::MultiStep::RestoreRuns { .. } | multi::MultiStep::Scatter { .. } => {}
+            },
         }
         let inverse = self.apply(step);
         self.history.bytes += inverse.held_bytes();
@@ -1378,7 +1341,7 @@ impl PageEdits {
             dropped_instanced_restore |= matches!(
                 &dropped.step,
                 Step::Restore { restored, .. } if restored.instances.is_some()
-            );
+            ) || matches!(&dropped.step, Step::Multi(multi) if multi.has_instanced_restore());
             self.history.bytes -= dropped.step.held_bytes();
             self.history.dropped = true;
             self.history.owner_dropped |= dropped.by == Author::Owner;
@@ -1388,7 +1351,7 @@ impl PageEdits {
             dropped_instanced_restore |= matches!(
                 &dropped.step,
                 Step::Restore { restored, .. } if restored.instances.is_some()
-            );
+            ) || matches!(&dropped.step, Step::Multi(multi) if multi.has_instanced_restore());
             self.history.bytes -= dropped.step.held_bytes();
         }
         if dropped_instanced_restore {
@@ -1469,6 +1432,7 @@ impl PageEdits {
                 Step::Remove { start, len }
             }
             Step::Mark(step) => Step::Mark(Box::new(self.marks.apply(*step))),
+            Step::Multi(step) => Step::Multi(Box::new(multi::apply(self, *step))),
         };
         identity::note(self, &inverse);
         inverse
@@ -1499,6 +1463,8 @@ impl PageEdits {
             kept: false,
             protected,
             holds: None,
+            blank: None,
+            managed: false,
         };
         self.note(|| JournalOp::AddSource(added.to_record()));
         self.added.push(added);
@@ -1509,6 +1475,7 @@ impl PageEdits {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::record::SlotRun;
 
     std::thread_local! {
         /// Looks along the whole document, on this thread, for tests that count them.
@@ -2055,6 +2022,8 @@ mod tests {
             kept: false,
             protected: false,
             holds: None,
+            blank: None,
+            managed: false,
         };
         let (agent, owner) = (AuthorName::Agent, AuthorName::Owner);
         let ops = vec![

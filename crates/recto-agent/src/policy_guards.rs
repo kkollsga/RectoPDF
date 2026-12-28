@@ -441,12 +441,27 @@ pub(crate) fn every_command() -> Vec<Command> {
             path: "/d/b.pdf".into(),
             at: 1,
         }),
+        Command::from(crate::commands::edit_pages::PageBlank { tab: tab(), at: 1 }),
+        Command::from(crate::commands::edit_pages::PageCopy { tab: tab(), pages: "1".into() }),
+        Command::from(crate::commands::edit_pages::PagePaste {
+            tab: tab(),
+            from: "pg-00000000-00000001".into(),
+            at: 1,
+        }),
+        Command::from(crate::commands::edit_pages::PageDuplicate {
+            tab: tab(),
+            pages: "1".into(),
+            at: None,
+        }),
         Command::from(crate::commands::editing::Undo { tab: tab() }),
         Command::from(crate::commands::editing::Redo { tab: tab() }),
         Command::from(crate::commands::editing::Discard { tab: tab() }),
         Command::from(crate::commands::editing::ClearHistory { tab: tab() }),
         Command::from(crate::commands::edit_mode::EditMode {
             set: commands::words::OnOff::On,
+        }),
+        Command::from(crate::commands::edit_pages::EditTool {
+            tool: recto_session::EditTool::Pages,
         }),
         Command::from(crate::commands::contents::ContentsFold { entry: 0, tab: tab() }),
         Command::from(crate::commands::contents::ContentsShow {

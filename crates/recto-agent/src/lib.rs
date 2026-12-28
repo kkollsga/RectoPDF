@@ -37,6 +37,7 @@ pub mod linking;
 mod loader;
 mod locating;
 mod open_at;
+pub mod page_clipboard;
 pub mod print;
 pub mod quiet_files;
 mod reading;
@@ -233,9 +234,9 @@ pub fn with_acted_tab(mut details: Value, acted: Option<TabId>, result: &Result<
     details
 }
 
-/// Keeps a page range in the log only if it's what a range should be.
+/// Keeps a page range or disjoint page selection (e.g. `4`, `4-6`, `2,4-6,9`) in the log only if it's well-formed.
 pub(crate) fn clean_range(text: &str) -> &str {
-    if text.len() <= 24 && text.bytes().all(|b| b.is_ascii_digit() || b == b'-') {
+    if !text.is_empty() && text.len() <= 64 && text.bytes().all(|b| b.is_ascii_digit() || b == b'-' || b == b',') {
         text
     } else {
         "?"
@@ -485,6 +486,11 @@ pub trait SessionAccess {
     fn clipboard(&self, _actor: Actor) -> Option<&dyn clipboard::ClipboardSink> {
         None
     }
+    /// **Session-scoped bounded page clipboard** ([`page_clipboard::PageClipboard`]): isolated per actor (`Person` vs `Agent`) for `page copy`, `page paste`,
+    /// and `page duplicate`.
+    fn page_clipboard(&self) -> Option<&page_clipboard::PageClipboard> {
+        None
+    }
 }
 
 impl<L: DocLoader + Clone> SessionAccess for Mutex<Session<L>> {
@@ -689,10 +695,16 @@ fn describe_source(data: &mut Value, page: u32, source: &PageSource) {
     }
 }
 
-/// A file's name, made safe to pass on. It's still only what the file is called.
+/// A file's name, made safe to pass on. Private managed clipboard/duplicate packages and synthetic blank PDFs
+/// are labelled generically so internal basenames never leak across `edits`, `search`, `index`, or error messages.
 pub(crate) fn file_label(path: &Path) -> String {
-    path.file_name()
-        .map_or_else(String::new, |name| recto_core::clean_line(&name.to_string_lossy()))
+    match path.file_name().and_then(|name| name.to_str()) {
+        Some(name) if recto_session::record::is_managed_name(name) => COPIED_LABEL.to_string(),
+        Some(name) if recto_core::blank::is_blank_file_name(name) => "blank page".to_string(),
+        _ => path
+            .file_name()
+            .map_or_else(String::new, |name| recto_core::clean_line(&name.to_string_lossy())),
+    }
 }
 
 /// The refusal when a file has changed under the page numbers that were recorded from it.
@@ -706,9 +718,20 @@ fn source_changed(path: &Path) -> AgentError {
     error
 }
 
+/// Materializes a synthetic blank page's deterministic PDF on disk so readers/renderers can open `source.path`.
+pub(crate) fn resolve_page_source(source: &mut PageSource) -> Result<(), AgentError> {
+    if let Some(size) = source.blank_size {
+        let [w, h] = size.to_pt();
+        source.path = recto_core::blank::materialize_blank(w, h)
+            .map_err(|_| AgentError::new(Code::WRITE_FAILED, "RectoPDF couldn't prepare the blank page for reading.", exit::FAILED))?;
+        source.expected = None;
+    }
+    Ok(())
+}
+
 /// Finds a tab's page as things stand now, edits included. Refuses if its file isn't the one the page's number is about.
 fn locate<A: SessionAccess>(access: &A, tab: &TabRef, page: u32) -> Result<(TabId, u32, PageSource), AgentError> {
-    let (id, position, source) = access.with(|s| {
+    let (id, position, mut source) = access.with(|s| {
         let id = select(s, tab)?;
         let position = page.checked_sub(1).ok_or_else(no_such_page)?;
         let source = s.page_source(id, position).ok_or_else(no_such_page)?;
@@ -717,6 +740,7 @@ fn locate<A: SessionAccess>(access: &A, tab: &TabRef, page: u32) -> Result<(TabI
     if !source.is_current() {
         return Err(source_changed(&source.path));
     }
+    resolve_page_source(&mut source)?;
     Ok((id, position, source))
 }
 
@@ -868,9 +892,54 @@ fn quarter_turns(degrees: i32) -> Result<i32, AgentError> {
     Ok(degrees / 90)
 }
 
-/// `page 3` or `pages 4-6`, as it was asked for, which `parse_pages` has already held to digits, with a verb that agrees if one's wanted.
+/// Parses one or more comma-separated page numbers or ranges (`4`, `4-6`, `2,4-6,9`) into ascending,
+/// non-overlapping zero-based `(start, len)` runs. Rejects duplicates, overlaps, zero, reversed ranges,
+/// and lists longer than [`recto_session::edit::multi::MAX_MULTI_RUNS`].
+pub(crate) fn parse_page_runs(pages: &str) -> Result<Vec<(u32, u32)>, AgentError> {
+    let bad = || {
+        AgentError::new(
+            Code::BAD_PAGES,
+            "Pages are one number, a range, or comma-separated ranges, such as 4, 4-6, or 2,4-6,9.",
+            exit::FAILED,
+        )
+        .then("Write them as 4, 4-6, or 2,4-6,9, counting from 1 without repeats.")
+    };
+    if pages.is_empty() {
+        return Err(bad());
+    }
+    let mut parsed: Vec<(u32, u32)> = Vec::new();
+    for part in pages.split(',') {
+        if parsed.len() >= recto_session::edit::multi::MAX_MULTI_RUNS {
+            return Err(bad());
+        }
+        let (start, len) = parse_pages(part, false).map_err(|_| bad())?;
+        parsed.push((start, len));
+    }
+    parsed.sort_unstable_by_key(|&(start, _)| start);
+    let mut merged: Vec<(u32, u32)> = Vec::with_capacity(parsed.len());
+    for (start, len) in parsed {
+        if let Some(last) = merged.last_mut() {
+            let last_end = u64::from(last.0) + u64::from(last.1);
+            if u64::from(start) < last_end {
+                return Err(bad());
+            }
+            if u64::from(start) == last_end {
+                last.1 = last.1.checked_add(len).ok_or_else(bad)?;
+                continue;
+            }
+        }
+        merged.push((start, len));
+    }
+    Ok(merged)
+}
+
+/// `page 3` or `pages 4-6` or `pages 2,4-6`, as it was asked for, which `parse_page_runs` has already held to digits, with a verb that agrees if one's wanted.
 fn which_pages(pages: &str, one: &str, many: &str) -> String {
-    let (noun, verb) = if pages.contains('-') { ("Pages", many) } else { ("Page", one) };
+    let (noun, verb) = if pages.contains('-') || pages.contains(',') {
+        ("Pages", many)
+    } else {
+        ("Page", one)
+    };
     let noun = if verb.is_empty() { noun.to_lowercase() } else { noun.to_string() };
     if verb.is_empty() {
         format!("{noun} {pages}")
@@ -946,6 +1015,8 @@ fn edit_state_json<L: DocLoader>(session: &Session<L>, actor: Actor, id: TabId) 
 
 /// What `edits` calls pages from a copy the history keeps of the file as it was before a save.
 pub const KEPT_LABEL: &str = "this file, as it was before a save";
+/// What `edits` calls pages pasted or duplicated from a private managed package (never exposing host temp paths).
+pub const COPIED_LABEL: &str = "copied pages";
 
 /// Most runs `edits` lists, so a hostile edit history can't make an enormous answer.
 const MAX_EDIT_RUNS: usize = 1000;
@@ -976,21 +1047,31 @@ fn edits_json<L: DocLoader>(session: &Session<L>, actor: Actor, id: TabId) -> Va
             slots.next();
             len += 1;
         }
-        let file = match first.source {
-            0 => None,
-            // A copy the history keeps is in the app's own folder: no level sees where, only what it is.
-            source => edits
-                .added_sources()
-                .get(usize::from(source) - 1)
-                .map(|added| if added.kept { KEPT_LABEL.to_string() } else { file_label(&added.path) }),
-        };
-        runs.push(json!({
+        let added_info = (first.source != 0).then(|| edits.added_sources().get(usize::from(first.source) - 1)).flatten();
+        let blank_size = added_info.and_then(|added| added.blank);
+        let file = added_info.and_then(|added| {
+            if added.blank.is_some() {
+                None
+            } else if added.kept {
+                Some(KEPT_LABEL.to_string())
+            } else if added.managed {
+                Some(COPIED_LABEL.to_string())
+            } else {
+                Some(file_label(&added.path))
+            }
+        });
+        let mut entry = json!({
             "pages": page_span(position + 1, position + len),
             "from_file_pages": page_span(first.page + 1, first.page + len),
             "rotation_degrees": u32::from(first.quarter_turns) * 90,
             "added": first.source != 0,
             "untrusted": { "added_file": file },
-        }));
+        });
+        if let Some(size) = blank_size {
+            entry["blank"] = json!(true);
+            entry["size_pt"] = json!(size.to_pt());
+        }
+        runs.push(entry);
         position += len;
     }
     data["runs"] = json!(runs);

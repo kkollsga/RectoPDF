@@ -717,6 +717,8 @@ fn legacy_checkpoint_with_duplicates_materializes_on_structural_edit() {
             kept: false,
             protected: false,
             holds: None,
+            blank: None,
+            managed: false,
         }],
         undo: Vec::new(),
         redo: Vec::new(),
@@ -777,6 +779,8 @@ fn deleted_legacy_highlight_does_not_resurrect_on_newly_inserted_copy() {
             kept: false,
             protected: false,
             holds: None,
+            blank: None,
+            managed: false,
         }],
         undo: vec![EntryRecord {
             by: AuthorName::Owner,

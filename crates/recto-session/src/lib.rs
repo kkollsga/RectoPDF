@@ -52,6 +52,7 @@ pub use dormancy::Dormancy;
 pub use dormant::Dormant;
 pub use edit::Author;
 use edit::{EditError, PageEdits};
+pub use editing::insert_managed_pdf_with_facts;
 pub use fit::{EditsFit, NoticeSaid, Notices};
 pub use follow::{ContentsFollow, ContentsRowChange, ContentsView, FOLLOW_RESUME_AFTER, FollowMove};
 pub use generated::Generated;
@@ -80,7 +81,7 @@ use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 pub use view::ViewSaid;
-pub use viewing::Viewing;
+pub use viewing::{EditTool, Viewing};
 pub use warm::Warm;
 
 /// Tabs that may keep their contents in memory: the active one plus two recent ones.
@@ -213,11 +214,13 @@ const _: () = {
 /// A trail stop's page, and which file, file page, and logical instance that was, if any.
 type StopSource = (u32, Option<(u16, u32, Option<edit::instances::PageInstanceId>)>);
 
-/// What an edit needs of before it: where the reader's page came from, each trail stop's, and whether the edits fitted the file.
+/// What an edit needs of before it: where the reader's page came from, each trail stop's, whether the edits fitted the file,
+/// and which stack holds the just-applied step's inverse (`Some(false)` = edit/redo -> `undo.last()`, `Some(true)` = undo -> `redo.last()`, `None` = non-step).
 struct Before {
     place: Option<(u16, u32, Option<edit::instances::PageInstanceId>, u32)>,
     stops: Option<Vec<StopSource>>,
     fit: EditsFit,
+    deleted_from_redo: Option<bool>,
 }
 
 /// Where a page of a tab comes from now.
@@ -232,12 +235,15 @@ pub struct PageSource {
     pub added: bool,
     /// What the file was when its page numbers were recorded, if this page's number depends on that: an added file, or the tab's own file once it's been edited.
     pub expected: Option<Option<FileStamp>>,
+    /// Non-`None` for a synthetic blank page (materialized on demand via `recto_core::blank::materialize_blank`).
+    pub blank_size: Option<edit::multi::BlankSize>,
 }
 
 impl PageSource {
     /// Whether the file is still the one the page number is about, by [`recorded_version_is_current`]. A file that's gone isn't.
+    /// Synthetic blank pages are deterministic pure data and are always current.
     pub fn is_current(&self) -> bool {
-        recorded_version_is_current(&self.path, self.expected)
+        self.blank_size.is_some() || recorded_version_is_current(&self.path, self.expected)
     }
 }
 

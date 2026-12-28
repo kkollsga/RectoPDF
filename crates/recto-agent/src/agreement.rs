@@ -211,7 +211,13 @@ fn files_of<A: SessionAccess>(access: &A, tab: &TabRef) -> Result<Vec<(PathBuf, 
         }
         let mut files: Vec<(PathBuf, Option<FileStamp>, bool)> = s.tabs().path_of(id).map(|path| (path, s.tabs().own_stamp(id), false)).into_iter().collect();
         if let Some(edits) = s.lists().get(id) {
-            files.extend(edits.added_sources().iter().map(|added| (added.path.to_path_buf(), added.stamp, true)));
+            files.extend(
+                edits
+                    .added_sources()
+                    .iter()
+                    .filter(|added| added.blank.is_none())
+                    .map(|added| (added.path.to_path_buf(), added.stamp, true)),
+            );
         }
         Ok(files)
     })
@@ -228,8 +234,18 @@ pub fn refusal_for<A: SessionAccess>(access: &A, tab: &TabRef, keys: Option<&cra
 /// A refusal names which file and what differs; nothing's been written.
 pub fn save_refusal(snapshot: &recto_session::SaveSnapshot, keys: Option<&crate::keys::PersonsKeys>) -> Option<AgentError> {
     let own = std::iter::once((&*snapshot.path, snapshot.stamp, false));
-    let added = snapshot.added.iter().map(|added| (&*added.path, added.stamp, true));
+    let added = snapshot
+        .added
+        .iter()
+        .filter(|added| added.blank.is_none())
+        .map(|added| (&*added.path, added.stamp, true));
     refusal_among(own.chain(added), keys)
+}
+
+/// **The gate for standalone page packages (`page copy` / `page duplicate`):** verifies every non-blank source
+/// selected for copying so a parser-disagreeing source can never be copied and laundered into another document.
+pub(crate) fn check_sources<'a>(files: impl Iterator<Item = (&'a Path, Option<FileStamp>, bool)>) -> Option<AgentError> {
+    refusal_among(files, None)
 }
 
 fn refusal_among<'a>(files: impl Iterator<Item = (&'a Path, Option<FileStamp>, bool)>, keys: Option<&crate::keys::PersonsKeys>) -> Option<AgentError> {

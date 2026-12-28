@@ -318,7 +318,7 @@ fn a_hostile_first_line_places_nothing() {
     put(
         &folder(&dir),
         &name,
-        &line(&header_json(|h| h.version = recto_session::record::INSTANCED_JOURNAL_VERSION + 1)),
+        &line(&header_json(|h| h.version = recto_session::record::MULTI_EDIT_JOURNAL_VERSION + 1)),
     );
     let s = survey(&dir, TargetMode::Save).unwrap();
     assert_eq!(plan_of(&s, TargetMode::Save).unwrap_err(), Refusal::Incomplete(Store::Journal));

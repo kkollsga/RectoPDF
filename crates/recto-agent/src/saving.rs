@@ -252,8 +252,33 @@ fn as_said(error: SaveError, request: &SaveRequest<'_>, to: &SaveTo) -> SaveErro
     }
 }
 
+/// Materializes any synthetic blank pages in `added` so the writer receives real `.keptpages` files and stamps.
+fn materialize_added(added: &[recto_session::edit::AddedSource]) -> Result<Vec<(PathBuf, u32, Option<FileStamp>)>, AgentError> {
+    added
+        .iter()
+        .map(|entry| match entry.blank {
+            Some(size) => {
+                let [w, h] = size.to_pt();
+                let path = recto_core::blank::materialize_blank(w, h).map_err(|_| {
+                    AgentError::new(
+                        Code::WRITE_FAILED,
+                        "RectoPDF couldn't prepare the blank page for saving. Nothing was written, and the edits are still here.",
+                        exit::FAILED,
+                    )
+                })?;
+                let stamp = recto_platform::file_stamp(&path).ok();
+                Ok((path, entry.page_count, stamp))
+            }
+            None => Ok((entry.path.to_path_buf(), entry.page_count, entry.stamp)),
+        })
+        .collect()
+}
+
 /// What a save is asked to write, from the tab's snapshot: its pages in order, the PDFs they come from, and its highlights on their pages' positions.
-fn request_parts(snapshot: &recto_session::SaveSnapshot) -> (Vec<PageRef>, Vec<AddedFile<'_>>, Vec<recto_core::save::NewHighlight<'_>>) {
+fn request_parts<'a>(
+    snapshot: &'a recto_session::SaveSnapshot,
+    resolved_added: &'a [(PathBuf, u32, Option<FileStamp>)],
+) -> (Vec<PageRef>, Vec<AddedFile<'a>>, Vec<recto_core::save::NewHighlight<'a>>) {
     let pages = snapshot
         .slots
         .iter()
@@ -263,13 +288,12 @@ fn request_parts(snapshot: &recto_session::SaveSnapshot) -> (Vec<PageRef>, Vec<A
             quarter_turns: slot.quarter_turns,
         })
         .collect();
-    let added = snapshot
-        .added
+    let added = resolved_added
         .iter()
-        .map(|added| AddedFile {
-            path: &added.path,
-            page_count: added.page_count,
-            stamp: added.stamp,
+        .map(|(path, page_count, stamp)| AddedFile {
+            path,
+            page_count: *page_count,
+            stamp: *stamp,
         })
         .collect();
     let highlights = snapshot
@@ -350,7 +374,14 @@ pub fn save<A: SessionAccess>(access: &A, actor: Actor, tab: &TabRef, to: &SaveT
         .as_ref()
         .zip(snapshot.stamp)
         .and_then(|(keys, stamp)| keys.for_identity((stamp.device, stamp.inode)));
-    let (pages, added, highlights) = request_parts(&snapshot);
+    let resolved_added = match materialize_added(&snapshot.added) {
+        Ok(resolved) => resolved,
+        Err(err) => {
+            drop(ending);
+            return Err(err);
+        }
+    };
+    let (pages, added, highlights) = request_parts(&snapshot, &resolved_added);
     let request = SaveRequest {
         path: &snapshot.path,
         stamp: snapshot.stamp,

@@ -6,6 +6,7 @@
 
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 /// How many names it tries before saying so: each taken name is a folder someone left, and past this many something else is wrong.
@@ -44,6 +45,42 @@ impl Drop for FreshDir {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);
     }
+}
+
+/// Process-scoped temporary folders cleaned up on normal process exit via `atexit` (Unix) so static caches
+/// never leak temp directories at shutdown.
+static EXIT_CLEANUP_DIRS: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+#[cfg(unix)]
+extern "C" fn cleanup_process_temp_dirs() {
+    if let Ok(mut dirs) = EXIT_CLEANUP_DIRS.lock() {
+        for dir in dirs.drain(..) {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+}
+
+/// Creates a fresh private directory inside `base` whose path lives for the process and is removed at normal
+/// process exit (never falling back to caller-controlled environment variables).
+pub fn create_process_exit_dir(base: &Path, prefix: &str, suffix: &str) -> io::Result<PathBuf> {
+    let fresh = FreshDir::new_in(base, prefix, suffix)?;
+    let path = fresh.0.clone();
+    std::mem::forget(fresh);
+    let mut guard = EXIT_CLEANUP_DIRS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let first = guard.is_empty();
+    guard.push(path.clone());
+    drop(guard);
+    #[cfg(unix)]
+    if first {
+        // SAFETY: `cleanup_process_temp_dirs` is a plain `extern "C" fn()` with no captures or unwinding.
+        #[allow(unsafe_code)]
+        unsafe {
+            libc::atexit(cleanup_process_temp_dirs);
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = first;
+    Ok(path)
 }
 
 #[cfg(unix)]

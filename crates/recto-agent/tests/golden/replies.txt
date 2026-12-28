@@ -2214,3 +2214,65 @@ null
   refused cmd=find code=bad_limit
 {"cmd":"compare","tabs":"#1,#2,#3,#4,#5,#6,#7,#8,#9"}
   refused cmd=compare code=too_many_panes
+{"cmd":"edit_tool","tool":"pages"}
+  reply {"cmd":"edit_tool","data":{"changed":false,"edit_mode":true,"tool":"pages"},"ok":true,"v":1}
+  events 
+  words "Edit tool was pages already."
+{"cmd":"edit_tool","tool":"text"}
+  reply {"cmd":"edit_tool","data":{"changed":true,"edit_mode":true,"tool":"text"},"ok":true,"v":1}
+  events 
+  words "Edit tool is now text."
+{"cmd":"edit_tool","tool":"brush"}
+  refused cmd=edit_tool code=usage
+{"cmd":"edit_tool","tool":"pages","extra":1}
+  refused cmd=unknown code=bad_command
+{"cmd":"edit_tool"}
+  refused cmd=unknown code=bad_command
+{"cmd":"page_blank","at":1}
+  reply {"cmd":"page_blank","data":{"blank":{"height_pt":792.0,"width_pt":612.0},"can_redo":false,"can_undo":true,"did":"Inserted a blank page at page 1.","edited":true,"file_pages":10,"note":"These edits aren't saved: the file on disk is unchanged until `recto save`. Save only when the user asks.","page":4,"pages":11,"saved":false,"tab":4,"user_edits_undone":false},"ok":true,"v":1}
+  events {"edited":true,"event":"edits_changed","pages":11,"tab":4}
+  words "Inserted a blank page at page 1. 11 pages now, 10 in the file. Unsaved. These edits aren't saved: the file on disk is unchanged until `recto save`. Save only when the user asks."
+{"cmd":"page_blank","tab":"#2","at":3}
+  reply {"cmd":"page_blank","error":{"candidates":[],"code":"no_such_tab","exit":3,"message":"That tab isn't open.","next":"`recto tabs` lists what's open. `recto open <file.pdf>` opens a file."},"ok":false,"v":1}
+  events 
+  words ""
+{"cmd":"page_blank","at":1,"extra":1}
+  refused cmd=unknown code=bad_command
+{"cmd":"page_blank"}
+  refused cmd=unknown code=bad_command
+{"cmd":"page_copy","pages":"1"}
+  reply {"cmd":"page_copy","error":{"candidates":[],"code":"needs_server","exit":6,"message":"This needs the long-running session.","next":"Start the session with `recto serve --background`, then use `recto` without `local`."},"ok":false,"v":1}
+  events 
+  words ""
+{"cmd":"page_copy","tab":"#2","pages":"2,4-6"}
+  reply {"cmd":"page_copy","error":{"candidates":[],"code":"needs_server","exit":6,"message":"This needs the long-running session.","next":"Start the session with `recto serve --background`, then use `recto` without `local`."},"ok":false,"v":1}
+  events 
+  words ""
+{"cmd":"page_copy","pages":"1","extra":1}
+  refused cmd=unknown code=bad_command
+{"cmd":"page_copy"}
+  refused cmd=unknown code=bad_command
+{"cmd":"page_paste","from":"pg-00000000-00000001","at":1}
+  reply {"cmd":"page_paste","error":{"candidates":[],"code":"needs_server","exit":6,"message":"This needs the long-running session.","next":"Start the session with `recto serve --background`, then use `recto` without `local`."},"ok":false,"v":1}
+  events 
+  words ""
+{"cmd":"page_paste","tab":"#2","from":"pg-00000000-00000001","at":3}
+  reply {"cmd":"page_paste","error":{"candidates":[],"code":"no_such_tab","exit":3,"message":"That tab isn't open.","next":"`recto tabs` lists what's open. `recto open <file.pdf>` opens a file."},"ok":false,"v":1}
+  events 
+  words ""
+{"cmd":"page_paste","from":"pg-00000000-00000001","at":1,"extra":1}
+  refused cmd=unknown code=bad_command
+{"cmd":"page_paste","at":1}
+  refused cmd=unknown code=bad_command
+{"cmd":"page_duplicate","pages":"2"}
+  reply {"cmd":"page_duplicate","error":{"candidates":[],"code":"needs_server","exit":6,"message":"This needs the long-running session.","next":"Start the session with `recto serve --background`, then use `recto` without `local`."},"ok":false,"v":1}
+  events 
+  words ""
+{"cmd":"page_duplicate","tab":"#2","pages":"2,4-5","at":1}
+  reply {"cmd":"page_duplicate","error":{"candidates":[],"code":"needs_server","exit":6,"message":"This needs the long-running session.","next":"Start the session with `recto serve --background`, then use `recto` without `local`."},"ok":false,"v":1}
+  events 
+  words ""
+{"cmd":"page_duplicate","pages":"2","extra":1}
+  refused cmd=unknown code=bad_command
+{"cmd":"page_duplicate"}
+  refused cmd=unknown code=bad_command

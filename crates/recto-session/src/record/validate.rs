@@ -53,6 +53,11 @@ fn steps_fit(steps: &[EntryRecord], mut length: u64, file_pages: u32, added: &[A
                     return Err(bad("too many pages"));
                 }
             }
+            StepRecord::Multi(step) => {
+                if !crate::edit::multi::step_record_fits(step, &mut length, file_pages, added) {
+                    return Err(bad("a step out of range"));
+                }
+            }
         }
     }
     Ok(())
@@ -79,11 +84,11 @@ fn validate_instances(edits: &EditsRecord, length: u64) -> Result<(), RecordErro
             .iter()
             .chain(&edits.redo)
             .any(|e| matches!(&e.step, StepRecord::Mark(s) if s.has_instances()));
-    let any_restore_has_instance = edits
-        .undo
-        .iter()
-        .chain(&edits.redo)
-        .any(|e| matches!(&e.step, StepRecord::Restore { instances, .. } if !instances.is_empty()));
+    let any_restore_has_instance = edits.undo.iter().chain(&edits.redo).any(|e| match &e.step {
+        StepRecord::Restore { instances, .. } => !instances.is_empty(),
+        StepRecord::Multi(crate::edit::multi::MultiStepRecord::RestoreRuns { runs }) => runs.iter().any(|r| !r.instances.is_empty()),
+        _ => false,
+    });
     if !has_slots && (edits.next_instance_id > 0 || any_mark_has_instance || any_restore_has_instance) {
         return Err(bad("partial slot instances"));
     }
@@ -97,12 +102,24 @@ fn validate_instances(edits: &EditsRecord, length: u64) -> Result<(), RecordErro
     index.push(&edits.pages, &edits.slot_instances);
     let mut legacy_restore_slots = 0u64;
     for entry in edits.undo.iter().chain(&edits.redo) {
-        if let StepRecord::Restore { runs, instances, .. } = &entry.step {
-            if instances.is_empty() {
-                legacy_restore_slots = legacy_restore_slots.saturating_add(runs_slots(runs));
-            } else {
-                index.push(runs, instances);
+        match &entry.step {
+            StepRecord::Restore { runs, instances, .. } => {
+                if instances.is_empty() {
+                    legacy_restore_slots = legacy_restore_slots.saturating_add(runs_slots(runs));
+                } else {
+                    index.push(runs, instances);
+                }
             }
+            StepRecord::Multi(crate::edit::multi::MultiStepRecord::RestoreRuns { runs }) => {
+                for run in runs {
+                    if run.instances.is_empty() {
+                        legacy_restore_slots = legacy_restore_slots.saturating_add(runs_slots(&run.runs));
+                    } else {
+                        index.push(&run.runs, &run.instances);
+                    }
+                }
+            }
+            _ => {}
         }
     }
     if !index.finalize() {
@@ -166,16 +183,27 @@ pub fn validate_edits(edits: &EditsRecord) -> Result<(), RecordError> {
     }
     let (mut held_slots, mut held_bytes) = (0u64, 0u64);
     for entry in edits.undo.iter().chain(&edits.redo) {
-        if let StepRecord::Restore { runs, instances, .. } = &entry.step {
-            let slots = runs_slots(runs);
-            held_slots = held_slots.saturating_add(slots);
-            let slot_bytes = slots.saturating_mul(size_of::<crate::edit::PageSlot>() as u64);
-            let inst_bytes = if instances.is_empty() {
-                0
-            } else {
-                slots.saturating_mul(size_of::<crate::edit::instances::PageInstanceId>() as u64)
-            };
-            held_bytes = held_bytes.saturating_add(64).saturating_add(slot_bytes).saturating_add(inst_bytes);
+        match &entry.step {
+            StepRecord::Restore { runs, instances, .. } => {
+                let slots = runs_slots(runs);
+                held_slots = held_slots.saturating_add(slots);
+                let slot_bytes = slots.saturating_mul(size_of::<crate::edit::PageSlot>() as u64);
+                let inst_bytes = if instances.is_empty() {
+                    0
+                } else {
+                    slots.saturating_mul(size_of::<crate::edit::instances::PageInstanceId>() as u64)
+                };
+                held_bytes = held_bytes
+                    .saturating_add(size_of::<crate::edit::instances::RestoredSlots>() as u64)
+                    .saturating_add(slot_bytes)
+                    .saturating_add(inst_bytes);
+            }
+            StepRecord::Multi(step) => {
+                let (slots, bytes) = crate::edit::multi::step_record_held_bytes(step);
+                held_slots = held_slots.saturating_add(slots);
+                held_bytes = held_bytes.saturating_add(bytes);
+            }
+            _ => {}
         }
     }
     if held_slots > MAX_EXPANDED_SLOTS || held_bytes > MAX_EXPANDED_HISTORY_BYTES {
@@ -207,21 +235,48 @@ pub fn validate_edits(edits: &EditsRecord) -> Result<(), RecordError> {
     steps_fit(&edits.undo, length, edits.file_pages, &edits.added)?;
     steps_fit(&edits.redo, length, edits.file_pages, &edits.added)?;
     validate_instances(edits, length)?;
+    let mut managed_bytes = 0u64;
     for added in &edits.added {
         if !added_fits(added) {
             return Err(bad("an added file"));
         }
+        if added.managed {
+            managed_bytes = managed_bytes.saturating_add(added.file.map_or(0, |f| f.size));
+        }
+    }
+    if managed_bytes > crate::edit::multi::MAX_MANAGED_SOURCE_BYTES {
+        return Err(bad("managed sources too large"));
     }
     Ok(())
 }
 
-/// Whether an added file's a possible one: a path that fits, a length that does, and a kept one named as those are.
+/// Whether an added file's a possible one: a path that fits, a length that does, and a kept/blank/managed one matching its invariants.
 pub fn added_fits(added: &AddedRecord) -> bool {
-    added.path.fits()
-        && added.page_count as usize <= MAX_PAGES
-        && (!added.kept
-            || added
+    if !added.path.fits() || added.page_count as usize > MAX_PAGES {
+        return false;
+    }
+    if let Some(size) = added.blank {
+        return size.is_valid()
+            && added.page_count == 1
+            && !added.kept
+            && !added.managed
+            && !added.protected
+            && added.holds.is_none()
+            && added.file.is_none()
+            && added.path == PathField::from_path(&size.virtual_path());
+    }
+    if added.managed {
+        return !added.kept
+            && added.holds.is_none()
+            && added.file.is_some()
+            && added
                 .path
                 .to_path()
-                .is_some_and(|path| path.file_name().and_then(|name| name.to_str()).is_some_and(is_kept_name)))
+                .is_some_and(|path| path.file_name().and_then(|name| name.to_str()).is_some_and(is_managed_name));
+    }
+    !added.kept
+        || added
+            .path
+            .to_path()
+            .is_some_and(|path| path.file_name().and_then(|name| name.to_str()).is_some_and(is_kept_name))
 }

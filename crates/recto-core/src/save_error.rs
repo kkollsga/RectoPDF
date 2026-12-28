@@ -150,7 +150,7 @@ pub(crate) fn from_append(error: AppendError) -> SaveError {
         AppendError::TargetNotAFile { .. } => SaveError::NotAFile,
         AppendError::TargetReadOnly { .. } => SaveError::ReadOnly,
         AppendError::TargetHasHardLinks { .. } => SaveError::HardLinks,
-        AppendError::TooManyObjects { .. } | AppendError::ObjectNumberTooLarge { .. } => SaveError::TooLarge,
+        AppendError::TooManyObjects { .. } | AppendError::ObjectNumberTooLarge { .. } | AppendError::OutputTooLarge { .. } => SaveError::TooLarge,
         AppendError::VerificationFailed { reason } => SaveError::CheckFailed { detail: reason },
         AppendError::PrepareReplacement(error) => match error.kind() {
             // The step's own check of what was written says so in its kind.
@@ -180,6 +180,7 @@ pub(crate) fn from_rewrite(error: RewriteError) -> SaveError {
         RewriteError::TooManyObjects { .. }
         | RewriteError::ObjectNumberTooLarge { .. }
         | RewriteError::WorkLimitExceeded { .. }
+        | RewriteError::OutputTooLarge { .. }
         | RewriteError::StructureTooLarge { .. } => SaveError::TooLarge,
         RewriteError::VerificationFailed { reason } => SaveError::CheckFailed { detail: reason },
         RewriteError::PrepareReplacement(error) => match error.kind() {

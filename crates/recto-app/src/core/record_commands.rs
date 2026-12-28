@@ -76,7 +76,7 @@ impl Records for AppRecords {
             )
             .then("Try again in a moment."));
         }
-        let loaded = host.saver.store.load();
+        let loaded = host.saver.store.load_with_live(|| host.session.live_managed_packages());
         let notice = notice_for(&loaded).and_then(record::notices::words);
         let restored = matches!(loaded, Loaded::Restored(_));
         host.core.push(CoreCall::Restored(Box::new(loaded)));

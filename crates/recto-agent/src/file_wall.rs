@@ -16,13 +16,30 @@ use std::path::Path;
 /// # Errors
 ///
 /// A relative path's refusal, the wall's `not_pdf`, or the quiet run's `outside_quiet_run`.
+/// Whether `path` names a private managed clipboard/blank package or sits inside this session's clipboard directory.
+/// Refused with the same `not_pdf` error as `/dev` so callers cannot bypass actor clipboard isolation or probe paths.
+fn is_private_managed_path<A: SessionAccess>(access: &A, path: &Path) -> bool {
+    let by_name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| recto_session::record::is_managed_name(name) || recto_core::blank::is_blank_file_name(name));
+    if by_name {
+        return true;
+    }
+    access.page_clipboard().is_some_and(|clip| clip.contains_path(path))
+}
+
 pub(crate) fn to_read<'a, A: SessionAccess>(access: &A, path: &'a Path) -> Result<Cow<'a, Path>, AgentError> {
     crate::require_absolute(path)?;
-    if recto_platform::document_file::spelt_into_devices(path) {
+    if recto_platform::document_file::spelt_into_devices(path) || is_private_managed_path(access, path) {
         return Err(AgentError::from(recto_core::OpenError::NotPdf));
     }
     // The file is read where the session's rule looked, and not wherever its name leads by the time the read starts; the tab keeps the name (F3).
-    access
+    let resolved = access
         .with(|s| s.confinement().to_read(path))
-        .ok_or_else(|| crate::quiet_files::outside_the_run(path))
+        .ok_or_else(|| crate::quiet_files::outside_the_run(path))?;
+    if is_private_managed_path(access, &resolved) {
+        return Err(AgentError::from(recto_core::OpenError::NotPdf));
+    }
+    Ok(resolved)
 }

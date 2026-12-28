@@ -215,28 +215,59 @@ impl Identities {
 /// **Names the pages a step is about,** in the list as it stands: called with a step before it's applied, and with its inverse after. A step that puts
 /// pages back names the pages either side of where they go; any other, the pages of its run and either side of it.
 pub(super) fn note(edits: &mut PageEdits, step: &Step) {
-    let (from, to) = match step {
-        Step::Rotate { start, len, .. } | Step::Move { start, len, .. } | Step::Remove { start, len } => (*start, start.saturating_add(*len)),
-        Step::Restore { start, .. } => (*start, *start),
-        Step::Mark(step) => {
-            let mut pages: Vec<u32> = step.adds().iter().filter(|mark| mark.source == 0).map(|mark| mark.page).collect();
-            pages.extend(step.files().iter().filter(|file| file.key.source == 0).map(|file| file.key.page));
-            name_with_neighbours(edits, pages);
+    let last = edits.slots.len().saturating_sub(1);
+    let room = cap().saturating_add(1);
+    let collect_range = |from: u32, to: u32, out: &mut Vec<u32>| {
+        if out.len() >= room {
             return;
         }
+        let (lo, hi) = ((from as usize).saturating_sub(1), (to as usize).min(last));
+        out.extend(
+            edits
+                .slots
+                .get(lo..=hi)
+                .unwrap_or_default()
+                .iter()
+                .filter(|slot| slot.source == 0)
+                .map(|slot| slot.page)
+                .take(room - out.len()),
+        );
     };
-    let last = edits.slots.len().saturating_sub(1);
-    let (lo, hi) = ((from as usize).saturating_sub(1), (to as usize).min(last));
-    let room = cap().saturating_add(1);
-    let pages: Vec<u32> = edits
-        .slots
-        .get(lo..=hi)
-        .unwrap_or_default()
-        .iter()
-        .filter(|slot| slot.source == 0)
-        .map(|slot| slot.page)
-        .take(room)
-        .collect();
+    let mut pages = Vec::new();
+    match step {
+        Step::Rotate { start, len, .. } | Step::Move { start, len, .. } | Step::Remove { start, len } => {
+            collect_range(*start, start.saturating_add(*len), &mut pages);
+        }
+        Step::Restore { start, .. } => collect_range(*start, *start, &mut pages),
+        Step::Mark(step) => {
+            pages.extend(step.adds().iter().filter(|mark| mark.source == 0).map(|mark| mark.page));
+            pages.extend(step.files().iter().filter(|file| file.key.source == 0).map(|file| file.key.page));
+        }
+        Step::Multi(multi) => match &**multi {
+            super::multi::MultiStep::Rotate { runs, .. } | super::multi::MultiStep::Delete { runs } => {
+                for &(start, len) in runs {
+                    collect_range(start, start.saturating_add(len), &mut pages);
+                }
+            }
+            super::multi::MultiStep::RestoreRuns { runs } => {
+                for (start, _) in runs {
+                    collect_range(*start, *start, &mut pages);
+                }
+            }
+            super::multi::MultiStep::Move { from, .. } => {
+                for &(start, len) in from {
+                    collect_range(start, start.saturating_add(len), &mut pages);
+                }
+            }
+            super::multi::MultiStep::Scatter { from, to } => {
+                let total: u32 = to.iter().map(|(_, len)| *len).fold(0u32, u32::saturating_add);
+                collect_range(*from, from.saturating_add(total), &mut pages);
+                for &(start, len) in to {
+                    collect_range(start, start.saturating_add(len), &mut pages);
+                }
+            }
+        },
+    }
     name_with_neighbours(edits, pages);
 }
 

@@ -163,10 +163,11 @@ pub fn print_pages<A: SessionAccess>(access: &A, tab: &TabRef, pages: Option<&st
     })?;
     sources
         .into_iter()
-        .map(|(source, hidden)| {
+        .map(|(mut source, hidden)| {
             if !source.is_current() {
                 return Err(source_changed(&source.path));
             }
+            crate::resolve_page_source(&mut source)?;
             Ok(PrintPage {
                 own: own.as_deref() == Some(source.path.as_path()),
                 path: source.path,

@@ -50,7 +50,12 @@ impl Confinement {
     /// the folders. A record or journal in the state folder isn't the session's to trust, so one naming a file outside doesn't bring that file's pages
     /// back, by a restore, a wake or a closed PDF's history taken up (review of the branch, the replayed history).
     pub fn admits_edits(&self, edits: &crate::edit::PageEdits) -> bool {
-        self.0.get().is_none() || edits.added_sources().iter().chain(edits.keeping()).all(|added| self.admits(&added.path))
+        self.0.get().is_none()
+            || edits
+                .added_sources()
+                .iter()
+                .chain(edits.keeping())
+                .all(|added| added.blank.is_some() || self.admits(&added.path))
     }
 
     /// Whether this is the same cell as `other`: one made from the other by [`Self::shared`], or by the same.
@@ -73,5 +78,10 @@ impl Confinement {
     /// Whether a file may be the session's: anywhere, unless it's confined. Looks at the disk only when it is.
     pub fn admits(&self, path: &Path) -> bool {
         self.0.get().is_none_or(|folders| folders.admits(path))
+    }
+
+    /// Pure in-memory check for a path already resolved outside the session lock (zero syscalls).
+    pub fn admits_resolved(&self, real: &Path) -> bool {
+        self.0.get().is_none_or(|folders| folders.admits_resolved(real))
     }
 }
